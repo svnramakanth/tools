@@ -9,7 +9,8 @@ const { WEBSITE_DISCOURSES, matchesSourceType } = require('../src/sourceScope');
 const { mixDistanceWebsiteResults, mixSemanticWebsiteResults } = require('../src/websiteResultMixing');
 const { mergeWebsiteDocumentResults, searchWebsiteDocuments } = require('./documentSearch');
 const { canUseVectorDistance, collectWebsiteVectorDistances, parseChapterReference, rankWebsiteDistance, searchWebsiteChapterReference } = require('./distanceRanking');
-const { iastQuery, searchWebsiteIast } = require('./iastSearch');
+const { tokenizeIastQuery, resolveIastQuery, searchWebsiteIast, mergeIastEvidence } = require('./iastSearch');
+const { createIastVocabularyCache, loadIastVocabulary } = require('./iastVocabulary');
 const { createSyncManager, sanitizeError } = require('../src/syncManager');
 const { catalog, compare, hashes, mapping, readProjection, storeProjection } = require('./projection');
 
@@ -21,6 +22,9 @@ const ollamaBaseUrl = 'http://127.0.0.1:11434';
 const model = 'bge-m3';
 const distance = createDistanceSearchService();
 const mutablePool = db.createPool(writer);
+const getIastVocabulary = createIastVocabularyCache(() =>
+  db.withDistancePool(reader, loadIastVocabulary, { keepWarm: true }));
+const indexRevision = corpus => String(corpus.lastSyncedAt?.getTime() ?? corpus.updatedAt?.getTime() ?? 0);
 const sync = createSyncManager({ onIndexCommitted: () => {
   distance.invalidate();
   void db.withDistancePool(reader, pool => distance.prepare(pool), { keepWarm: true }).catch(console.error);
@@ -173,16 +177,22 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
   let candidates;
   let documents = [];
   let distanceEvidence = null;
-  const transliteration = mode === 'distance' ? iastQuery(question) : null;
-  const iastHits = transliteration ? await db.withDistancePool(reader, pool => searchWebsiteIast(pool, transliteration, {
-    sourceType: scope, languages: [...allowedLanguages], dateFrom, dateTo, sort, limit,
+  const transliterationWords = mode === 'distance' ? tokenizeIastQuery(question) : null;
+  const vocabulary = transliterationWords ? await getIastVocabulary(indexRevision(status.corpus)).catch(error => {
+    console.warn('Website IAST vocabulary unavailable', sanitizeError(error));
+    return null;
+  }) : null;
+  const transliteration = vocabulary ? resolveIastQuery(transliterationWords, vocabulary) : null;
+  const iastLookup = transliteration ? db.withDistancePool(reader, pool => searchWebsiteIast(pool, transliteration, {
+    sourceType: scope, languages: [...allowedLanguages], dateFrom, dateTo, sort, limit: transliteration.complete ? limit : 12,
   }), { keepWarm: true }).catch(error => {
     console.warn('Website IAST lookup unavailable', sanitizeError(error));
     return [];
   }) : [];
-  if (iastHits.length) {
-    response = { acceptedMatch: iastHits[0], rankingProfile: 'iast-lexical' };
-    candidates = iastHits;
+  const directIastHits = transliteration?.complete ? await iastLookup : [];
+  if (directIastHits.length) {
+    response = { acceptedMatch: directIastHits[0], rankingProfile: 'iast-lexical' };
+    candidates = directIastHits;
   } else if (mode === 'distance') {
     const chapter = ['all', 'series'].includes(type) && sort === 'relevance' ? parseChapterReference(question) : null;
     const [retrieval, references, lexicalDocuments, evidence, chapterHits] = await Promise.all([
@@ -212,17 +222,19 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
   } else {
     ({ response, candidates } = await searchSemanticEvidence(question, scope, status.corpus, limit));
   }
+  const iastHits = await iastLookup;
   const additional = distanceEvidence ? [...distanceEvidence.candidates, ...distanceEvidence.vectors.answer, ...distanceEvidence.vectors.question] : [];
-  const ids = [...new Set([...candidates, ...documents, ...additional].map(item => item.sourceId))];
-  if (!ids.length) return { ready: true, results: [], strongMatch: false, rankingProfile: response.rankingProfile };
-  const valid = iastHits.length ? iastHits.map(item => item.source) : (await db.withDistancePool(reader, pool => pool.query(`
+  const verifiedSources = new Map(iastHits.map(item => [item.sourceId, item.source]));
+  const ids = [...new Set([...candidates, ...documents, ...additional].map(item => item.sourceId))]
+    .filter(id => !verifiedSources.has(id));
+  const valid = ids.length ? (await db.withDistancePool(reader, pool => pool.query(`
     SELECT r.source_id, r.question, r.answer, r.metadata, l.href FROM semantic_qa.records r
     JOIN semantic_source.usp_live_documents l ON l.source_table=r.metadata->>'source_table'
       AND l.origin=r.metadata->>'original_record_id' AND l.source_revision=r.metadata->>'source_revision'
     WHERE r.source_id=ANY($1::text[])
-  `, [ids]), { keepWarm: true })).rows;
+  `, [ids]), { keepWarm: true })).rows : [];
   const sources = new Map();
-  for (const source of valid) {
+  for (const source of [...verifiedSources.values(), ...valid]) {
     const metadata = source.metadata;
     const displayType = metadata.source_type === 'blog' ? 'discourse' : metadata.source_type;
     if (type !== 'all' && type !== displayType) continue;
@@ -241,13 +253,15 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
     vectors: { answer: distanceEvidence.vectors.answer.filter(eligible), question: distanceEvidence.vectors.question.filter(eligible) },
     strongMatch: supportedDistance, limit,
   }) : mergeWebsiteDocumentResults(lexical, lexicalDocuments, limit);
-  const results = ranked.map(item => {
+  const withIastEvidence = !directIastHits.length && iastHits.length
+    ? mergeIastEvidence(ranked, iastHits.filter(eligible), limit) : ranked;
+  const results = withIastEvidence.map(item => {
     const { source, displayType, date } = sources.get(item.sourceId);
     const metadata = source.metadata;
     const passage = item.passageOffset || item.matchedPassages?.[0];
     const literalStart = item.nativeLiteral ? source.answer.indexOf(item.nativeLiteral) : -1;
     let excerpt = item.matchingPassages?.[0] || null;
-    if (passage && source.answer.slice(passage.start, passage.end) === passage.text) excerpt = passage.text;
+    if (!excerpt && passage && source.answer.slice(passage.start, passage.end) === passage.text) excerpt = passage.text;
     else if (literalStart >= 0) excerpt = source.answer.slice(Math.max(0, literalStart - 120), literalStart + 330);
     else if (item.referenceOnly || item.documentLexical) excerpt = source.answer.slice(0, 450);
     return { id: metadata.original_record_id, parentId: metadata.parent_id, sourceId: item.sourceId,
@@ -305,7 +319,10 @@ async function start() {
   await mutablePool.query('GRANT SELECT ON semantic_source.usp_live_documents TO usp_search_reader');
   app.listen(Number(process.env.PORT || 8790), '0.0.0.0', () => {
     console.log('USP search is listening on the private container network');
-    void db.getSearchIndexStatus(reader).then(status => status.recordCount && db.withDistancePool(reader, pool => distance.prepare(pool), { keepWarm: true })).catch(console.error);
+    void db.getSearchIndexStatus(reader).then(status => status.recordCount && Promise.all([
+      db.withDistancePool(reader, pool => distance.prepare(pool), { keepWarm: true }),
+      getIastVocabulary(indexRevision(status.corpus)),
+    ])).catch(console.error);
   });
 }
 
