@@ -126,6 +126,16 @@ test('direct accent folding ranks ahead of frequent learned alternatives', () =>
   assert.deepEqual(collectIastResults(sources, query, 5).map(result => result.sourceId), ['folded', 'expanded']);
 });
 
+test('a verified whole-term lookup can fill the page with matching answers', () => {
+  const sourceIds = Array.from({ length: 6 }, (_, index) => 'answer-' + index);
+  const baseline = [{ sourceId: 'title' }, { sourceId: 'unrelated' }];
+  const matches = sourceIds.map(sourceId => ({ sourceId, answerMatch: true, primaryAnswerMatch: true }));
+  assert.deepEqual(mergeIastEvidence(baseline, matches, 10, true).map(item => item.sourceId),
+    [...sourceIds, 'title', 'unrelated']);
+  assert.deepEqual(mergeIastEvidence(baseline, matches, 10).map(item => item.sourceId),
+    ['title', 'unrelated', ...sourceIds.slice(0, 3)]);
+});
+
 test('phrase matching requires adjacent terms in the same field', () => {
   const sources = [on('split', 'Amṛtam.', '', 'Śānti'), on('distant', 'Śānti is a term. Amṛtam is another.')];
   const query = iastQuery('shaanti amritam', corpusVocabulary(sources));

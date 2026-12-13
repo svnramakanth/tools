@@ -148,17 +148,21 @@ async function searchWebsiteIast(pool, query, { sourceType, languages, dateFrom,
 function mergeIastEvidence(ranked, matches, limit, preferAnswer = false) {
   const bySource = new Map(matches.map(item => [item.sourceId, item]));
   const existing = new Set(ranked.map(item => item.sourceId));
-  const supplemental = matches.filter(item => item.answerMatch && !existing.has(item.sourceId)).slice(0, 3);
+  const supplemental = matches.filter(item => item.answerMatch && !existing.has(item.sourceId));
   const results = ranked.map(item => {
     const match = bySource.get(item.sourceId);
     return match ? { ...item, highlightTerms: match.highlightTerms, matchingPassages: match.matchingPassages,
       answerMatch: match.answerMatch, primaryAnswerMatch: match.primaryAnswerMatch } : item;
   });
-  results.splice(3, 0, ...supplemental);
-  if (preferAnswer && !results[0]?.answerMatch) {
-    const firstPrimaryAnswer = results.findIndex(item => item.primaryAnswerMatch);
-    if (firstPrimaryAnswer > 0) results.unshift(...results.splice(firstPrimaryAnswer, 1));
+  if (preferAnswer) {
+    const verified = [...results.filter(item => item.answerMatch), ...supplemental];
+    const firstPrimaryAnswer = verified.findIndex(item => item.primaryAnswerMatch);
+    if (firstPrimaryAnswer >= 0) {
+      if (!results[0]?.answerMatch && firstPrimaryAnswer > 0) verified.unshift(...verified.splice(firstPrimaryAnswer, 1));
+      return [...verified, ...results.filter(item => !item.answerMatch)].slice(0, limit);
+    }
   }
+  results.splice(3, 0, ...supplemental.slice(0, 3));
   return results.slice(0, limit);
 }
 
