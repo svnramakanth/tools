@@ -9,6 +9,7 @@ const { WEBSITE_DISCOURSES, matchesSourceType } = require('../src/sourceScope');
 const { mixDistanceWebsiteResults, mixSemanticWebsiteResults } = require('../src/websiteResultMixing');
 const { mergeWebsiteDocumentResults, searchWebsiteDocuments } = require('./documentSearch');
 const { canUseVectorDistance, collectWebsiteVectorDistances, parseChapterReference, rankWebsiteDistance, searchWebsiteChapterReference } = require('./distanceRanking');
+const { iastQuery, searchWebsiteIast } = require('./iastSearch');
 const { createSyncManager, sanitizeError } = require('../src/syncManager');
 const { catalog, compare, hashes, mapping, readProjection, storeProjection } = require('./projection');
 
@@ -172,7 +173,17 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
   let candidates;
   let documents = [];
   let distanceEvidence = null;
-  if (mode === 'distance') {
+  const transliteration = mode === 'distance' ? iastQuery(question) : null;
+  const iastHits = transliteration ? await db.withDistancePool(reader, pool => searchWebsiteIast(pool, transliteration, {
+    sourceType: scope, languages: [...allowedLanguages], dateFrom, dateTo, sort, limit,
+  }), { keepWarm: true }).catch(error => {
+    console.warn('Website IAST lookup unavailable', sanitizeError(error));
+    return [];
+  }) : [];
+  if (iastHits.length) {
+    response = { acceptedMatch: iastHits[0], rankingProfile: 'iast-lexical' };
+    candidates = iastHits;
+  } else if (mode === 'distance') {
     const chapter = ['all', 'series'].includes(type) && sort === 'relevance' ? parseChapterReference(question) : null;
     const [retrieval, references, lexicalDocuments, evidence, chapterHits] = await Promise.all([
       db.withDistancePool(reader, pool => distance.searchDistanceCorpus(pool, { query: question, limit, sourceType: scope }), { keepWarm: true }),
@@ -204,12 +215,12 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
   const additional = distanceEvidence ? [...distanceEvidence.candidates, ...distanceEvidence.vectors.answer, ...distanceEvidence.vectors.question] : [];
   const ids = [...new Set([...candidates, ...documents, ...additional].map(item => item.sourceId))];
   if (!ids.length) return { ready: true, results: [], strongMatch: false, rankingProfile: response.rankingProfile };
-  const { rows: valid } = await db.withDistancePool(reader, pool => pool.query(`
+  const valid = iastHits.length ? iastHits.map(item => item.source) : (await db.withDistancePool(reader, pool => pool.query(`
     SELECT r.source_id, r.question, r.answer, r.metadata, l.href FROM semantic_qa.records r
     JOIN semantic_source.usp_live_documents l ON l.source_table=r.metadata->>'source_table'
       AND l.origin=r.metadata->>'original_record_id' AND l.source_revision=r.metadata->>'source_revision'
     WHERE r.source_id=ANY($1::text[])
-  `, [ids]), { keepWarm: true });
+  `, [ids]), { keepWarm: true })).rows;
   const sources = new Map();
   for (const source of valid) {
     const metadata = source.metadata;
@@ -235,12 +246,13 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
     const metadata = source.metadata;
     const passage = item.passageOffset || item.matchedPassages?.[0];
     const literalStart = item.nativeLiteral ? source.answer.indexOf(item.nativeLiteral) : -1;
-    let excerpt = null;
+    let excerpt = item.matchingPassages?.[0] || null;
     if (passage && source.answer.slice(passage.start, passage.end) === passage.text) excerpt = passage.text;
     else if (literalStart >= 0) excerpt = source.answer.slice(Math.max(0, literalStart - 120), literalStart + 330);
     else if (item.referenceOnly || item.documentLexical) excerpt = source.answer.slice(0, 450);
     return { id: metadata.original_record_id, parentId: metadata.parent_id, sourceId: item.sourceId,
       title: source.question, href: source.href, slug: source.href.split('/').at(-1), type: displayType, excerpt,
+      ...(item.highlightTerms && { highlightTerms: item.highlightTerms, matchingPassages: item.matchingPassages }),
       match_location: excerpt ? 'content' : 'title', date, rank: item.score || item.relevanceScore || 0 };
   });
   if (sort !== 'relevance') results.sort((a, b) => ((a.date || '').localeCompare(b.date || '')) * (sort === 'newest' ? -1 : 1));
