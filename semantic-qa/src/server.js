@@ -17,7 +17,7 @@ app.use(express.static(publicDir));
 app.get(/.*/, async (_req, res) => {
   try {
     await fsp.access(indexPath);
-    res.sendFile(indexPath);
+    res.sendFile('index.html', { root: publicDir });
   } catch {
     res.status(503).send('UI not built. Run `npm run build` for production, or `npm run dev` for local development.');
   }
@@ -33,6 +33,16 @@ function shutdown(signal) {
   console.log(`Received ${signal}, shutting down semantic-qa...`);
   server.close(() => process.exit(0));
 }
+
+process.on('uncaughtException', (err) => {
+  console.error('[semantic-qa] Uncaught exception:', err);
+  process.exit(1);
+});
+
+process.on('unhandledRejection', (reason, promise) => {
+  console.error('[semantic-qa] Unhandled rejection at:', promise, 'reason:', reason);
+  process.exit(1);
+});
 
 process.once('SIGINT', () => shutdown('SIGINT'));
 process.once('SIGTERM', () => shutdown('SIGTERM'));
