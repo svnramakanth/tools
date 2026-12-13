@@ -80,7 +80,10 @@ test('unknown close spellings resolve only when the corpus evidence is unambiguo
 test('aliases require corpus evidence and ordinary English keeps its ranking', () => {
   const sources = [on('iast', 'The teaching describes śānti.'), on('english', 'We dance and papa laughs.')];
   const vocabulary = corpusVocabulary(sources, [{ word: 'pāpa', ndoc: 4 }, { word: 'papa', ndoc: 200 }]);
-  for (const q of ['caste system', 'dance', 'papa', 'an unknown word']) assert.equal(iastQuery(q, vocabulary), null);
+  for (const q of ['caste system', 'dance', 'an unknown word']) assert.equal(iastQuery(q, vocabulary), null);
+  const ambiguous = iastQuery('papa', vocabulary);
+  assert.equal(ambiguous.coversQuery, true);
+  assert.equal(ambiguous.complete, false);
   const query = iastQuery('What is the meaning of shaanti?', vocabulary);
   assert.equal(query.complete, false);
   const matched = collectIastResults(sources, query, 10);
@@ -88,6 +91,39 @@ test('aliases require corpus evidence and ordinary English keeps its ranking', (
   const ranked = mergeIastEvidence(base, matched, 10);
   assert.deepEqual(ranked.map(result => result.sourceId), base.map(result => result.sourceId));
   assert.deepEqual(ranked[1].highlightTerms, ['śānti']);
+});
+
+test('plain spellings belong to their closest marked root', () => {
+  const sources = [
+    on('desired', 'This answer describes kāmya and kaamya.'),
+    on('unrelated', 'This answer describes kanyā, kanya, and kanyaa.'),
+    on('strong', 'The verse reads kṛtaṃ.'),
+    on('other', 'The shloka says kṛtā, also written kruta.'),
+  ];
+  const vocabulary = corpusVocabulary(sources);
+  assert.deepEqual(collectIastResults(sources, iastQuery('kāmya', vocabulary), 5).map(item => item.sourceId), ['desired']);
+  assert.deepEqual(collectIastResults(sources, iastQuery('kṛtaṃ', vocabulary), 5).map(item => item.sourceId), ['strong']);
+});
+
+test('verified answer text ranks before a title-only hit for a Sanskrit lookup', () => {
+  const sources = [on('title', 'A discussion of duty.', '', 'A note on śāstra'),
+    on('answer', 'In this passage śāstra means a teaching.')];
+  const matches = collectIastResults(sources, iastQuery('śāstra', corpusVocabulary(sources)), 5);
+  assert.deepEqual(matches.map(result => result.sourceId), ['answer', 'title']);
+  const baseline = [{ sourceId: 'title' }, { sourceId: 'other' }];
+  assert.deepEqual(mergeIastEvidence(baseline, matches, 5, true).map(result => result.sourceId), ['answer', 'title', 'other']);
+  assert.deepEqual(mergeIastEvidence(baseline, matches, 5).map(result => result.sourceId), ['title', 'other', 'answer']);
+});
+
+test('direct accent folding ranks ahead of frequent learned alternatives', () => {
+  const sources = [
+    on('folded', 'The verse refers to the maharṣi.'),
+    on('expanded', 'Maharshi Maharshi Maharshi Maharshi Maharshi Maharshi.', '', 'The Maharshi'),
+  ];
+  const query = iastQuery('maharsi', corpusVocabulary(sources));
+  assert.match(query.primaryQuery, /maharṣi/u);
+  assert.doesNotMatch(query.primaryQuery, /maharshi/u);
+  assert.deepEqual(collectIastResults(sources, query, 5).map(result => result.sourceId), ['folded', 'expanded']);
 });
 
 test('phrase matching requires adjacent terms in the same field', () => {
@@ -104,7 +140,7 @@ test('website IAST query checks live revisions and applies filters before the re
     assert.match(request.text, /r.search_vector @@ \$1::tsquery/);
     assert.match(request.text, /l.source_revision=r.metadata->>'source_revision'/);
     assert.match(request.text, /source_type/);
-    assert.deepEqual(request.values, [query.tsquery, ['eng'], '2023-01-01', '2025-01-01', 'relevance', 20, query.anchor]);
+    assert.deepEqual(request.values, [query.tsquery, ['eng'], '2023-01-01', '2025-01-01', 'relevance', 20, query.anchor, query.primaryQuery]);
     return { rows: sources };
   } };
   const hits = await searchWebsiteIast(pool, query, {

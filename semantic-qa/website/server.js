@@ -254,7 +254,7 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
     strongMatch: supportedDistance, limit,
   }) : mergeWebsiteDocumentResults(lexical, lexicalDocuments, limit);
   const withIastEvidence = !directIastHits.length && iastHits.length
-    ? mergeIastEvidence(ranked, iastHits.filter(eligible), limit) : ranked;
+    ? mergeIastEvidence(ranked, iastHits.filter(eligible), limit, sort === 'relevance' && transliteration.coversQuery) : ranked;
   const results = withIastEvidence.map(item => {
     const { source, displayType, date } = sources.get(item.sourceId);
     const metadata = source.metadata;

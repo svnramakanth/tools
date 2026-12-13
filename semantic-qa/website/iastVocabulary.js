@@ -57,7 +57,7 @@ function learnSpellingEdits(csv) {
 }
 
 function spellingVariants(word, edits, maxChanges = 2) {
-  const variants = new Set([word]);
+  const variants = new Map([[word, 0]]);
   const spans = [];
   for (let start = 0; start < word.length; start++) {
     for (let end = start + 1; end <= Math.min(start + 4, word.length); end++) {
@@ -66,7 +66,10 @@ function spellingVariants(word, edits, maxChanges = 2) {
     }
   }
   for (const span of spans) {
-    for (const alternate of span.alternatives) variants.add(word.slice(0, span.start) + alternate + word.slice(span.end));
+    for (const alternate of span.alternatives) {
+      const variant = word.slice(0, span.start) + alternate + word.slice(span.end);
+      if (!variants.has(variant)) variants.set(variant, 1);
+    }
     if (variants.size >= MAX_EXPANSIONS) return variants;
   }
   if (maxChanges === 1) return variants;
@@ -75,7 +78,8 @@ function spellingVariants(word, edits, maxChanges = 2) {
       if (second.start < first.end) continue;
       for (const left of first.alternatives) {
         for (const right of second.alternatives) {
-          variants.add(word.slice(0, first.start) + left + word.slice(first.end, second.start) + right + word.slice(second.end));
+          const variant = word.slice(0, first.start) + left + word.slice(first.end, second.start) + right + word.slice(second.end);
+          if (!variants.has(variant)) variants.set(variant, 2);
           if (variants.size >= MAX_EXPANSIONS) return variants;
         }
       }
@@ -105,7 +109,7 @@ function indexNeighbor(index, key, family) {
 function nearbyFamilies(key, vocabulary) {
   const neighbors = new Set();
   let bestCost = Infinity;
-  for (const probe of spellingVariants(key, vocabulary.reverseEdits, 1)) {
+  for (const probe of spellingVariants(key, vocabulary.reverseEdits, 1).keys()) {
     for (const short of deletions(probe)) {
       const entry = vocabulary.neighbors.get(short);
       if (!entry) continue;
@@ -161,17 +165,25 @@ function buildIastVocabulary(rows, edits = new Map()) {
     }
   }
 
+  const associations = new Map();
   for (const family of vocabulary.roots.values()) {
-    for (const key of spellingVariants(family.key, edits)) {
-      const surfaces = vocabulary.ascii.get(key);
-      if (!surfaces) continue;
-      addToIndex(vocabulary.aliases, key, family);
-      for (const surface of surfaces) family.terms.add(surface);
+    for (const [key, cost] of spellingVariants(family.key, edits)) {
+      if (!vocabulary.ascii.has(key)) continue;
+      const best = associations.get(key);
+      if (!best || cost < best.cost) associations.set(key, { cost, families: [family] });
+      else if (cost === best.cost) best.families.push(family);
     }
     addToIndex(vocabulary.byLength, family.key.length, family);
     if (autoFuzzinessMaxEdits(family.key)) {
       for (const short of deletions(family.key)) indexNeighbor(vocabulary.neighbors, short, family);
     }
+  }
+  // An attested plain spelling can resemble several words. Prefer an
+  // exact folded root first, then the root requiring the fewest edits.
+  for (const [key, { families }] of associations) {
+    vocabulary.aliases.set(key, families);
+    if (families.length !== 1) continue;
+    for (const surface of vocabulary.ascii.get(key)) families[0].terms.add(surface);
   }
   return vocabulary;
 }
@@ -214,7 +226,8 @@ function resolveIastWord(word, vocabulary) {
   if (hasMarks(word)) {
     const family = vocabulary.marked.get(word);
     const plain = family ? [...family.terms].filter(term => !hasMarks(term))
-      : [...spellingVariants(key, vocabulary.edits)].flatMap(alias => vocabulary.ascii.get(alias) || []);
+      : [...spellingVariants(key, vocabulary.edits).keys()]
+        .filter(alias => !vocabulary.aliases.has(alias)).flatMap(alias => vocabulary.ascii.get(alias) || []);
     const terms = [...new Set([...(family ? [word] : []), ...plain])];
     return terms.length ? { terms, needsConversion: true, ambiguous: false } : null;
   }
@@ -222,8 +235,18 @@ function resolveIastWord(word, vocabulary) {
   const exactCount = vocabulary.counts.get(word) || 0;
   // Keep only observed aliases in the index. For a spelling that has not
   // occurred, reverse the learned edits on the query and look up its roots.
-  const exactFamilies = vocabulary.aliases.get(key) || [...spellingVariants(key, vocabulary.reverseEdits)]
-    .map(root => vocabulary.roots.get(root)).filter(Boolean);
+  const exactRoot = vocabulary.roots.get(key);
+  let exactFamilies = vocabulary.aliases.get(key) || (exactRoot ? [exactRoot] : []);
+  if (!exactFamilies.length) {
+    let minCost = Infinity;
+    for (const [root, cost] of spellingVariants(key, vocabulary.reverseEdits)) {
+      const family = vocabulary.roots.get(root);
+      if (!family || cost > minCost) continue;
+      if (cost < minCost) exactFamilies = [];
+      minCost = cost;
+      exactFamilies.push(family);
+    }
+  }
   const nearby = !exactFamilies.length && !exactCount && key.length >= 5 ? nearbyFamilies(key, vocabulary) : [];
   // Use an approximate spelling only when the corpus has a single anchored
   // interpretation. Ties defer to the normal distance engine.
@@ -231,8 +254,8 @@ function resolveIastWord(word, vocabulary) {
   if (!families.length) return null;
   const attested = [...families].sort((a, b) => b.count - a.count || a.key.localeCompare(b.key)).slice(0, 12);
   const evidence = attested.reduce((count, family) => count + family.count, 0);
-  const terms = [...new Set(attested.flatMap(family => [...family.terms]))];
-  return { terms, needsConversion: exactCount === 0, ambiguous: exactCount > evidence };
+  const terms = [...new Set([...(exactCount ? [word] : []), ...attested.flatMap(family => [...family.terms])])];
+  return { terms, needsConversion: exactCount === 0, ambiguous: exactCount > evidence || attested.length > 1 };
 }
 
-module.exports = { buildIastVocabulary, createIastVocabularyCache, learnSpellingEdits, loadIastVocabulary, resolveIastWord };
+module.exports = { buildIastVocabulary, createIastVocabularyCache, learnSpellingEdits, loadIastVocabulary, resolveIastWord, spellingKey };
