@@ -20,10 +20,11 @@ series and its chapter order. The existing index and embedding model support
 these changes. Deploying this ranking upgrade does not require a rebuild.
 
 The service derives its Sanskrit spelling vocabulary from terms in the current
-index and caches it by index revision. A newly indexed IAST spelling is eligible
-for Romanized lookups after the next sync. A term or phrase lookup verifies
-the original text in the title, question, or answer. In longer questions
-these matches supplement the normal distance ranking.
+index and caches it by index revision. It folds Unicode accents, learns spelling
+edits from the existing transliteration data, and uses bounded edit distance for
+unfamiliar spellings with a unique corpus match. It verifies the original text
+in the title, question, or answer. In longer questions these matches supplement
+the normal distance ranking.
 
 ## Admin operations
 

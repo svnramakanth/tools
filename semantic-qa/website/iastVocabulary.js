@@ -1,78 +1,196 @@
-const iastMark = /[āīūṛṝḷḹṅñṭḍṇśṣṃṁḥ]/u;
-const iastWord = /^[a-zāīūṛṝḷḹṅñṭḍṇśṣṃṁḥ]{2,48}$/u;
-const MAX_SPELLINGS = 256;
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { autoFuzzinessMaxEdits, boundedDamerauLevenshtein } = require('../src/distanceSearch');
 
-// Forward mappings from IAST letters and conventional digraphs to plain Roman
-// spellings. They are applied to attested IAST words, never to English words.
-const romanization = {
-  ā: ['a', 'aa'], ī: ['i', 'ii', 'ee'], ū: ['u', 'uu', 'oo'],
-  ṛ: ['r', 'ri', 'ru'], ṝ: ['rr', 'rri'], ḷ: ['l', 'li'], ḹ: ['ll', 'lli'],
-  ṅ: ['n', 'ng'], ñ: ['n', 'ny'], ṭ: ['t'], ḍ: ['d'], ṇ: ['n'],
-  ś: ['s', 'sh'], ṣ: ['s', 'sh'], ṃ: ['m', 'n'], ṁ: ['m', 'n'], ḥ: ['h'],
-  c: ['c', 'ch'], ch: ['ch', 'chh'], jñ: ['jn', 'gn', 'gy', 'jny'],
-  ṭh: ['th'], ḍh: ['dh'],
-};
+const latinWord = /^[\p{Script=Latin}\p{M}]{2,48}$/u;
+const asciiWord = /^[a-z]+$/u;
+const MAX_EXPANSIONS = 128;
 
-function romanSpellings(word) {
-  const units = word.match(/jñ|ch|ṭh|ḍh|./gu);
-  const choices = units.map(unit => romanization[unit] || [unit]);
-  // Enumerate by the number of alternatives used so the common spellings
-  // survive the bound even for long compounds.
-  const spellings = [choices.map(unit => unit[0]).join('')];
-  let paths = [{ values: choices.map(unit => unit[0]), next: 0 }];
-  while (paths.length && spellings.length < MAX_SPELLINGS) {
-    const more = [];
-    for (const { values, next } of paths) {
-      for (let i = next; i < choices.length && spellings.length < MAX_SPELLINGS; i++) {
-        for (const alternate of choices[i].slice(1)) {
-          const variant = values.slice();
-          variant[i] = alternate;
-          spellings.push(variant.join(''));
-          more.push({ values: variant, next: i + 1 });
-          if (spellings.length === MAX_SPELLINGS) break;
+function spellingKey(word) {
+  return word.normalize('NFKD').replace(/\p{M}/gu, '').replace(/([a-z])\1+/gu, '$1');
+}
+
+function hasMarks(word) {
+  return /\p{M}/u.test(word.normalize('NFD'));
+}
+
+function learnSpellingEdits(csv) {
+  const evidence = new Map();
+  function collectEdit(from, to, source) {
+    if (from.length > 3 || to.length > 4) return;
+    const edits = evidence.get(from) || new Map();
+    const examples = edits.get(to) || new Set();
+    examples.add(source);
+    edits.set(to, examples);
+    evidence.set(from, edits);
+  }
+  for (const line of csv.split(/\r?\n/u).slice(1)) {
+    const match = /^"([^"]+)","([^"]+)","[^"]*"$/u.exec(line);
+    if (!match || !hasMarks(match[1])) continue;
+    const source = spellingKey(match[1].toLowerCase());
+    for (const variant of match[2].split(',')) {
+      const target = spellingKey(variant.trim().toLowerCase());
+      if (!asciiWord.test(source) || !asciiWord.test(target) || source === target) continue;
+      let first = 0;
+      while (source[first] && source[first] === target[first]) first++;
+      let end = 0;
+      while (source.length - end > first && target.length - end > first
+        && source.at(-1 - end) === target.at(-1 - end)) end++;
+      if (first + end < 3) continue;
+      // Record both available contexts for insertions and deletions. Either
+      // neighbor can be the stable part of a correspondence across words.
+      if (first === source.length - end || first === target.length - end) {
+        if (first > 0) collectEdit(source.slice(first - 1, source.length - end), target.slice(first - 1, target.length - end), source);
+        if (end > 0) collectEdit(source.slice(first, source.length - end + 1), target.slice(first, target.length - end + 1), source);
+      } else {
+        collectEdit(source.slice(first, source.length - end), target.slice(first, target.length - end), source);
+      }
+    }
+  }
+  const learned = new Map();
+  for (const [from, edits] of evidence) {
+    const alternatives = [...edits].filter(([, examples]) => examples.size >= 3)
+      .sort((a, b) => b[1].size - a[1].size).slice(0, 3).map(([to]) => to);
+    if (alternatives.length) learned.set(from, alternatives);
+  }
+  return learned;
+}
+
+function spellingVariants(word, edits, maxChanges = 2) {
+  const variants = new Set([word]);
+  const spans = [];
+  for (let start = 0; start < word.length; start++) {
+    for (let end = start + 1; end <= Math.min(start + 4, word.length); end++) {
+      const alternatives = edits.get(word.slice(start, end));
+      if (alternatives) spans.push({ start, end, alternatives });
+    }
+  }
+  for (const span of spans) {
+    for (const alternate of span.alternatives) variants.add(word.slice(0, span.start) + alternate + word.slice(span.end));
+    if (variants.size >= MAX_EXPANSIONS) return variants;
+  }
+  if (maxChanges === 1) return variants;
+  for (const first of spans) {
+    for (const second of spans) {
+      if (second.start < first.end) continue;
+      for (const left of first.alternatives) {
+        for (const right of second.alternatives) {
+          variants.add(word.slice(0, first.start) + left + word.slice(first.end, second.start) + right + word.slice(second.end));
+          if (variants.size >= MAX_EXPANSIONS) return variants;
         }
       }
-      if (spellings.length === MAX_SPELLINGS) break;
     }
-    paths = more;
   }
-  return new Set(spellings);
+  return variants;
 }
 
-function buildIastVocabulary(rows) {
-  const counts = new Map();
+function addToIndex(index, key, value) {
+  const entries = index.get(key) || [];
+  entries.push(value);
+  index.set(key, entries);
+}
+
+function deletions(key) {
+  const forms = [key];
+  for (let i = 0; i < key.length; i++) forms.push(key.slice(0, i) + key.slice(i + 1));
+  return new Set(forms);
+}
+
+function indexNeighbor(index, key, family) {
+  const previous = index.get(key);
+  if (Array.isArray(previous)) previous.push(family);
+  else index.set(key, previous ? [previous, family] : family);
+}
+
+function nearbyFamilies(key, vocabulary) {
+  const neighbors = new Set();
+  let bestCost = Infinity;
+  for (const probe of spellingVariants(key, vocabulary.reverseEdits, 1)) {
+    for (const short of deletions(probe)) {
+      const entry = vocabulary.neighbors.get(short);
+      if (!entry) continue;
+      for (const family of Array.isArray(entry) ? entry : [entry]) {
+        const distance = boundedDamerauLevenshtein(probe, family.key, 1);
+        if (distance > 1) continue;
+        const cost = distance + (probe === key ? 0 : 0.5);
+        if (cost > bestCost) continue;
+        if (cost < bestCost) neighbors.clear();
+        bestCost = cost;
+        neighbors.add(family);
+      }
+    }
+  }
+  if (neighbors.size) return [...neighbors];
+
+  // Longer unknown spellings can contain two adjacent or independent edits.
+  // Require a shared pair of letters and a unique corpus interpretation.
+  const pairs = [...key].slice(1).map((letter, i) => key[i] + letter);
+  for (let length = key.length - 2; length <= key.length + 2; length++) {
+    for (const family of vocabulary.byLength.get(length) || []) {
+      if (pairs.some(pair => family.key.includes(pair)) && boundedDamerauLevenshtein(key, family.key, 2) <= 2) {
+        neighbors.add(family);
+        if (neighbors.size > 1) return [...neighbors];
+      }
+    }
+  }
+  return [...neighbors];
+}
+
+function buildIastVocabulary(rows, edits = new Map()) {
+  const vocabulary = {
+    counts: new Map(), marked: new Map(), roots: new Map(), aliases: new Map(), ascii: new Map(),
+    neighbors: new Map(), byLength: new Map(), edits, reverseEdits: new Map(),
+  };
+  for (const [from, alternatives] of edits) {
+    for (const to of alternatives) addToIndex(vocabulary.reverseEdits, to, from);
+  }
   for (const { word, ndoc } of rows) {
-    const key = word.normalize('NFC').toLowerCase();
-    if (iastWord.test(key)) counts.set(key, (counts.get(key) || 0) + Number(ndoc));
-  }
-  const marked = new Map();
-  const aliases = new Map();
-  for (const [word, count] of counts) {
-    if (!iastMark.test(word)) continue;
-    const spellings = romanSpellings(word);
-    const family = { word, count, terms: [word, ...[...spellings].filter(spelling => counts.has(spelling))] };
-    marked.set(word, family);
-    for (const spelling of spellings) {
-      if (spelling.length < 3) continue;
-      const families = aliases.get(spelling) || [];
-      families.push(family);
-      aliases.set(spelling, families);
+    const surface = word.normalize('NFC').toLowerCase();
+    if (!latinWord.test(surface)) continue;
+    const key = spellingKey(surface);
+    if (!asciiWord.test(key)) continue;
+    vocabulary.counts.set(surface, (vocabulary.counts.get(surface) || 0) + Number(ndoc));
+    if (hasMarks(surface)) {
+      if (!vocabulary.roots.has(key)) vocabulary.roots.set(key, { key, terms: new Set(), count: 0 });
+      const family = vocabulary.roots.get(key);
+      family.terms.add(surface);
+      family.count += Number(ndoc);
+      vocabulary.marked.set(surface, family);
+    } else {
+      addToIndex(vocabulary.ascii, key, surface);
     }
   }
-  return { counts, marked, aliases };
+
+  for (const family of vocabulary.roots.values()) {
+    for (const key of spellingVariants(family.key, edits)) {
+      const surfaces = vocabulary.ascii.get(key);
+      if (!surfaces) continue;
+      addToIndex(vocabulary.aliases, key, family);
+      for (const surface of surfaces) family.terms.add(surface);
+    }
+    addToIndex(vocabulary.byLength, family.key.length, family);
+    if (autoFuzzinessMaxEdits(family.key)) {
+      for (const short of deletions(family.key)) indexNeighbor(vocabulary.neighbors, short, family);
+    }
+  }
+  return vocabulary;
 }
 
+let learnedEdits;
 async function loadIastVocabulary(pool) {
-  // Use the same tokenization as the GIN lookup. The reader only needs access
-  // to records, and the vocabulary follows the active indexed revision.
-  const { rows } = await pool.query({
+  learnedEdits ||= fs.readFile(path.join(__dirname, '..', 'data', 'spiritual_synonyms.csv'), 'utf8').then(learnSpellingEdits).catch(error => {
+    learnedEdits = null;
+    if (error.code === 'ENOENT') return new Map();
+    throw error;
+  });
+  const [{ rows }, edits] = await Promise.all([pool.query({
     text: `SELECT word, ndoc FROM ts_stat(
         'SELECT search_vector FROM semantic_qa.records
          WHERE (metadata->>''published_on_website'')::boolean IS NOT FALSE'
       ) WHERE length(word) BETWEEN 2 AND 48`,
     query_timeout: 6000,
-  });
-  return buildIastVocabulary(rows);
+  }), learnedEdits]);
+  return buildIastVocabulary(rows, edits);
 }
 
 function createIastVocabularyCache(load) {
@@ -90,21 +208,31 @@ function createIastVocabularyCache(load) {
 }
 
 function resolveIastWord(word, vocabulary) {
-  if (!iastWord.test(word)) return null;
-  if (iastMark.test(word)) {
-    // Explicit accents identify the family. If the marked form itself is
-    // absent, look for its observed ASCII spellings without borrowing
-    // similarly spelled IAST words with different marks.
-    const terms = vocabulary.marked.get(word)?.terms || [...romanSpellings(word)].filter(spelling => vocabulary.counts.has(spelling));
+  if (!latinWord.test(word)) return null;
+  const key = spellingKey(word);
+  if (!asciiWord.test(key)) return null;
+  if (hasMarks(word)) {
+    const family = vocabulary.marked.get(word);
+    const plain = family ? [...family.terms].filter(term => !hasMarks(term))
+      : [...spellingVariants(key, vocabulary.edits)].flatMap(alias => vocabulary.ascii.get(alias) || []);
+    const terms = [...new Set([...(family ? [word] : []), ...plain])];
     return terms.length ? { terms, needsConversion: true, ambiguous: false } : null;
   }
-  const families = vocabulary.aliases.get(word);
-  if (!families?.length) return null;
+
   const exactCount = vocabulary.counts.get(word) || 0;
-  const attested = [...families].sort((a, b) => b.count - a.count || a.word.localeCompare(b.word)).slice(0, 12);
+  // Keep only observed aliases in the index. For a spelling that has not
+  // occurred, reverse the learned edits on the query and look up its roots.
+  const exactFamilies = vocabulary.aliases.get(key) || [...spellingVariants(key, vocabulary.reverseEdits)]
+    .map(root => vocabulary.roots.get(root)).filter(Boolean);
+  const nearby = !exactFamilies.length && !exactCount && key.length >= 5 ? nearbyFamilies(key, vocabulary) : [];
+  // Use an approximate spelling only when the corpus has a single anchored
+  // interpretation. Ties defer to the normal distance engine.
+  const families = exactFamilies.length ? exactFamilies : (nearby.length === 1 ? nearby : []);
+  if (!families.length) return null;
+  const attested = [...families].sort((a, b) => b.count - a.count || a.key.localeCompare(b.key)).slice(0, 12);
   const evidence = attested.reduce((count, family) => count + family.count, 0);
-  const terms = [...new Set([...(exactCount ? [word] : []), ...attested.flatMap(family => family.terms)])];
+  const terms = [...new Set(attested.flatMap(family => [...family.terms]))];
   return { terms, needsConversion: exactCount === 0, ambiguous: exactCount > evidence };
 }
 
-module.exports = { buildIastVocabulary, createIastVocabularyCache, loadIastVocabulary, resolveIastWord };
+module.exports = { buildIastVocabulary, createIastVocabularyCache, learnSpellingEdits, loadIastVocabulary, resolveIastWord };

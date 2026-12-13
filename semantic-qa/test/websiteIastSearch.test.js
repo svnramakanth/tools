@@ -1,14 +1,17 @@
 const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
 const { test } = require('node:test');
-const { buildIastVocabulary, createIastVocabularyCache } = require('../website/iastVocabulary');
+const { buildIastVocabulary, createIastVocabularyCache, learnSpellingEdits } = require('../website/iastVocabulary');
 const { tokenizeIastQuery, resolveIastQuery, collectIastResults, searchWebsiteIast, mergeIastEvidence } = require('../website/iastSearch');
 
 const on = (source_id, answer, context = '', question = 'A spiritual discourse') => ({ source_id, question, answer, context });
+const learnedEdits = learnSpellingEdits(readFileSync(path.join(__dirname, '../data/spiritual_synonyms.csv'), 'utf8'));
 
 function corpusVocabulary(sources, extraWords = []) {
   const occurrences = sources.flatMap(({ question, answer, context }) =>
     [...new Set((question + ' ' + context + ' ' + answer).normalize('NFC').toLowerCase().match(/[\p{L}\p{M}]+/gu))]);
-  return buildIastVocabulary([...occurrences.map(word => ({ word, ndoc: 1 })), ...extraWords]);
+  return buildIastVocabulary([...occurrences.map(word => ({ word, ndoc: 1 })), ...extraWords], learnedEdits);
 }
 
 function iastQuery(question, vocabulary) {
@@ -41,7 +44,7 @@ test('IAST and Romanized searches find the incident matches with original excerp
 
 test('unseen query spellings resolve from unrelated terms actually found in the corpus', () => {
   const rows = [
-    { word: 'jñāna', queries: ['jnana', 'gyaana', 'gnaana'] },
+    { word: 'jñāna', queries: ['jnana', 'gnaana'] },
     { word: 'yajña', queries: ['yajna', 'yagna', 'yagya'] },
     { word: 'dṛṣṭi', queries: ['drishti', 'drusti', 'drsti'] },
     { word: 'śānti', queries: ['shanti', 'shaanti', 'saanti'] },
@@ -58,6 +61,20 @@ test('unseen query spellings resolve from unrelated terms actually found in the 
       assert.deepEqual(query && collectIastResults(sources, query, 10).map(item => item.sourceId), [word], q);
     }
   }
+});
+
+test('new character correspondences are learned from independent spelling pairs', () => {
+  const training = ['"iast","en","matching"', '"bādaka","bhadaka",""', '"bāḍita","bhadita",""',
+    '"bāḍara","bhadara",""'].join('\n');
+  const sources = [on('new', 'The catalogue contains bālaka.')];
+  const vocabulary = buildIastVocabulary([{ word: 'bālaka', ndoc: 1 }], learnSpellingEdits(training));
+  assert.deepEqual(collectIastResults(sources, iastQuery('bhaalaka', vocabulary), 10).map(item => item.sourceId), ['new']);
+});
+
+test('unknown close spellings resolve only when the corpus evidence is unambiguous', () => {
+  const sources = [on('first', 'This text uses jñāna.')];
+  assert.equal(iastQuery('gyaana', corpusVocabulary(sources)).complete, true);
+  assert.equal(iastQuery('gyaana', corpusVocabulary([...sources, on('second', 'This text uses yajña.')])), null);
 });
 
 test('aliases require corpus evidence and ordinary English keeps its ranking', () => {
