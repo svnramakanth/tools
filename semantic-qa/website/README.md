@@ -19,6 +19,13 @@ dedicated lexical paths. Named series chapters resolve from the published
 series and its chapter order. The existing index and embedding model support
 these changes. Deploying this ranking upgrade does not require a rebuild.
 
+The service derives its Sanskrit spelling vocabulary from terms in the current
+index and caches it by index revision. It folds Unicode accents, learns spelling
+edits from the existing transliteration data, and uses bounded edit distance for
+unfamiliar spellings with a unique corpus match. It verifies the original text
+in the title, question, or answer. In longer questions these matches supplement
+the normal distance ranking.
+
 ## Admin operations
 
 Open **Admin → Database Operations → Search → Website search index**. Use **Sync changes**
