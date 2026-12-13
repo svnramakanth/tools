@@ -77,7 +77,18 @@ class SpeakerVerificationService:
     def _load_audio_tensor(self, audio_path: str, classifier: Any):
         import torchaudio
 
-        waveform, sample_rate = torchaudio.load(audio_path)
+        try:
+            waveform, sample_rate = torchaudio.load(audio_path)
+        except Exception:
+            import soundfile as sf
+            import torch
+
+            data, sample_rate = sf.read(audio_path, dtype="float32")
+            waveform = torch.from_numpy(data)
+            if waveform.ndim == 1:
+                waveform = waveform.unsqueeze(0)
+            elif waveform.ndim == 2:
+                waveform = waveform.t()
         # SpeechBrain's spkrec-ecapa-voxceleb model is a 16 kHz model, but the
         # EncoderClassifier object does not expose a sample_rate attribute.
         # Falling back to the input rate made 16/24/48 kHz comparisons invalid

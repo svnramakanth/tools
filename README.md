@@ -99,20 +99,21 @@ Paths identify screens and saved resources. Query parameters store submitted sea
 
 ## Prerequisites
 
-Install Node.js and npm first.
+Install Node.js (v20+ or v22+) and npm first.
 
-For PostgreSQL backups:
+### PostgreSQL Client Tools (`pg_dump`, `psql`, `pg_dumpall`)
+Required by `pg-backup`.
 
-```bash
-brew install postgresql@16
-brew link --force postgresql@16
-```
+- **macOS (Homebrew):** `brew install postgresql@16 && brew link --force postgresql@16`
+- **Windows:** Install PostgreSQL via the [EnterpriseDB installer](https://www.postgresql.org/download/windows/) or `winget install PostgreSQL.PostgreSQL.16` / `choco install postgresql`, and ensure its `bin` directory is on `PATH`.
+- **Linux (Debian/Ubuntu):** `sudo apt-get install postgresql-client`
 
 Verify:
 
 ```bash
 pg_dump --version
 psql --version
+pg_dumpall --version
 ```
 
 Optional explicit paths:
@@ -123,11 +124,12 @@ export PSQL_PATH="/opt/homebrew/opt/postgresql@16/bin/psql"
 export PG_DUMPALL_PATH="/opt/homebrew/opt/postgresql@16/bin/pg_dumpall"
 ```
 
-For MySQL backups:
+### MySQL Client Tools (`mysql`, `mysqldump`)
+Required by `mysql-tool`.
 
-```bash
-brew install mysql-client
-```
+- **macOS (Homebrew):** `brew install mysql-client`
+- **Windows:** `winget install Oracle.MySQL` or `choco install mysql-cli`
+- **Linux (Debian/Ubuntu):** `sudo apt-get install mysql-client`
 
 Verify:
 
@@ -143,31 +145,43 @@ export MYSQL_PATH="/opt/homebrew/opt/mysql-client/bin/mysql"
 export MYSQLDUMP_PATH="/opt/homebrew/opt/mysql-client/bin/mysqldump"
 ```
 
-For MySQL-to-PostgreSQL migrations, the tool connects through Node drivers:
+For MySQL-to-PostgreSQL migrations, the tool connects through Node drivers (`mysql2` and `pg`). It does not require `mysqldump`, `mysql`, `pg_dump`, or `psql`.
 
-- MySQL: `mysql2`
-- PostgreSQL: `pg`
+### Python (3.11 or 3.12 64-bit) and FFmpeg
+Required for local transcription and voice cloning. Other Python versions such as 3.13/3.14 are skipped when creating isolated environments.
 
-It does not require `mysqldump`, `mysql`, `pg_dump`, or `psql` for the migration workflow.
+- **macOS (Homebrew):** `brew install python@3.11 ffmpeg`
+- **Windows:** `winget install Python.Python.3.12` (check **Add python.exe to PATH**) and `winget install Gyan.FFmpeg` (or `choco install ffmpeg`)
+- **Linux (Debian/Ubuntu):** `sudo apt-get install python3.11 python3.11-venv python3.11-dev ffmpeg`
 
-For local transcription and voice cloning, install Python 3.11 or 3.12 plus FFmpeg. The default Python 3.14 interpreter is not used for the isolated environments.
+Verify:
 
 ```bash
-brew install python@3.11 ffmpeg
-python3.11 --version
+python --version   # or python3.11 --version
 ffmpeg -version
 ffprobe -version
 ```
 
 ## Install
 
-Recommended bootstrap from the repository root:
+### One-command bootstrap (Recommended)
+
+Install dependencies for the root host, all seven subtools, and both Python virtual environments:
+
+```bash
+npm run install:all
+```
+
+### Step-by-step bootstrap
 
 ```bash
 npm install
 npm --prefix ./pg-backup install
 npm --prefix ./mysql-pg-migrate install
 npm --prefix ./semantic-qa install
+npm --prefix ./gpt install
+npm --prefix ./transcriber install
+npm --prefix ./self-voice-clone install
 npm run setup:transcriber
 npm run setup:self-voice-clone
 ```
@@ -382,10 +396,14 @@ npm run dev
 
 Open `http://localhost:5173/tools/self-voice-clone`. FastAPI listens on loopback port `8792` and is exposed through `/api/tools/self-voice-clone`; the native React UI is part of the shared Vite build. Existing migrated profiles and uploads are local, sensitive, and ignored by Git. See [`self-voice-clone/README.md`](./self-voice-clone/README.md) for setup, data layout, engine configuration, and troubleshooting.
 
-Run the current test suite:
+Run the full workspace test suite (or individual tool suites):
 
 ```bash
-npm --prefix ./mysql-pg-migrate test
+npm run test:all
+npm run test:setup
+npm run test:mysql-pg-migrate
+npm run test:semantic-qa
+npm run test:gpt
 npm run test:transcriber
 npm run test:self-voice-clone
 ```

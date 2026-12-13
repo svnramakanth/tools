@@ -8,6 +8,7 @@
     "start": "npm run start:all",
     "build": "npm run build:all",
     "preview": "npm run preview:all",
+    "install:all": "node scripts/installAll.js",
     "dev:all": "node src/runPackageBin.js concurrently --kill-others=false \"node src/server.js\" \"node src/runPackageBin.js vite\" \"npm --prefix ./self-voice-clone run dev:api\"",
     "start:all": "node src/runPackageBin.js concurrently --kill-others=false \"node src/server.js\" \"npm --prefix ./self-voice-clone run start:api\"",
     "build:all": "node src/runPackageBin.js vite build",
@@ -22,6 +23,7 @@
     "preview:mysql-tool": "npm --prefix ./mysql-tool run preview",
     "dev:mysql-pg-migrate": "npm --prefix ./mysql-pg-migrate run dev",
     "start:mysql-pg-migrate": "npm --prefix ./mysql-pg-migrate run start",
+    "test:mysql-pg-migrate": "npm --prefix ./mysql-pg-migrate test",
     "build:mysql-pg-migrate": "npm --prefix ./mysql-pg-migrate run build",
     "preview:mysql-pg-migrate": "npm --prefix ./mysql-pg-migrate run preview",
     "dev:semantic-qa": "npm --prefix ./semantic-qa run dev",
@@ -45,7 +47,8 @@
     "start:self-voice-clone": "npm --prefix ./self-voice-clone run start:api",
     "setup:self-voice-clone": "npm --prefix ./self-voice-clone run setup:python",
     "test:setup": "node --test test/setupChecks.test.js",
-    "test:self-voice-clone": "npm --prefix ./self-voice-clone test"
+    "test:self-voice-clone": "npm --prefix ./self-voice-clone test",
+    "test:all": "npm run test:setup && npm run test:mysql-pg-migrate && npm run test:semantic-qa && npm run test:gpt && npm run test:transcriber && npm run test:self-voice-clone"
   },
   "dependencies": {
     "archiver": "^7.0.1",

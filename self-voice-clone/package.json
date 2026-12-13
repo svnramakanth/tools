@@ -9,8 +9,8 @@
     "start": "node scripts/runApi.js",
     "start:api": "node scripts/runApi.js",
     "setup:python": "node scripts/setupPython.js",
-    "test": "node --test test/*.test.js && node scripts/runApiTests.js",
-    "test:proxy": "node --test test/*.test.js",
+    "test": "node --test test/ && node scripts/runApiTests.js",
+    "test:proxy": "node --test test/",
     "test:api": "node scripts/runApiTests.js"
   }
 }

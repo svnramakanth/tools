@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "node ../src/runPackageBin.js concurrently --kill-others=false \"node src/server.js\" \"node ../src/runPackageBin.js vite --config vite.config.js\"",
     "start": "node src/server.js",
-    "test": "node --test test/*.test.js",
+    "test": "node --test test/",
     "build": "node ../src/runPackageBin.js vite build --config vite.config.js",
     "preview": "node ../src/runPackageBin.js vite preview --config vite.config.js --port 5178",
     "benchmark": "node scripts/benchmarkModels.js",
