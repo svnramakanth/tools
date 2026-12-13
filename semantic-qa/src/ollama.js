@@ -309,14 +309,15 @@ async function getModelIdentity({ baseUrl, model, timeoutMs = 30000 }) {
   }
 }
 
-async function embedTexts({ baseUrl, model, texts, timeoutMs }) {
+async function embedTexts({ baseUrl, model, texts, timeoutMs, signal, maxAttempts, keepAlive }) {
   const input = Array.isArray(texts) ? texts : [texts];
   if (!input.length) return [];
   const payload = await ollamaRequest(baseUrl, '/api/embed', {
     model: String(model || 'embeddinggemma'),
     input,
     truncate: false,
-  }, timeoutMs);
+    ...(keepAlive ? { keep_alive: keepAlive } : {}),
+  }, timeoutMs, signal, { maxAttempts });
   if (!Array.isArray(payload.embeddings) || payload.embeddings.length !== input.length) {
     throw new Error('Ollama returned an unexpected embeddings response');
   }

@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import { TOOLS, findToolByPath } from './registry.js';
+import { followLink, useLocation } from './navigation.mjs';
 
 function getAuthHeaders() {
   if (typeof window === 'undefined') return {};
@@ -55,19 +56,6 @@ function SetupCheckResult({ state }) {
   );
 }
 
-function usePathname() {
-  const [pathname, setPathname] = useState(() => (typeof window !== 'undefined' ? window.location.pathname : '/'));
-
-  useEffect(() => {
-    const onPop = () => setPathname(window.location.pathname);
-    window.addEventListener('popstate', onPop);
-    return () => window.removeEventListener('popstate', onPop);
-  }, []);
-
-  return [pathname, setPathname];
-}
-
-
 class ToolErrorBoundary extends React.Component {
   constructor(props) {
     super(props);
@@ -118,17 +106,10 @@ class ToolErrorBoundary extends React.Component {
   }
 }
 
-function navigate(to, setPathname) {
-  if (typeof window === 'undefined') return;
-  if (window.location.pathname === to) return;
-  window.history.pushState({}, '', to);
-  setPathname(to);
-}
-
 export default function App() {
-  const [pathname, setPathname] = usePathname();
+  const { pathname } = useLocation();
   const [setupChecks, setSetupChecks] = useState({});
-  const activeTool = useMemo(() => findToolByPath(pathname), [pathname]);
+  const activeTool = findToolByPath(pathname);
 
   async function checkSetup(toolId) {
     setSetupChecks((current) => ({ ...current, [toolId]: { status: 'checking' } }));
@@ -156,9 +137,9 @@ export default function App() {
             </div>
           </div>
           <div className="toolbar">
-            <button className="btn" type="button" onClick={() => navigate('/', setPathname)}>
+            <a className="btn" href="/" onClick={(event) => followLink(event, '/')}>
               All tools
-            </button>
+            </a>
             <span className="badge">{activeTool.name}</span>
           </div>
         </div>
@@ -167,6 +148,11 @@ export default function App() {
       </div>
     );
   }
+
+  if (pathname !== '/') return <main className="container"><div className="card">
+    <h1>Tool page not found</h1>
+    <a className="btn" href="/" onClick={(event) => followLink(event, '/')}>All tools</a>
+  </div></main>;
 
   return (
     <div className="container">
@@ -201,9 +187,9 @@ export default function App() {
                 </div>
                 <SetupCheckResult state={setupChecks[tool.id]} />
                 <div className="toolbar">
-                  <button className="btn primary" type="button" onClick={() => navigate(tool.path, setPathname)}>
+                  <a className="btn primary" href={tool.path} onClick={(event) => followLink(event, tool.path)}>
                     Open tool
-                  </button>
+                  </a>
                   <button
                     className="btn"
                     type="button"

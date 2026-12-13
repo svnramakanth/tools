@@ -1,26 +1,30 @@
 const path = require('node:path');
-const { requireToolDep, resolveToolDep } = require('./requireToolDep');
+const { pathToFileURL } = require('node:url');
+const { resolveToolDep } = require('./requireToolDep');
 
-const { defineConfig } = requireToolDep('vite');
-const reactPlugin = requireToolDep('@vitejs/plugin-react');
-const react = reactPlugin.default || reactPlugin;
-module.exports = defineConfig({
-  plugins: [react()],
-  publicDir: false,
-  resolve: {
-    alias: [
-      { find: /^react$/, replacement: resolveToolDep('react') },
-      { find: /^react\/jsx-runtime$/, replacement: resolveToolDep('react/jsx-runtime') },
-      { find: /^react\/jsx-dev-runtime$/, replacement: resolveToolDep('react/jsx-dev-runtime') },
-      { find: /^react-dom$/, replacement: resolveToolDep('react-dom') },
-      { find: /^react-dom\/client$/, replacement: resolveToolDep('react-dom/client') },
-    ],
-  },
-  server: {
-    port: 5176,
-    proxy: { '/api': 'http://localhost:8790' },
-    fs: { allow: [path.resolve(__dirname, '..')] },
-  },
-  preview: { port: 5176 },
-  build: { outDir: 'public', emptyOutDir: true },
-});
+module.exports = async () => {
+  const { defineConfig } = await import(pathToFileURL(resolveToolDep('vite')).href);
+  const reactPlugin = await import(pathToFileURL(resolveToolDep('@vitejs/plugin-react')).href);
+  const react = reactPlugin.default || reactPlugin;
+
+  return defineConfig({
+    plugins: [react()],
+    publicDir: false,
+    resolve: {
+      alias: [
+        { find: /^react$/, replacement: resolveToolDep('react') },
+        { find: /^react\/jsx-runtime$/, replacement: resolveToolDep('react/jsx-runtime') },
+        { find: /^react\/jsx-dev-runtime$/, replacement: resolveToolDep('react/jsx-dev-runtime') },
+        { find: /^react-dom$/, replacement: resolveToolDep('react-dom') },
+        { find: /^react-dom\/client$/, replacement: resolveToolDep('react-dom/client') },
+      ],
+    },
+    server: {
+      port: 5176,
+      proxy: { '/api': 'http://localhost:8790' },
+      fs: { allow: [path.resolve(__dirname, '..')] },
+    },
+    preview: { port: 5176 },
+    build: { outDir: 'public', emptyOutDir: true },
+  });
+};

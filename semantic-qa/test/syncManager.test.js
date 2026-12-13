@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createSyncManager } = require('../src/syncManager');
-const { contentHash } = require('../src/core');
+const { contentHash, RETRIEVAL_SCHEMA_VERSION } = require('../src/core');
 
 async function waitForTerminal(manager, id) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
@@ -32,12 +32,13 @@ function makeDb({ existingHashes = new Map(), corpusOverrides = {}, recordsOverr
     records,
     db: {
       createPool: () => pool,
+      tryIndexWriteLock: async () => true,
       ensureCoreSchema: async () => {},
       getCorpus: async () => ({
         embeddingModel: 'embeddinggemma',
         embeddingDimension: 3,
         embeddingFormatVersion: 'embeddinggemma-asymmetric-v4',
-        retrievalSchemaVersion: 'answer-unit-v7',
+        retrievalSchemaVersion: RETRIEVAL_SCHEMA_VERSION,
         embeddingModelDigest: null,
         ...corpusOverrides,
       }),
@@ -145,6 +146,7 @@ test('transient embedding timeouts are retried as smaller batches', async () => 
 
 test('full rebuild embeds every record and uses the atomic rebuild commit', async () => {
   const { db, state } = makeDb();
+  db.getExistingHashes = async () => assert.fail('A full rebuild must not read hashes from the live index');
   const manager = createSyncManager({
     db,
     probe: async () => ({ dimension: 3 }),
@@ -156,6 +158,18 @@ test('full rebuild embeds every record and uses the atomic rebuild commit', asyn
   assert.equal(state.committed, 'rebuild');
   assert.equal(state.staged.length, 2);
   assert.equal(state.stagedPassages.length, 2);
+});
+
+test('a manager cannot create staging tables while another writer holds the database lock', async () => {
+  const { db, state } = makeDb();
+  db.tryIndexWriteLock = async () => false;
+  db.createSyncStage = async () => assert.fail('The other writer owns the staging tables');
+  const manager = createSyncManager({ db, probe: async () => ({ dimension: 3 }) });
+  const started = manager.start({ ...config(), mode: 'rebuild' });
+  const finished = await waitForTerminal(manager, started.id);
+  assert.equal(finished.status, 'failed');
+  assert.match(finished.error, /index write is already running/u);
+  assert.deepEqual(state.runUpdates, []);
 });
 
 test('full rebuild retains every logical passage in long discourses', async () => {

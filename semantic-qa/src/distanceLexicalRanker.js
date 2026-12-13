@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { sourceTypePredicate } = require('./sourceScope');
 const { cleanQuery, isAnchoredPassageQuestion, relationParts } = require('./distanceEnglishPassages');
 const { FEATURES, vectorSql, loadEvidenceCorpus, buildEvidenceQuery, buildAnswerFeatures, retrieveAnswerEvidence } = require('./distanceAnswerEvidence');
 const { createDistanceCorpusCache } = require('./distanceCorpusCache');
@@ -71,9 +72,9 @@ function createLexicalRanker(model) {
     return { column, coefficient: model.coefficients[index] };
   });
   assert.ok(Number.isFinite(model.blend) && model.blend > 0 && model.blend <= 1);
-  const { get: prepare } = createDistanceCorpusCache(loadEvidenceCorpus);
+  const { get: prepare, clear } = createDistanceCorpusCache(loadEvidenceCorpus, { name: 'evidence' });
 
-  async function rank(pool, query, ranked, { limit, evaluateCandidate, groundedEnglish = false, repairedQuery, incumbentUnits }) {
+  async function rank(pool, query, ranked, { limit, evaluateCandidate, groundedEnglish = false, repairedQuery, incumbentUnits, sourceType = 'all' }) {
     if (!ranked.length || (!groundedEnglish && !isAnchoredPassageQuestion(query))) return null;
     const best = ranked[0];
     if (model.keepStrongMatches && (best.totalScore >= 1150000 || best.discoveryScore >= 1500000)) return null;
@@ -86,7 +87,7 @@ function createLexicalRanker(model) {
     const roles = rows.slice(2).map(row => row.vector);
     const original = buildEvidenceQuery(query, rows[0].vector, roles, corpus);
     const repaired = buildEvidenceQuery(query, rows[1].vector, roles, corpus);
-    const evidence = retrieveAnswerEvidence(corpus, [original, repaired]);
+    const evidence = retrieveAnswerEvidence(corpus, [original, repaired], sourceType);
     const existing = new Set(ranked.map(candidate => candidate.answerUnitId));
     const additions = evidence.supplemental.filter(id => !existing.has(id));
     const candidates = ranked.concat(additions.map(id => ({ answerUnitId: id, answerUnitHash: corpus.documents.get(id).hash, supplemental: true })));
@@ -118,6 +119,7 @@ function createLexicalRanker(model) {
                u.content_hash AS matched_answer_unit_hash
         FROM semantic_qa.records r JOIN semantic_qa.answer_units u USING(source_id)
         WHERE u.answer_unit_id=ANY($1::text[]) AND u.language='ENG' AND u.context_complete
+          AND ${sourceTypePredicate('r', sourceType)}
           AND coalesce(lower(r.metadata->>'ambiguous'),'false')<>'true'
           AND CASE WHEN coalesce(r.metadata->>'answer_unit_count','') ~ '^[0-9]+$'
             THEN (r.metadata->>'answer_unit_count')::numeric>0 ELSE true END
@@ -139,7 +141,7 @@ function createLexicalRanker(model) {
     }
     return { matches, rankedAnswerUnitIds: ordered.map(row => row.candidate.answerUnitId).filter(Boolean) };
   }
-  return { prepare, rank };
+  return { prepare, clear, rank };
 }
 
 module.exports = { createLexicalRanker, retainStrongQuestionMatch, retainIncumbentPassages };

@@ -1,7 +1,7 @@
-# Standard Search Sealed Release Verdict
+# Historical Standard Search Regression Results
 
 **Execution Date:** 2026-11-18T06:24:36.144Z  
-**Split:** `holdout` (Fresh Unseen Holdout: 30 reviewed cases: 10 positive paraphrases, 20 negative controls)  
+**Split:** `holdout` (30 reviewed cases also present in the earlier tuning split)<br>
 **Benchmark Version:** 2  
 **Git Commit SHA:** `fb46fbee2ab395f277a142d3cf2b55a6aba06662`  
 **Git Working Tree:** clean  
@@ -12,7 +12,7 @@
 
 ---
 
-## 1. Release Gates Scorecard (Sealed Holdout)
+## 1. Historical regression scores
 
 | Gate | Target Requirement | Measured Value | Result |
 | :--- | :--- | :--- | :--- |
@@ -23,10 +23,9 @@
 
 ---
 
-## 2. Verdict & Recommendation
+## 2. Evaluation scope
 
-**Verdict:** **APPROVED**  
-Standard Search satisfies all four release gates on the sealed test set. The model cleanly admits answerable spiritual paraphrases while strictly abstaining from physical tasks, out-of-domain knowledge, and lexical traps.
+This run passed the recorded regression cases. Release evaluation requires independent prompts and passage labels on the target deployment.
 
 ---
 

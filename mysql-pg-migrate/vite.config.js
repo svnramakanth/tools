@@ -1,37 +1,39 @@
 const path = require('node:path');
-const { requireToolDep } = require('./requireToolDep');
+const { pathToFileURL } = require('node:url');
+const { resolveToolDep } = require('./requireToolDep');
 
-const { defineConfig } = requireToolDep('vite');
-const react = requireToolDep('@vitejs/plugin-react');
+module.exports = async () => {
+  const { defineConfig } = await import(pathToFileURL(resolveToolDep('vite')).href);
+  const reactPlugin = await import(pathToFileURL(resolveToolDep('@vitejs/plugin-react')).href);
+  const react = reactPlugin.default || reactPlugin;
 
-const SHARED_NODE_MODULES = path.resolve(__dirname, '../pg-backup/node_modules');
-
-module.exports = defineConfig({
-  plugins: [react()],
-  publicDir: false,
-  resolve: {
-    alias: [
-      { find: /^react$/, replacement: path.join(SHARED_NODE_MODULES, 'react') },
-      { find: /^react\/jsx-runtime$/, replacement: path.join(SHARED_NODE_MODULES, 'react/jsx-runtime.js') },
-      { find: /^react\/jsx-dev-runtime$/, replacement: path.join(SHARED_NODE_MODULES, 'react/jsx-dev-runtime.js') },
-      { find: /^react-dom$/, replacement: path.join(SHARED_NODE_MODULES, 'react-dom') },
-      { find: /^react-dom\/client$/, replacement: path.join(SHARED_NODE_MODULES, 'react-dom/client.js') }
-    ]
-  },
-  server: {
-    port: 5175,
-    proxy: {
-      '/api': 'http://localhost:8789'
+  return defineConfig({
+    plugins: [react()],
+    publicDir: false,
+    resolve: {
+      alias: [
+        { find: /^react$/, replacement: resolveToolDep('react') },
+        { find: /^react\/jsx-runtime$/, replacement: resolveToolDep('react/jsx-runtime') },
+        { find: /^react\/jsx-dev-runtime$/, replacement: resolveToolDep('react/jsx-dev-runtime') },
+        { find: /^react-dom$/, replacement: resolveToolDep('react-dom') },
+        { find: /^react-dom\/client$/, replacement: resolveToolDep('react-dom/client') },
+      ],
     },
-    fs: {
-      allow: [path.resolve(__dirname, '..')]
-    }
-  },
-  preview: {
-    port: 5175
-  },
-  build: {
-    outDir: 'public',
-    emptyOutDir: true
-  }
-});
+    server: {
+      port: 5175,
+      proxy: {
+        '/api': 'http://localhost:8789',
+      },
+      fs: {
+        allow: [path.resolve(__dirname, '..')],
+      },
+    },
+    preview: {
+      port: 5175,
+    },
+    build: {
+      outDir: 'public',
+      emptyOutDir: true,
+    },
+  });
+};

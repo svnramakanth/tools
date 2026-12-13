@@ -1,6 +1,5 @@
 const crypto = require('node:crypto');
-const { getCanonicalSpiritualTerm, getSpiritualVariants, findMultiWordSpiritualTerms } = require('./spiritualEquivalents');
-const { foldDiacritics } = require('./distanceSearch');
+const { foldDiacritics, getCanonicalSpiritualTerm, getSpiritualVariants, findMultiWordSpiritualTerms } = require('./spiritualEquivalents');
 const { isCitableSwamiUnit } = require('./corpusStructure');
 
 const NO_MATCH_MESSAGE = 'I could not find a clear answer in the existing data.';
@@ -9,7 +8,7 @@ const LEGACY_EMBEDDING_FORMAT = 'legacy-v1';
 const GENERIC_EMBEDDING_FORMAT = 'generic-contextual-v4';
 const EMBEDDINGGEMMA_FORMAT = 'embeddinggemma-asymmetric-v4';
 const LEGACY_EMBEDDINGGEMMA_FORMAT = 'embeddinggemma-asymmetric-v2';
-const RETRIEVAL_SCHEMA_VERSION = 'answer-unit-v7';
+const RETRIEVAL_SCHEMA_VERSION = 'answer-unit-v8';
 
 const SEARCH_STOP_WORDS = new Set([
   'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'can', 'could', 'did', 'do', 'does', 'for', 'from',
@@ -110,33 +109,78 @@ function significantTokens(value) {
   return [...new Set(tokenizeSearchText(value).filter((token) => token.length > 1 && !SEARCH_STOP_WORDS.has(token)))];
 }
 
+function normalizeRequestedPhrase(value) {
+  return normalizedComparableText(value)
+    .replace(/^[\s"'‘’“”:,-]+|[\s"'‘’“”?.!,;:-]+$/gu, '')
+    .toLocaleLowerCase();
+}
+
+function explicitlyQuotedPhrases(value) {
+  const expression = /"([^"\n]+)"|“([^”\n]+)”|(?<![\p{L}\p{N}])'([^'\n]+)'(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])‘([^’\n]+)’(?![\p{L}\p{N}])/gu;
+  return [...new Set([...String(value || '').matchAll(expression)]
+    .map((match) => normalizeRequestedPhrase(match.slice(1).find(Boolean)))
+    .filter((phrase) => /[\p{L}\p{N}]/u.test(phrase)))];
+}
+
+function requestsLiteralQuote(query) {
+  return !/^\s*(?:why|how|what)\b/iu.test(query) || /\b(?:exact\s+(?:words|wording|quote)|where|which\s+(?:source|discourse|passage))\b/iu.test(query);
+}
+
 function quotedPhrases(value) {
+  const explicit = explicitlyQuotedPhrases(value);
+  if (explicit.length) return explicit;
   const phrases = [];
-  const add = (candidate, minimumWords = 1) => {
-    const phrase = normalizedComparableText(candidate)
-      .replace(/^[\s"'‘’“”:,-]+|[\s"'‘’“”?.!,;:-]+$/gu, '')
-      .toLocaleLowerCase();
+  const add = (candidate) => {
+    const phrase = normalizeRequestedPhrase(candidate);
     const words = phrase.match(/[\p{L}\p{N}]+/gu)?.length || 0;
-    if (phrase && words >= minimumWords && words <= 15 && !phrases.includes(phrase)) phrases.push(phrase);
+    if (words >= 3 && words <= 15 && !phrases.includes(phrase)) phrases.push(phrase);
   };
-  const expression = /"([^"\n]{3,})"|“([^”\n]{3,})”|'([^'\n]{3,})'|‘([^’\n]{3,})’/gu;
-  for (const match of String(value || '').matchAll(expression)) {
-    add(match.slice(1).find(Boolean));
-  }
   const raw = normalizedComparableText(value);
   for (const match of raw.matchAll(/\b(?:saying|said|phrase|statement|words)\b(?:\s+(?:that|of))?\s+(.+)$/giu)) {
-    add(match[1], 3);
+    add(match[1]);
   }
   return phrases;
 }
 
-function passageMatchesQuotedPhrases(row, phrases) {
-  if (!phrases.length) return false;
-  return (Array.isArray(row.matchedPassages) ? row.matchedPassages : [])
-    .some((passage) => {
-      const text = normalizedComparableText(passage.text).toLocaleLowerCase();
-      return phrases.every((phrase) => text.includes(phrase));
-    });
+function passageContainsPhrases(passage, phrases) {
+  if (!passage || !phrases.length) return false;
+  const text = normalizedComparableText(passage.text).toLocaleLowerCase();
+  return phrases.every((phrase) => {
+    const literal = phrase.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+    return new RegExp(`(?<![\\p{L}\\p{M}\\p{N}])${literal}(?![\\p{L}\\p{M}\\p{N}])`, 'u').test(text);
+  });
+}
+
+function requestedTaskEvidence(query, queryTokens = significantTokens(query), requireClause = false) {
+  if (/\b(?:bla\s+bla|word\s+salad|random\s+text|asdf|qwer|zxcv|gibberish)\b/iu.test(query)) return () => false;
+  const literalService = /\b(?:warrant(?:y|ies)|replacement part|timetable|departure time|arrival time)\b/iu.test(query)
+    || /\b(?:bus|train|flight|ferry)\b.*\b(?:departs?|arrives?|schedules?)\b/iu.test(query);
+  if (!requireClause && !literalService && !/\b(?:temperature|degrees?|watts?|voltage|lumens|diameter|radius|orbital|dosage|boil|cook|bake|heat|warm|cool|freeze|melt|weld|extinguish|ignite|puncture|tyre|tire|gasoline|battery|effluent|scalpel|tuberculosis|insulin|antibiotic|refrigerator|mileage|engine|sahara|desert|chemical|stadium|arena|illuminate|illumination|lighting|appliance|generator)\b/iu.test(query)) return null;
+  const requested = queryTokens.filter(token => !['use', 'using', 'suitable', 'provide', 'based'].includes(token));
+  const coverage = conceptCoverageFor(requested);
+  return (passage, questions = [], exact = false) => exact
+    || questions.some(question => coverage(question) >= 0.85)
+    || String(passage || '').split(/(?<=[.!?;])\s+|\n+|\b(?:because|whereas|although|but|instead(?:\s+of)?|rather\s+than|however|on\s+the\s+contrary)\b/iu)
+      .some(clause => coverage(clause) >= 0.85);
+}
+
+function namedDoctrineEvidence(query) {
+  const name = /\b([\p{L}\p{M}]{4,}?(?:ian|ism|ist))\s+(?:teachings?|doctrine|tradition|theology|school)\b/iu.exec(query)?.[1];
+  if (!name) return null;
+  const term = foldDiacritics(name).toLocaleLowerCase();
+  const root = term.replace(/(?:ian|ism|ist)$/u, '');
+  const relatedNames = term.endsWith('ian') ? [term, root, `${root}ianism`] : [term, `${root}ism`, `${root}ist`];
+  const subjects = new Set(relatedNames.flatMap(value => [value, `${value}s`]));
+  return passage => passage.isExact || tokenizeSearchText(foldDiacritics(`${passage.text} ${passage.associatedQuestion}`))
+    .some(token => subjects.has(token));
+}
+
+function isDisplayablePassage(passage, answer) {
+  return passage.contextComplete !== false && passage.storyComplete !== false && isCitableSwamiUnit({
+    ...passage,
+    author: passage.author || 'Swami',
+    displayText: answer,
+  });
 }
 
 function formatTsqueryTerm(term) {
@@ -151,6 +195,34 @@ function formatTsqueryTerm(term) {
   }
   const stripped = clean.replace(/['\\:!&|()<>*]/g, '');
   return stripped ? `'${stripped}'` : '';
+}
+
+function namedEventFor(query) {
+  const event = /\b(?:meaning|significance|interpretation|symbolism)\s+of\s+(?:the\s+)?([\p{L}]{3,}ing)\s+of\s+([\p{L}\p{M}\s-]{3,65})\(([^()]{4,55})\)/iu.exec(query);
+  if (!event) return null;
+  const [, action, subject, name] = event;
+  const words = significantTokens(foldDiacritics(name));
+  const object = significantTokens(foldDiacritics(subject)).at(-1);
+  return words.length >= 2 && words.length <= 4 && object
+    ? { action: foldDiacritics(action).toLocaleLowerCase(), object, name: words.join(' ') } : null;
+}
+
+function definedPracticesFor(query) {
+  const causal = /^\s*how\s+(?:do|does|can|could|will|would)\s+(.+?)\s+help\s+(?:in|to|with)\s+(.+)$/iu.exec(query);
+  if (!causal) return null;
+  const definitions = causal[1].split(/\s+and\s+/iu);
+  if (definitions.length !== 2) return null;
+  const alternatives = definitions.map(text => {
+    const definition = /^\s*(.+?)\s+\(([\p{L}\p{M}]{3,24})\)\s*$/u.exec(text);
+    if (!definition) return [];
+    const [, label, name] = definition;
+    const normalize = value => tokenizeSearchText(foldDiacritics(value)).join(' ');
+    return [...new Set([name, label, ...getSpiritualVariants(normalize(name))].map(normalize))].filter(Boolean);
+  });
+  const practices = alternatives.map((terms, index) => terms.filter(term => !alternatives[1 - index].includes(term)));
+  const outcome = significantTokens(foldDiacritics(causal[2]));
+  return practices.every(practice => practice.length > 0) && outcome.length >= 2
+    ? { practices, outcome } : null;
 }
 
 function buildLexicalQuery(question, { expandSpiritual = false } = {}) {
@@ -230,14 +302,24 @@ function buildLexicalQuery(question, { expandSpiritual = false } = {}) {
     // Single concept: keep standard broad OR format for websearch_to_tsquery and regression tests
     return singleClusterTerms[0].join(' OR ');
   }
-  return clusters.join(' & ');
+  const fullQuery = clusters.join(' & ');
+  const relationship = definedPracticesFor(question);
+  if (relationship) {
+    const aliases = relationship.practices.map(terms => `(${terms.map(formatTsqueryTerm).join(' | ')})`);
+    return `(${fullQuery}) | (${aliases.join(' & ')})`;
+  }
+  const event = namedEventFor(question);
+  if (!event) return fullQuery;
+  const action = [event.action, stemToken(event.action)].filter((value, index, all) => all.indexOf(value) === index);
+  return `(${fullQuery}) | (${formatTsqueryTerm(event.name)}) | ((${action.map(formatTsqueryTerm).join(' | ')}) & ${formatTsqueryTerm(event.object)})`;
 }
+
+const STEM_INFLECTIONS = Object.freeze({ baked: 'bake', baking: 'bake', cured: 'cure', curing: 'cure', driving: 'drive', drove: 'drive', frozen: 'freeze', freezing: 'freeze', made: 'make', making: 'make', ran: 'run', bought: 'buy', sold: 'sell', fed: 'feed', ate: 'eat', eaten: 'eat', drank: 'drink', drunk: 'drink' });
 
 function stemToken(word) {
   if (!word || typeof word !== 'string') return '';
   const w = word.toLocaleLowerCase();
-  const inflections = { baked: 'bake', baking: 'bake', cured: 'cure', curing: 'cure', driving: 'drive', drove: 'drive', frozen: 'freeze', freezing: 'freeze', made: 'make', making: 'make', ran: 'run', bought: 'buy', sold: 'sell', fed: 'feed', ate: 'eat', eaten: 'eat', drank: 'drink', drunk: 'drink' };
-  if (inflections[w]) return inflections[w];
+  if (Object.hasOwn(STEM_INFLECTIONS, w)) return STEM_INFLECTIONS[w];
   if (w.length <= 3) return w;
   if (w.endsWith('sses')) return w.slice(0, -2);
   if (w.endsWith('ies') && w.length > 4) return w.slice(0, -3) + 'y';
@@ -261,6 +343,40 @@ function stemToken(word) {
   return w;
 }
 
+const SMALL_CARDINALS = 'zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split(' ');
+const CARDINAL_TENS = ['', '', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety'];
+const COUNTED_SUBJECT = new RegExp(`\\b(?:([1-9]\\d)|(${CARDINAL_TENS.slice(2).join('|')})(?:[\\s\\p{Pd}]+(${SMALL_CARDINALS.slice(1, 10).join('|')}))?|(${SMALL_CARDINALS.slice(10).join('|')}))\\s+(\\p{L}{2,}s)\\b`, 'giu');
+
+function countedSubjects(text) {
+  return [...String(text).matchAll(COUNTED_SUBJECT)].map(([, digits, tens, ones, short, noun]) => {
+    const count = Number(digits) || (tens
+      ? CARDINAL_TENS.indexOf(tens.toLowerCase()) * 10 + (ones ? SMALL_CARDINALS.indexOf(ones.toLowerCase()) : 0)
+      : SMALL_CARDINALS.indexOf(short.toLowerCase()));
+    return `${count} ${noun.toLowerCase()}`;
+  });
+}
+
+function namedEventEvidence(event, text) {
+  const words = tokenizeSearchText(foldDiacritics(text));
+  const named = ` ${words.join(' ')} `.includes(` ${event.name} `);
+  const action = stemToken(event.action);
+  const object = stemToken(event.object);
+  let actionAt = -Infinity;
+  let objectAt = -Infinity;
+  let strength = named ? 1 : 0;
+  for (const [index, word] of words.entries()) {
+    const stem = stemToken(word);
+    if (stem === action) actionAt = index;
+    else if (stem === object) objectAt = index;
+    else continue;
+    if (Math.abs(actionAt - objectAt) > 48) continue;
+    const context = words.slice(Math.max(0, Math.min(actionAt, objectAt) - 18), index + 36).join(' ');
+    if (/\b(?:metaphorically|allegorically|symbolically|interpreted as|represents?|symboli[sz]es?|stands? for)\b/u.test(context)) return 3;
+    strength = Math.max(strength, /\b(?:means?|signifies?|depicted as|described as|corresponds? to)\b/u.test(context) ? 2 : 1);
+  }
+  return strength;
+}
+
 const CRITICAL_ACTION_VERBS = new Set([
   'heat', 'cook', 'bake', 'warm', 'cool', 'freeze',
   'burn', 'kill', 'cure', 'heal', 'destroy', 'clean', 'wash',
@@ -271,44 +387,60 @@ const CRITICAL_ACTION_VERBS = new Set([
   'ignite', 'extinguish', 'power', 'replace', 'increase', 'decrease', 'substitute', 'convert',
 ]);
 
+const PASSAGE_FOCUS_FRAMING = new Set([
+  'according', 'actual', 'asked', 'genuine', 'internal', 'mean', 'meaning', 'most', 'purpose', 'question', 'real',
+  'said', 'say', 'says', 'spiritual', 'told', 'true',
+]);
+
+function publicationLookup(value) {
+  return /\b(?:where|how)\b.*\b(?:get|find|receive|access|read|buy|purchase|order|download|obtain)\b.*\b(?:books?|discourses?|publications?|copies|texts?)\b/iu.test(value);
+}
+
+function passageFocusFor(query) {
+  const focusWords = value => significantTokens(foldDiacritics(value)).filter(word => word.length >= 3
+    && !PASSAGE_FOCUS_FRAMING.has(word)).map(stemToken);
+  const focus = new Set(focusWords(query).slice(0, 16));
+  if (focus.size < 5) return null;
+  const activity = /^\s*how\s+(?:does|can|could|would|will|might)\s+(\p{L}{3,}ing)\b/iu.exec(query)?.[1];
+  const actionStem = activity ? stemToken(foldDiacritics(activity)) : null;
+  return (text, title) => {
+    const passageHits = new Set();
+    let localHits = 0;
+    for (const clause of text.split(/[.!?;\n]+/u)) {
+      const hits = new Set(focusWords(clause).filter(word => focus.has(word)));
+      localHits = Math.max(localHits, hits.size);
+      for (const hit of hits) passageHits.add(hit);
+    }
+    const titleHits = new Set(focusWords(title).filter(word => focus.has(word)));
+    const score = (0.50 * passageHits.size + 0.35 * localHits + 0.15 * titleHits.size) / focus.size;
+    // Overlap with the outcome carries less weight without the requested activity.
+    return actionStem && !passageHits.has(actionStem) && !titleHits.has(actionStem) ? score / 4 : score;
+  };
+}
+
 function coverage(needles, haystack) {
   if (!needles.length) return 0;
   const values = new Set(tokenizeSearchText(haystack));
   return needles.filter((token) => values.has(token)).length / needles.length;
 }
 
-function conceptCoverage(needles, haystack) {
-  if (!needles.length) return 1;
-  const hayTokens = new Set(tokenizeSearchText(haystack));
-  const hayList = [...hayTokens];
-  const hayStems = new Set(hayList.map((t) => stemToken(t)));
-  let covered = 0;
-  for (const needle of needles) {
+function conceptCoverageFor(needles) {
+  if (!needles.length) return () => 1;
+  const concepts = needles.map(needle => {
     const cleanNeedle = needle.toLocaleLowerCase();
-    if (hayTokens.has(cleanNeedle)) {
-      covered++;
-      continue;
-    }
-    const needleStem = stemToken(cleanNeedle);
-    if (needleStem && hayStems.has(needleStem)) {
-      covered++;
-      continue;
-    }
-    const canonical = typeof getCanonicalSpiritualTerm === 'function' ? getCanonicalSpiritualTerm(needle) : null;
-    if (canonical) {
-      const cleanCanonical = canonical.toLocaleLowerCase();
-      if (hayTokens.has(cleanCanonical) || hayStems.has(stemToken(cleanCanonical))) {
-        covered++;
-        continue;
-      }
-    }
-    const variants = typeof getSpiritualVariants === 'function' ? getSpiritualVariants(needle) : [];
-    if (variants.some((v) => hayTokens.has(v.toLocaleLowerCase()) || hayTokens.has(foldDiacritics(v).toLocaleLowerCase()) || hayStems.has(stemToken(v)))) {
-      covered++;
-      continue;
-    }
-  }
-  return covered / needles.length;
+    const canonical = getCanonicalSpiritualTerm(needle)?.toLocaleLowerCase();
+    const variants = getSpiritualVariants(needle);
+    const tokens = new Set([cleanNeedle, canonical, ...variants.flatMap(variant => [variant.toLocaleLowerCase(),
+      foldDiacritics(variant).toLocaleLowerCase()])].filter(Boolean));
+    const stems = [...new Set([cleanNeedle, canonical, ...variants].filter(Boolean).map(stemToken))];
+    return { tokens: [...tokens], stems };
+  });
+  return (haystack) => {
+    const tokens = new Set(tokenizeSearchText(haystack));
+    const stems = new Set([...tokens].map(stemToken));
+    return concepts.filter(concept => concept.tokens.some(token => tokens.has(token))
+      || concept.stems.some(stem => stems.has(stem))).length / concepts.length;
+  };
 }
 
 function questionIntent(value) {
@@ -347,8 +479,15 @@ function intentSignals(query, row) {
     }
   }
   if (intent === 'where') {
-    if (/\b(address|located|location|visit|meet|phone|contact|city|village|country)\b/i.test(beginning)) positive += 0.45;
-    if (/\b(?:where (?:is|can|to))\b/i.test(title)) positive += 0.40;
+    if (publicationLookup(query)) {
+      const item = /\b(?:books?|discourses?|publications?|copies|texts?)\b/iu;
+      const access = /\b(?:available|download|website|published online|purchase|order|obtain|can (?:get|read|receive|find|access))\b/iu;
+      if (access.test(beginning) && item.test(`${title} ${beginning}`)) positive += 0.65;
+      if (publicationLookup(title)) positive += 0.40;
+    } else {
+      if (/\b(address|located|location|visit|meet|phone|contact|city|village|country)\b/i.test(beginning)) positive += 0.45;
+      if (/\b(?:where (?:is|can|to))\b/i.test(title)) positive += 0.40;
+    }
   }
   if (intent === 'when' && /\b(?:in|on|during|before|after)\s+(?:the\s+)?(?:year\s+)?\d{2,4}\b/i.test(beginning)) positive += 0.45;
   if (intent === 'how' && /\b(first|next|then|finally|method|process|steps?)\b/i.test(beginning)) positive += 0.35;
@@ -428,6 +567,24 @@ function rerankMatches(rows, query, limit = 5) {
 }
 
 function rerankPassageMatches(rows, query, limit = 5, threshold = null) {
+  const explicitPhrases = explicitlyQuotedPhrases(query);
+  const literalQuoteLookup = explicitPhrases.length > 0 && requestsLiteralQuote(query);
+  const cleanQuery = normalizedComparableText(query).toLocaleLowerCase().replace(/[?.,!;:\s-]+/gu, ' ').trim();
+  const queryTokens = significantTokens(cleanQuery);
+  const framedTopic = /^\s*(?:a\s+)?(?:question|query)\s+(?:on|about|regarding)\s+(.+?)\s*[?.!]?\s*$/iu.exec(query);
+  const broadTopic = framedTopic && significantTokens(framedTopic[1]).length <= 1;
+  const topicCoverage = broadTopic ? conceptCoverageFor(significantTokens(framedTopic[1])) : null;
+  const checkTask = requestedTaskEvidence(query, queryTokens);
+  const checkDoctrine = namedDoctrineEvidence(query);
+  const namedEvent = explicitPhrases.length ? null : namedEventFor(query);
+  const relationship = explicitPhrases.length ? null : definedPracticesFor(query);
+  const outcomeCoverage = relationship ? conceptCoverageFor(relationship.outcome) : null;
+  const counts = explicitPhrases.length ? [] : countedSubjects(query);
+  const qIntent = questionIntent(query);
+  const queryActionVerbs = queryTokens.filter(token => CRITICAL_ACTION_VERBS.has(stemToken(token)));
+  const queryCoverage = conceptCoverageFor(queryTokens);
+  const actionCoverage = conceptCoverageFor(queryActionVerbs);
+  const passageFocus = explicitPhrases.length ? null : passageFocusFor(query);
   const records = new Map();
   for (const row of rows) {
     const key = String(row.sourceId);
@@ -437,13 +594,11 @@ function rerankPassageMatches(rows, query, limit = 5, threshold = null) {
 
   const rankedRecords = [];
   for (const sourceRows of records.values()) {
-    const cleanQuery = normalizedComparableText(query).toLocaleLowerCase().replace(/[?.,!;:\s-]+/gu, ' ').trim();
     const cleanTitle = normalizedComparableText(sourceRows[0]?.question || '').toLocaleLowerCase().replace(/[?.,!;:\s-]+/gu, ' ').trim();
     const exactQuestionMatch = Boolean(cleanQuery && cleanTitle && cleanQuery === cleanTitle);
     const titlePhraseMatch = Boolean(
       cleanQuery && cleanTitle && cleanQuery.length >= 8 && (cleanTitle.includes(cleanQuery) || cleanQuery.includes(cleanTitle))
     );
-    const queryTokens = significantTokens(cleanQuery);
     const titleCoverage = coverage(queryTokens, cleanTitle);
 
     const mappedPassages = sourceRows.map((row) => {
@@ -523,7 +678,28 @@ function rerankPassageMatches(rows, query, limit = 5, threshold = null) {
       };
     });
 
+    const displayable = new Set(mappedPassages.filter(passage => isDisplayablePassage(passage, sourceRows[0]?.answer)));
+    const isDisplayable = passage => displayable.has(passage);
+    const onNamedDoctrine = checkDoctrine ? new Set(mappedPassages.filter(checkDoctrine)) : null;
+    const practiceEvidence = relationship ? new Map(mappedPassages.map(passage => {
+      if (passage.isExact) return [passage, 2];
+      const text = ` ${tokenizeSearchText(foldDiacritics(passage.text)).join(' ')} `;
+      const coversPractices = relationship.practices.every(terms => terms.some(term => text.includes(` ${term} `)));
+      return [passage, coversPractices ? 1 + Number(outcomeCoverage(passage.text) >= 0.66) : 0];
+    })) : null;
+    const eventEvidence = namedEvent
+      ? new Map(mappedPassages.map(passage => [passage, passage.isExact ? 3 : namedEventEvidence(namedEvent, passage.text)])) : null;
+    const withCount = counts.length ? new Set(mappedPassages.filter(passage => countedSubjects(passage.text).some(count => counts.includes(count)))) : null;
+    const quoted = new Set(explicitPhrases.length ? mappedPassages.filter(passage => passageContainsPhrases(passage, explicitPhrases)) : []);
     const passages = mappedPassages.sort((left, right) => (
+      Number(isDisplayable(right)) - Number(isDisplayable(left)) ||
+      (literalQuoteLookup ? 0 : Number(right.isExact) - Number(left.isExact)) ||
+      Number(quoted.has(right)) - Number(quoted.has(left)) ||
+      (topicCoverage ? topicCoverage(right.text) - topicCoverage(left.text) : 0) ||
+      (onNamedDoctrine ? Number(onNamedDoctrine.has(right)) - Number(onNamedDoctrine.has(left)) : 0) ||
+      (practiceEvidence ? practiceEvidence.get(right) - practiceEvidence.get(left) : 0) ||
+      (eventEvidence ? eventEvidence.get(right) - eventEvidence.get(left) : 0) ||
+      (withCount ? Number(withCount.has(right)) - Number(withCount.has(left)) : 0) ||
       right.relevanceScore - left.relevanceScore ||
       right.semanticSimilarity - left.semanticSimilarity ||
       right.lexicalScore - left.lexicalScore ||
@@ -533,32 +709,30 @@ function rerankPassageMatches(rows, query, limit = 5, threshold = null) {
     if (!passages.length) continue;
 
     const best = passages[0];
+    const countedSubject = withCount?.has(best) === true;
+    const eventStrength = eventEvidence?.get(best) || 0;
+    const practiceStrength = practiceEvidence?.get(best) || 0;
     const representative = sourceRows.find((row) => Number(row.passageIndex) === best.passageIndex) || sourceRows[0];
     const candidateCorpusText = `${best.text} ${cleanTitle} ${best.associatedQuestion || ''} ${representative.question || ''}`;
-    const substantiveCoverage = conceptCoverage(queryTokens, candidateCorpusText);
-    const actionOrPhysicalTask = /\b(?:temperature|degrees?|watts?|voltage|lumens|diameter|radius|orbital|dosage|boil|cook|bake|heat|warm|cool|freeze|melt|weld|extinguish|ignite|puncture|tyre|tire|gasoline|battery|effluent|scalpel|tuberculosis|insulin|antibiotic|refrigerator|mileage|engine|sahara|desert|chemical|stadium|arena|illuminate|illumination|lighting|appliance|generator)\b/iu.test(query);
-    const requestTokens = queryTokens.filter((token) => !['use', 'using', 'suitable', 'provide', 'based'].includes(token));
+    const substantiveCoverage = queryCoverage(candidateCorpusText);
     // Co-occurrence across a long document is not evidence for the requested task.
-    const nonsenseQuery = /\b(?:bla\s+bla|word\s+salad|random\s+text|asdf|qwer|zxcv|gibberish)\b/iu.test(query);
-    const taskSupported = !nonsenseQuery && (!actionOrPhysicalTask || best.isExact ||
-      (conceptCoverage(requestTokens, cleanTitle) >= 0.85) ||
-      (representative.question && conceptCoverage(requestTokens, representative.question) >= 0.85) ||
-      String(best.text || '').split(/(?<=[.!?;])\s+|\n+|\b(?:because|whereas|although|but|instead(?:\s+of)?|rather\s+than|however|on\s+the\s+contrary)\b/iu).some((clause) => conceptCoverage(requestTokens, clause) >= 0.85));
-    const authorSupported = passages.some((passage) => isCitableSwamiUnit({ author: passage.author || 'Swami', unitKind: passage.unitKind, text: passage.text, displayText: representative.answer }));
+    const taskSupported = (!broadTopic || best.isExact) && (!onNamedDoctrine || onNamedDoctrine.has(best))
+      && (!eventEvidence || eventStrength > 0)
+      && (!practiceEvidence || practiceStrength === 2)
+      && (!checkTask || checkTask(best.text, [cleanTitle, representative.question].filter(Boolean), best.isExact));
+    const authorSupported = isDisplayable(best);
 
     let unanchoredFactor = 1.0;
-    const qIntent = questionIntent(query);
-    const queryActionVerbs = queryTokens.filter((t) => CRITICAL_ACTION_VERBS.has(stemToken(t)));
     const decisionActionMissing = Boolean(
       (qIntent === 'decision' || queryActionVerbs.length > 0) &&
       queryActionVerbs.length > 0 &&
-      conceptCoverage(queryActionVerbs, candidateCorpusText) === 0
+      actionCoverage(candidateCorpusText) === 0
     );
 
     if (!best.isExact && best.semanticSimilarity < 0.65 && (best.discoverySimilarity || 0) < 0.60 && queryTokens.length >= 2 && (best.lexicalScore === 0 || !best.lexicalScore)) {
       if (decisionActionMissing) {
         unanchoredFactor = 0.15;
-      } else if (substantiveCoverage < 0.35) {
+      } else if (substantiveCoverage < 0.35 && !countedSubject && !eventStrength) {
         unanchoredFactor = Math.pow(Math.max(0.1, substantiveCoverage), 1.5);
       }
     } else if (decisionActionMissing && !best.isExact) {
@@ -566,7 +740,7 @@ function rerankPassageMatches(rows, query, limit = 5, threshold = null) {
     }
 
     const supportingPassages = passages.filter((passage, index) => (
-      index > 0 && passage.semanticSimilarity >= Math.max(0.35, best.semanticSimilarity - 0.12)
+      index > 0 && isDisplayable(passage) && passage.semanticSimilarity >= Math.max(0.35, best.semanticSimilarity - 0.12)
     )).length;
     const isGrounded = (best.semanticSimilarity >= 0.52 || (best.lexicalScore || 0) > 0 || best.isExact) && substantiveCoverage >= 0.40 && !decisionActionMissing;
     const supportBonus = isGrounded ? Math.min(0.03, supportingPassages * 0.015) : 0;
@@ -593,6 +767,12 @@ function rerankPassageMatches(rows, query, limit = 5, threshold = null) {
         decisionActionMissing,
         taskSupported,
         authorSupported,
+        topicRelevance: topicCoverage && authorSupported
+          ? 2 * topicCoverage(best.text) + topicCoverage(best.associatedQuestion) + topicCoverage(representative.question) : 0,
+        countedSubject,
+        namedEvent: eventStrength,
+        definedPractices: practiceStrength,
+        passageFocus: passageFocus && authorSupported ? passageFocus(best.text, cleanTitle) : 0,
         intent: intent.positive,
         intentConflict: intent.conflict,
       },
@@ -605,11 +785,7 @@ function rerankPassageMatches(rows, query, limit = 5, threshold = null) {
       ? `document:${String(row.sourceGroup)}`
       : `record:${String(row.sourceId)}`;
     const current = groups.get(key);
-    if (!current ||
-        row.relevanceScore > current.relevanceScore ||
-        (row.relevanceScore === current.relevanceScore && row.similarity > current.similarity)) {
-      groups.set(key, row);
-    }
+    if (!current || orderMatches([current, row], query, threshold)[0].sourceId === row.sourceId) groups.set(key, row);
   }
   return orderMatches([...groups.values()], query, threshold)
     .slice(0, Math.max(1, Number(limit) || 5));
@@ -713,49 +889,69 @@ function toVectorLiteral(values) {
 
 function orderMatches(rows, query = '', threshold = null) {
   const phrases = quotedPhrases(query);
-  const hasQuotedMatch = phrases.length && rows.some((row) => passageMatchesQuotedPhrases(row, phrases));
+  const explicit = explicitlyQuotedPhrases(query);
+  const allowPairedExplanation = !requestsLiteralQuote(query);
   const numericThreshold = threshold != null && Number.isFinite(Number(threshold)) ? Number(threshold) : null;
+  const candidates = rows.map((row) => ({
+    row,
+    score: Number(row.relevanceScore ?? row.similarity),
+    accepted: numericThreshold !== null && isAcceptedMatch(row, numericThreshold, explicit, allowPairedExplanation),
+    quoteMatch: passageContainsPhrases(row.matchedPassages?.[0], phrases),
+    paired: Boolean(row.rankingSignals?.exactQaDiscovery) && (!explicit.length || allowPairedExplanation),
+  }));
 
-  return [...rows]
+  return candidates
     .sort((a, b) => {
-      const aScore = Number(a.relevanceScore ?? a.similarity);
-      const bScore = Number(b.relevanceScore ?? b.similarity);
       if (numericThreshold !== null) {
-        const aEligible = aScore >= numericThreshold;
-        const bEligible = bScore >= numericThreshold;
+        if (a.accepted !== b.accepted) return Number(b.accepted) - Number(a.accepted);
+        const topicDifference = (b.row.rankingSignals?.topicRelevance || 0) - (a.row.rankingSignals?.topicRelevance || 0);
+        if (topicDifference) return topicDifference;
+        const practiceDifference = (b.row.rankingSignals?.definedPractices || 0) - (a.row.rankingSignals?.definedPractices || 0);
+        if (practiceDifference) return practiceDifference;
+        const aEligible = a.score >= numericThreshold;
+        const bEligible = b.score >= numericThreshold;
         if (aEligible !== bEligible) return Number(bEligible) - Number(aEligible);
       }
       return (
-        Number(Boolean(b.rankingSignals?.exactQaDiscovery)) - Number(Boolean(a.rankingSignals?.exactQaDiscovery)) ||
-        (hasQuotedMatch
-          ? Number(passageMatchesQuotedPhrases(b, phrases)) - Number(passageMatchesQuotedPhrases(a, phrases))
-          : 0) ||
-        bScore - aScore ||
-        Number(b.similarity) - Number(a.similarity) ||
-        String(a.sourceId).localeCompare(String(b.sourceId))
+        Number(b.paired) - Number(a.paired) ||
+        Number(b.quoteMatch) - Number(a.quoteMatch) ||
+        Number(b.row.rankingSignals?.countedSubject === true) - Number(a.row.rankingSignals?.countedSubject === true) ||
+        (b.row.rankingSignals?.namedEvent || 0) - (a.row.rankingSignals?.namedEvent || 0) ||
+        (b.score + 0.075 * (b.row.rankingSignals?.passageFocus || 0))
+          - (a.score + 0.075 * (a.row.rankingSignals?.passageFocus || 0)) ||
+        Number(b.row.similarity) - Number(a.row.similarity) ||
+        String(a.row.sourceId).localeCompare(String(b.row.sourceId))
       );
     })
-    .map((row, index) => ({ ...row, similarity: Number(row.similarity), relevanceRank: index + 1 }));
+    .map(({ row }, index) => ({ ...row, similarity: Number(row.similarity), relevanceRank: index + 1 }));
+}
+
+function isAcceptedMatch(match, threshold, explicitPhrases, allowPairedExplanation) {
+  const signals = match.rankingSignals;
+  const passage = match.matchedPassages?.[0];
+  if (signals?.authorSupported === false) return false;
+  if (passage && !isDisplayablePassage(passage, match.answer)) return false;
+  const score = Number(match.relevanceScore ?? match.similarity);
+  if (!Number.isFinite(score) || score < threshold) return false;
+  if (explicitPhrases.length && !allowPairedExplanation) return passageContainsPhrases(passage, explicitPhrases);
+  if (signals?.taskSupported === false || signals?.decisionActionMissing) return false;
+  if (explicitPhrases.length) {
+    return signals?.exactQaDiscovery === true || passageContainsPhrases(passage, explicitPhrases);
+  }
+  if (match.isExact || signals?.exactQaDiscovery || Number(match.similarity) >= 0.65) return true;
+  if ((signals?.countedSubject || signals?.namedEvent || signals?.definedPractices === 2) && Number(match.similarity) >= 0.45) return true;
+  const coverage = signals?.substantiveCoverage ?? 1;
+  return ((match.lexicalScore || 0) > 0 && coverage >= 0.35) ||
+    (score >= 0.55 && (coverage >= 0.35 || (match.discoverySimilarity || 0) >= 0.60)) ||
+    (coverage >= 0.35 && (match.similarity || 0) >= 0.50);
 }
 
 function buildSearchResponse(rows, threshold, query = '') {
   const numericThreshold = Number(threshold);
   const matches = orderMatches(rows, query, numericThreshold);
-  const phrases = quotedPhrases(query);
-  const acceptedMatch = matches.find((m) => {
-    if (m.rankingSignals?.taskSupported === false || m.rankingSignals?.authorSupported === false) return false;
-    if (m.rankingSignals?.decisionActionMissing) return false;
-    const score = Number(m.relevanceScore ?? m.similarity);
-    if (score < numericThreshold) return false;
-    if (m.isExact || m.rankingSignals?.exactQaDiscovery) return true;
-    if (phrases.length && passageMatchesQuotedPhrases(m, phrases)) return true;
-    if (Number(m.similarity) >= 0.65) return true;
-    const substantiveCoverage = m.rankingSignals?.substantiveCoverage ?? 1;
-    if ((m.lexicalScore || 0) > 0 && substantiveCoverage >= 0.35) return true;
-    if (score >= 0.55 && (substantiveCoverage >= 0.35 || (m.discoverySimilarity || 0) >= 0.60)) return true;
-    if (substantiveCoverage >= 0.35 && (m.similarity || 0) >= 0.50) return true;
-    return false;
-  }) || null;
+  const explicit = explicitlyQuotedPhrases(query);
+  const allowPairedExplanation = !requestsLiteralQuote(query);
+  const acceptedMatch = matches.find(match => isAcceptedMatch(match, numericThreshold, explicit, allowPairedExplanation)) || null;
   const strongMatch = Boolean(acceptedMatch);
   return {
     strongMatch,
@@ -788,6 +984,10 @@ module.exports = {
   buildPassageEmbeddingText,
   buildQueryEmbeddingText,
   buildLexicalQuery,
+  explicitlyQuotedPhrases,
+  requestsLiteralQuote,
+  passageContainsPhrases,
+  requestedTaskEvidence,
   extractRequestedPhrases: quotedPhrases,
   rerankMatches,
   rerankPassageMatches,

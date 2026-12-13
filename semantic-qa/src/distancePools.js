@@ -14,7 +14,7 @@ function createDistancePoolLease(createPool, { capacity = 4, idleMs = 60000 } = 
     if (entry.users === 0) void dispose(entry);
   };
 
-  return async function withDistancePool(config, callback) {
+  return async function withDistancePool(config, callback, { keepWarm = false } = {}) {
     // Exact configuration identity includes role and credentials. Keep only
     // a digest in the lease map so connections cannot share a cached corpus
     // across credentials, TLS settings or a different database.
@@ -36,6 +36,7 @@ function createDistancePoolLease(createPool, { capacity = 4, idleMs = 60000 } = 
       pool.on('error', () => retire(key, entry));
     }
     clearTimeout(entry.timer);
+    entry.keepWarm ||= keepWarm;
     entry.users++;
     try {
       return await callback(entry.pool);
@@ -44,7 +45,7 @@ function createDistancePoolLease(createPool, { capacity = 4, idleMs = 60000 } = 
       if (entry.users === 0) {
         if (entry.retired) {
           await dispose(entry);
-        } else {
+        } else if (!entry.keepWarm) {
           entry.timer = setTimeout(() => retire(key, entry), idleMs);
           entry.timer.unref();
         }

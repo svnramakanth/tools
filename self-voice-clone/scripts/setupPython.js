@@ -12,8 +12,9 @@ function run(command, args, cwd = toolDir) {
 
 function findPython() {
   const requested = String(process.env.SELF_VOICE_CLONE_BOOTSTRAP_PYTHON || '').trim();
-  for (const candidate of requested ? [requested] : ['python3.11', 'python3.12']) {
-    const result = spawnSync(candidate, ['-c', 'import sys; print(sys.version.split()[0])'], { encoding: 'utf8' });
+  const candidates = requested ? [requested] : ['python3.12', 'python3.11', 'python3', 'python'];
+  for (const candidate of candidates) {
+    const result = spawnSync(candidate, ['-c', 'import sys; sys.exit(0 if sys.version_info[:2] in [(3, 11), (3, 12)] else 1)'], { encoding: 'utf8' });
     if (result.status === 0) return candidate;
   }
   return null;

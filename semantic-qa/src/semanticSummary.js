@@ -1,4 +1,10 @@
-const { isCitableSwamiUnit } = require('./corpusStructure');
+const { isCitableSwamiUnit, sha256 } = require('./corpusStructure');
+const {
+  extractRequestedPhrases: extractQuotedPhrases,
+  explicitlyQuotedPhrases,
+  requestsLiteralQuote,
+  passageContainsPhrases,
+} = require('./core');
 const SUMMARY_MODE = 'verbatim-selection';
 const DEFAULT_MAX_RECORDS = 15;
 const DEFAULT_MAX_LINES = 3;
@@ -11,6 +17,7 @@ const MAX_PASSAGE_CHARACTERS = 720;
 const MAX_EVIDENCE_CONTEXT_CHARACTERS = 2200;
 const MIN_PASSAGE_CHARACTERS = 24;
 const MIN_RECORD_DENSE_SIMILARITY = 0.30;
+const sentenceSegmenter = typeof Intl?.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'sentence' }) : null;
 const ANSWER_CUE_ANY_RE = /(?:(?:answer|response)\s*[:\-]|[\p{L}\p{M}][^.?!:\n]{0,79}\s+(?:replied|answered|responded)\s*[:\-])/iu;
 
 function clampInteger(value, minimum, maximum, fallback) {
@@ -23,25 +30,6 @@ function normalizeEvidenceText(value) {
   return String(value || '').normalize('NFKC').trim().replace(/\s+/gu, ' ').toLocaleLowerCase();
 }
 
-function extractQuotedPhrases(value) {
-  const phrases = [];
-  const add = (candidate, minimumWords = 1) => {
-    const phrase = normalizeEvidenceText(candidate)
-      .replace(/^[\s"'‘’“”:,-]+|[\s"'‘’“”?.!,;:-]+$/gu, '');
-    const words = phrase.match(/[\p{L}\p{N}]+/gu)?.length || 0;
-    if (phrase && words >= minimumWords && words <= 15 && !phrases.includes(phrase)) phrases.push(phrase);
-  };
-  const expression = /"([^"\n]{3,})"|“([^”\n]{3,})”|'([^'\n]{3,})'|‘([^’\n]{3,})’/gu;
-  for (const match of String(value || '').matchAll(expression)) {
-    add(match.slice(1).find(Boolean));
-  }
-  const raw = normalizeEvidenceText(value);
-  for (const match of raw.matchAll(/\b(?:saying|said|phrase|statement|words)\b(?:\s+(?:that|of))?\s+(.+)$/giu)) {
-    add(match[1], 3);
-  }
-  return phrases;
-}
-
 function trimSpan(text, start, end) {
   let left = Math.max(0, start);
   let right = Math.min(text.length, end);
@@ -52,13 +40,14 @@ function trimSpan(text, start, end) {
 
 function sentenceSpans(text) {
   if (!text) return [];
-  if (typeof Intl?.Segmenter === 'function') {
-    const segmenter = new Intl.Segmenter(undefined, { granularity: 'sentence' });
-    return [...segmenter.segment(text)]
-      .map((segment) => trimSpan(text, segment.index, segment.index + segment.segment.length))
-      .filter((span) => span.end > span.start);
-  }
   const spans = [];
+  if (sentenceSegmenter) {
+    for (const segment of sentenceSegmenter.segment(text)) {
+      const span = trimSpan(text, segment.index, segment.index + segment.segment.length);
+      if (span.end > span.start) spans.push(span);
+    }
+    return spans;
+  }
   const expression = /[^.!?。！？\n]+(?:[.!?。！？]+|(?=\n|$))|\n+/gu;
   for (const match of text.matchAll(expression)) {
     const span = trimSpan(text, match.index, match.index + match[0].length);
@@ -210,6 +199,11 @@ function filterRelevantMatches(matches, threshold, {
       (Number(match.similarity) >= Number(minimumDenseSimilarity) ||
         match.matchedPassages?.some((passage) => passage.isExact === true))
     ));
+  const explicit = explicitlyQuotedPhrases(question);
+  if (explicit.length) return admitted.filter((match) => (
+    (!requestsLiteralQuote(question) && match.rankingSignals?.exactQaDiscovery === true) ||
+    match.matchedPassages?.some((passage) => passageContainsPhrases(passage, explicit))
+  )).slice(0, limit);
   const quotedPhrases = extractQuotedPhrases(question);
   if (quotedPhrases.length) {
     const quoteMatched = admitted.filter((match) => (
@@ -286,12 +280,15 @@ function buildEvidencePassages(matches) {
   return passages;
 }
 
-function selectGroundedEvidence(passages, limit, question = '') {
+function selectGroundedEvidence(passages, limit, question = '', preferredSourceId = null) {
   const boundedLimit = clampInteger(limit, 1, 15, 9);
+  const explicit = explicitlyQuotedPhrases(question);
+  const allowPairedExplanation = !requestsLiteralQuote(question);
   const candidates = passages
     .filter((passage) => (
       Number.isFinite(passage.semanticSimilarity) &&
       (passage.semanticSimilarity >= MIN_RECORD_DENSE_SIMILARITY || passage.exactQaDiscovery === true) &&
+      (!explicit.length || passageContainsPhrases(passage, explicit) || (allowPairedExplanation && passage.exactQaDiscovery)) &&
       validEvidence(passage)
     ))
     .sort((left, right) => (
@@ -336,12 +333,14 @@ function selectGroundedEvidence(passages, limit, question = '') {
       right.passage.semanticSimilarity - left.passage.semanticSimilarity
     ))
     .map((item) => item.passage);
-  const eligible = directlyMapped.length
+  const eligible = explicit.length && allowPairedExplanation && candidates[0].exactQaDiscovery ? candidates : directlyMapped.length
     ? directlyMapped
     : (quoteMatched.length ? quoteMatched : candidates);
+  const preferred = preferredSourceId && eligible.find(passage => String(passage.sourceId) === String(preferredSourceId));
+  const ordered = preferred && !quotedPhrases.length ? [preferred, ...eligible] : eligible;
   const selected = [];
   const usedSources = new Set();
-  for (const passage of eligible) {
+  for (const passage of ordered) {
     if (usedSources.has(String(passage.sourceId))) continue;
     selected.push(passage);
     usedSources.add(String(passage.sourceId));
@@ -350,14 +349,19 @@ function selectGroundedEvidence(passages, limit, question = '') {
   return selected;
 }
 
-function expandEvidenceContext(passage) {
+function expandEvidenceContext(passage, answerPassages) {
   const answer = String(passage.answer || '');
   if (!answer || !String(passage.text || '').trim()) return passage;
-  const indexed = splitAnswerForIndex(answer, { maxPassages: MAX_PASSAGES_PER_RECORD });
+  let indexed = answerPassages.get(answer);
+  if (!indexed) {
+    indexed = splitAnswerForIndex(answer, { maxPassages: MAX_PASSAGES_PER_RECORD });
+    answerPassages.set(answer, indexed);
+  }
+  const normalizedPassage = normalizeEvidenceText(passage.text);
   const centerIndex = indexed.findIndex((candidate) => (
     (Number.isFinite(Number(passage.start)) && Number.isFinite(Number(passage.end)) &&
       candidate.start === Number(passage.start) && candidate.end === Number(passage.end)) ||
-    normalizeEvidenceText(candidate.text) === normalizeEvidenceText(passage.text)
+    normalizeEvidenceText(candidate.text) === normalizedPassage
   ));
   if (centerIndex < 0) return passage;
 
@@ -395,6 +399,7 @@ function compactRelevantMatch(match) {
 async function buildSemanticSummary({
   question,
   matches,
+  acceptedSourceId = null,
   threshold,
   maxRecords = DEFAULT_MAX_RECORDS,
   maxLines = DEFAULT_MAX_LINES,
@@ -430,10 +435,12 @@ async function buildSemanticSummary({
     };
   }
 
+  const answerPassages = new Map();
   const selected = selectGroundedEvidence(
-    passages.map(expandEvidenceContext).filter(validEvidence),
+    passages.map(passage => expandEvidenceContext(passage, answerPassages)).filter(validEvidence),
     Math.min(15, Math.max(1, Number(maxRecords) || DEFAULT_MAX_RECORDS)),
     question,
+    acceptedSourceId,
   );
   const allowedSources = new Set(relevantMatches.map((match) => String(match.sourceId)));
   const candidateEvidence = selected
@@ -477,7 +484,9 @@ async function buildSemanticSummary({
     .slice(0, clampInteger(maxLines, 1, MAX_LINES, DEFAULT_MAX_LINES));
   const displayedExact = Boolean(selectedCandidates[0]?.exactQaDiscovery);
   const evidence = selectedCandidates
-    .map(({ exactQaDiscovery: _exactQaDiscovery, ...item }, index) => ({ ...item, evidenceNumber: index + 1 }));
+    .map(({ exactQaDiscovery: _exactQaDiscovery, ...item }, index) => ({
+      ...item, textHash: sha256(item.text), evidenceNumber: index + 1,
+    }));
   if (!evidence.length) return {
     relevantMatches: [],
     summary: { status: 'not_available', mode: SUMMARY_MODE, reason: 'no_complete_swami_evidence', evidence: [] },

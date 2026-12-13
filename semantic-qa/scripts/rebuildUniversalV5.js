@@ -14,7 +14,7 @@ async function run() {
     mapping,
     mode,
     ollamaBaseUrl: process.env.UNIVERSAL_OLLAMA_URL || 'http://127.0.0.1:11434',
-    model: process.env.UNIVERSAL_EMBEDDING_MODEL || 'embeddinggemma',
+    model: 'bge-m3',
     fetchSize: Number(process.env.UNIVERSAL_SYNC_FETCH_SIZE || 250),
     embeddingBatchSize: Number(process.env.UNIVERSAL_EMBEDDING_BATCH_SIZE || 64),
   });

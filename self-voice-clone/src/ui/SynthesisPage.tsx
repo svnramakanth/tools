@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
+import { toolSegments, toolUrl, useLocation } from "../../../src/ui/navigation.mjs";
+import { VoiceCloneNavigationContext } from "./navigation";
 import {
   cancelSmokeTest,
   cancelSynthesis,
@@ -35,6 +37,12 @@ function summarizeCloneIdentity(download: any) {
 }
 
 export default function SynthesisPage() {
+  const { homePath, navigate } = useContext(VoiceCloneNavigationContext);
+  const location = useLocation();
+  const [, jobType, routeJobId] = toolSegments(location.pathname, homePath);
+  const synthesisId = jobType === "jobs" ? routeJobId : undefined;
+  const smokeId = jobType === "diagnostics" ? routeJobId : undefined;
+  const profileId = location.searchParams.get("profile") || "";
   const [job, setJob] = useState<any>(null);
   const [download, setDownload] = useState<any>(null);
   const [profiles, setProfiles] = useState<any[]>([]);
@@ -43,32 +51,55 @@ export default function SynthesisPage() {
   const [smokeLoading, setSmokeLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [retry, setRetry] = useState(0);
 
-  async function waitForSynthesis(jobId: string) {
-    for (;;) {
-      const preview = (await getSynthesisPreview(jobId)) as any;
-      setJob(preview);
-      const status = String(preview.status || "").toLowerCase();
-      if (status === "completed" || status === "completed_partial") {
-        return preview;
-      }
-      if (status === "failed" || status === "cancelled") {
-        const progress = preview.request?.progress;
-        throw new Error(progress?.message || "Synthesis failed on the server.");
-      }
-      await new Promise((resolve) => window.setTimeout(resolve, 2500));
-    }
-  }
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    setJob(null);
+    setDownload(null);
+    setSmokeTest(null);
+    setLoading(Boolean(synthesisId));
+    setSmokeLoading(Boolean(smokeId));
+    if (synthesisId || smokeId) setError(null);
 
-  async function waitForSmokeTest(jobId: string) {
-    for (;;) {
-      const status = await getSmokeTestStatus(jobId);
-      setSmokeTest(status);
-      const state = String(status.status || "").toLowerCase();
-      if (["completed", "failed", "cancelled"].includes(state)) return status;
-      await new Promise((resolve) => window.setTimeout(resolve, 2500));
+    async function poll() {
+      try {
+        if (synthesisId) {
+          const preview = (await getSynthesisPreview(synthesisId)) as any;
+          if (!active) return;
+          setJob(preview);
+          const status = String(preview.status || "").toLowerCase();
+          if (["completed", "completed_partial"].includes(status)) {
+            const response = await getSynthesisDownloadUrl(synthesisId);
+            if (active) { setDownload(response); setLoading(false); }
+            return;
+          }
+          if (["failed", "cancelled"].includes(status)) {
+            setLoading(false);
+            return;
+          }
+        } else if (smokeId) {
+          const status = await getSmokeTestStatus(smokeId);
+          if (!active) return;
+          setSmokeTest(status);
+          if (["completed", "failed", "cancelled"].includes(String(status.status || "").toLowerCase())) {
+            setSmokeLoading(false);
+            return;
+          }
+        }
+        timer = window.setTimeout(poll, 2500);
+      } catch (caught) {
+        if (!active) return;
+        setError(caught instanceof Error ? caught.message : "Job status is unavailable.");
+        setLoading(false);
+        setSmokeLoading(false);
+      }
     }
-  }
+
+    if (synthesisId || smokeId) void poll();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [synthesisId, smokeId, retry]);
 
   useEffect(() => {
     listVoiceProfiles().then((response) => setProfiles(response.items ?? [])).catch(() => setProfiles([]));
@@ -93,7 +124,6 @@ export default function SynthesisPage() {
             setJob(null);
             setDownload(null);
             setLoading(true);
-            let activeJobId: string | null = null;
             try {
               const data = new FormData(event.currentTarget);
               const response = await submitSynthesis({
@@ -106,24 +136,17 @@ export default function SynthesisPage() {
                 locale: String(data.get("locale")),
                 require_native_master: data.get("require_native_master") !== null,
               });
-              activeJobId = response.job_id;
-              setJob(response);
-              await waitForSynthesis(response.job_id);
-              const downloadResponse = await getSynthesisDownloadUrl(response.job_id);
-              setDownload(downloadResponse);
+              navigate(toolUrl(homePath, ["synthesis", "jobs", response.job_id], { profile: profileId }));
+              if (response.job_id === synthesisId) setRetry((current) => current + 1);
             } catch (submitError) {
-              if (activeJobId) {
-                await cancelSynthesis(activeJobId).catch(() => null);
-              }
               setError(submitError instanceof Error ? submitError.message : "Generation failed");
-            } finally {
               setLoading(false);
             }
           }}
         >
           <label>
             Voice profile
-            <select name="voice_profile_id" required defaultValue="">
+            <select name="voice_profile_id" required value={profileId} onChange={(event) => navigate(toolUrl(homePath, ["synthesis"], { profile: event.target.value }))}>
               <option value="" disabled>Select your voice profile</option>
               {profiles.map((item) => (
                 <option key={item.id} value={item.id}>{item.name} ({item.id.slice(0, 8)})</option>
@@ -186,8 +209,7 @@ export default function SynthesisPage() {
               type="button"
               disabled={smokeLoading || loading}
               onClick={async () => {
-                const select = document.querySelector<HTMLSelectElement>('select[name="voice_profile_id"]');
-                const voiceProfileId = select?.value || "";
+                const voiceProfileId = profileId;
                 if (!voiceProfileId) {
                   setError("Select a voice profile before running smoke/mock diagnostics.");
                   return;
@@ -197,11 +219,10 @@ export default function SynthesisPage() {
                 setError(null);
                 try {
                   const created = await startSmokeTest({ voice_profile_id: voiceProfileId, mode: "preview", engine_name: "voxcpm2", candidate_limit: 3 });
-                  setSmokeTest(created);
-                  await waitForSmokeTest(created.job_id);
+                  navigate(toolUrl(homePath, ["synthesis", "diagnostics", created.job_id], { profile: profileId }));
+                  if (created.job_id === smokeId) setRetry((current) => current + 1);
                 } catch (caught) {
                   setError(caught instanceof Error ? caught.message : "Smoke/mock test failed.");
-                } finally {
                   setSmokeLoading(false);
                 }
               }}

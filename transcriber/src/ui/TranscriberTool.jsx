@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { followLink, navigateTo, toolSegments, toolUrl, useLocation } from '../../../src/ui/navigation.mjs';
 import './transcriber.css';
 
 const STANDALONE_RUNTIME = {
@@ -135,12 +136,15 @@ function Diagnostics({ report, loading, onRefresh }) {
 
 export default function TranscriberTool({ runtime: runtimeProp }) {
   const runtime = useMemo(() => ({ ...STANDALONE_RUNTIME, ...(runtimeProp || {}) }), [runtimeProp]);
+  const { pathname } = useLocation();
+  const [section, detail] = toolSegments(pathname, runtime.homePath);
+  const jobId = section === 'jobs' ? detail : '';
+  const jobUrl = (id) => toolUrl(runtime.homePath, ['jobs', id]);
   const [health, setHealth] = useState(null);
   const [healthBusy, setHealthBusy] = useState(true);
   const [jobs, setJobs] = useState([]);
   const [currentJob, setCurrentJob] = useState(null);
   const [file, setFile] = useState(null);
-  const [operation, setOperation] = useState('transcribe');
   const [engine, setEngine] = useState('whisper');
   const [model, setModel] = useState('small');
   const [chunkMinutes, setChunkMinutes] = useState(10);
@@ -152,6 +156,7 @@ export default function TranscriberTool({ runtime: runtimeProp }) {
   const fileInputRef = useRef(null);
   const eventSourceRef = useRef(null);
   const logRef = useRef(null);
+  const operation = section === 'extract-audio' || (jobId && currentJob?.operation === 'extract_audio') ? 'extract_audio' : 'transcribe';
 
   const loadHealth = useCallback(async () => {
     setHealthBusy(true);
@@ -208,8 +213,27 @@ export default function TranscriberTool({ runtime: runtimeProp }) {
   useEffect(() => {
     void loadHealth();
     void loadJobs();
-    return () => eventSourceRef.current?.close();
   }, [loadHealth, loadJobs]);
+
+  useEffect(() => {
+    let active = true;
+    setCurrentJob(null);
+    setPreview('');
+    if (jobId) {
+      setError('');
+      setBusy(true);
+      request(runtime, `/jobs/${encodeURIComponent(jobId)}`).then(({ job }) => {
+        if (!active) return;
+        setCurrentJob(job);
+        setBusy(false);
+        if (ACTIVE_STATUSES.has(job.status)) followJob(job.id);
+        else void loadPreview(job);
+      }).catch((reason) => {
+        if (active) { setError(reason.message); setBusy(false); }
+      });
+    } else setBusy(false);
+    return () => { active = false; eventSourceRef.current?.close(); };
+  }, [runtime, jobId, followJob, loadPreview]);
 
   useEffect(() => {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
@@ -233,9 +257,8 @@ export default function TranscriberTool({ runtime: runtimeProp }) {
       body.append('chunkSeconds', String(chunkSeconds));
       body.append('language', language);
       const payload = await request(runtime, '/jobs', { method: 'POST', body });
-      setCurrentJob(payload.job);
       setJobs((existing) => [payload.job, ...existing.filter((job) => job.id !== payload.job.id)]);
-      followJob(payload.jobId);
+      navigateTo(jobUrl(payload.jobId));
     } catch (startError) {
       setError(startError.message);
       setBusy(false);
@@ -257,8 +280,7 @@ export default function TranscriberTool({ runtime: runtimeProp }) {
       await request(runtime, `/jobs/${encodeURIComponent(job.id)}/delete`, { method: 'POST', body: {} });
       setJobs((existing) => existing.filter((item) => item.id !== job.id));
       if (currentJob?.id === job.id) {
-        setCurrentJob(null);
-        setPreview('');
+        navigateTo(toolUrl(runtime.homePath, ['transcribe']), { replace: true });
       }
     } catch (deleteError) {
       setError(deleteError.message);
@@ -323,7 +345,7 @@ export default function TranscriberTool({ runtime: runtimeProp }) {
             <div className="transcriber-field-grid">
               <label>
                 <span>Task</span>
-                <select value={operation} onChange={(event) => setOperation(event.target.value)} disabled={running}>
+                <select value={operation} onChange={(event) => navigateTo(toolUrl(runtime.homePath, [event.target.value === 'extract_audio' ? 'extract-audio' : 'transcribe']))} disabled={running}>
                   <option value="transcribe">Transcribe media</option>
                   <option value="extract_audio">Extract audio from video (MP3)</option>
                 </select>
@@ -430,17 +452,10 @@ export default function TranscriberTool({ runtime: runtimeProp }) {
             <div className="transcriber-job-list">
               {jobs.map((job) => (
                 <div className="transcriber-job-row" key={job.id}>
-                  <button className="transcriber-job-select" type="button" onClick={async () => {
-                    try {
-                      const payload = await request(runtime, `/jobs/${encodeURIComponent(job.id)}`);
-                      setCurrentJob(payload.job);
-                      await loadPreview(payload.job);
-                      if (ACTIVE_STATUSES.has(payload.job.status)) followJob(payload.job.id);
-                    } catch (jobError) { setError(jobError.message); }
-                  }}>
+                  <a className="transcriber-job-select" href={jobUrl(job.id)} onClick={(event) => followLink(event, jobUrl(job.id))}>
                     <strong>{job.originalName}</strong>
                     <span className="hint">{new Date(job.createdAt).toLocaleString()} · {formatBytes(job.mediaBytes)} · {job.operation === 'extract_audio' ? 'MP3 extraction' : engineLabel(job)}</span>
-                  </button>
+                  </a>
                   <span className={`transcriber-status ${statusClass(job.status)}`}>{job.status}</span>
                   <div className="toolbar">
                     {job.artifacts?.txt ? <a className="btn" href={artifactUrl(job, 'txt')}>TXT</a> : null}

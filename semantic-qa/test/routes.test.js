@@ -4,6 +4,7 @@ const { once } = require('node:events');
 const { requireToolDep } = require('../requireToolDep');
 const { registerSemanticQaRoutes } = require('../src/registerRoutes');
 const { EMBEDDINGGEMMA_FORMAT, RETRIEVAL_SCHEMA_VERSION } = require('../src/core');
+const { applyLocalApiAuth } = require('../../src/localAuth');
 
 const express = requireToolDep('express');
 
@@ -19,6 +20,16 @@ function asPassage(row) {
 
 async function withServer(callback, overrides = {}) {
   const app = express();
+  if (overrides.authToken) {
+    const savedToken = process.env.TOOLS_AUTH_TOKEN;
+    try {
+      process.env.TOOLS_AUTH_TOKEN = overrides.authToken;
+      applyLocalApiAuth(app);
+    } finally {
+      if (savedToken === undefined) delete process.env.TOOLS_AUTH_TOKEN;
+      else process.env.TOOLS_AUTH_TOKEN = savedToken;
+    }
+  }
   const database = {
     testPostgresConnection: async () => ({ database: 'qa', user: 'reader' }),
     discoverSourceCatalog: async () => [],
@@ -40,6 +51,7 @@ async function withServer(callback, overrides = {}) {
     database,
     ollama,
     syncManager,
+    publicIndexUrl: overrides.publicIndexUrl || '',
     ...(overrides.deepSummaryManager ? { deepSummaryManager: overrides.deepSummaryManager } : {}),
     ...(overrides.distanceSearch ? { distanceSearch: overrides.distanceSearch } : {}),
   } });
@@ -62,6 +74,20 @@ test('health and source connection endpoints expose the expected contract', asyn
   assert.equal(response.status, 200);
   assert.equal((await response.json()).connection.database, 'qa');
 }));
+
+test('an index run link can load a completed run from database history', async () => {
+  const run = { id: 'sync_saved', mode: 'rebuild', status: 'completed', processed: 45, changed: 45, total: 45 };
+  await withServer(async (baseUrl) => {
+    const request = (id) => fetch(`${baseUrl}/api/index/runs/${id}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ indexConnection: { host: 'db', user: 'reader', database: 'index' } }),
+    });
+    const response = await request(run.id);
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).run, run);
+    assert.equal((await request('missing')).status, 404);
+  }, { database: { getIndexRun: async (_connection, id) => id === run.id ? run : null } });
+});
 
 test('Ollama hardware endpoint reports detected devices and actual model allocation', async () => withServer(async (baseUrl) => {
   const response = await fetch(`${baseUrl}/api/ollama/hardware`, {
@@ -609,10 +635,10 @@ test('document catalog and viewer return a reconstructed highlighted discourse',
   });
 });
 
-test('Deep Search starts an asynchronous role-aware job with the dedicated Qwen model', async () => {
+test('Deep Search starts an asynchronous role-aware job with bounded retrieval coverage', async () => {
   const started = [];
-  let exhaustiveCalls = 0;
-  let exhaustiveArguments = [];
+  let initialCalls = 0;
+  let initialArguments = [];
   const deepSummaryManager = {
     start: (config) => { started.push(config); return { id: 'deep-1', status: 'queued', phase: 'queued', processed: 0, total: 0, percent: 0 }; },
     get: () => ({ id: 'deep-1', status: 'running' }), cancel: () => ({ id: 'deep-1', status: 'running' }),
@@ -623,7 +649,7 @@ test('Deep Search starts an asynchronous role-aware job with the dedicated Qwen 
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         indexConnection: { host: 'db', user: 'writer', database: 'index' }, question: 'What does the phrase mean?',
-        searchMode: 'semantic', threshold: 0.49,
+        searchMode: 'semantic', threshold: 0.49, sourceType: 'qa',
         summary: { enabled: false, mode: 'deep', deepModel: 'qwen3:14b-q8_0', deepMaxRecords: 37, hardwarePreference: 'gpu' },
       }),
     });
@@ -633,31 +659,45 @@ test('Deep Search starts an asynchronous role-aware job with the dedicated Qwen 
   }, {
     database: {
       getIndexStatus: async () => ({
-        initialized: true, recordCount: 1,
+        initialized: true, recordCount: 1, passageCount: 19777,
         corpus: {
           embeddingModel: 'embeddinggemma', embeddingModelDigest: 'model-digest', embeddingDimension: 3,
           embeddingFormatVersion: EMBEDDINGGEMMA_FORMAT, retrievalSchemaVersion: RETRIEVAL_SCHEMA_VERSION,
         },
       }),
       searchAllPassageIndex: async (...args) => {
-        exhaustiveCalls += 1;
-        exhaustiveArguments = args;
-        return { hybrid: true, exhaustive: true, scannedPassages: 19777, rows: [asPassage({
+        initialCalls += 1;
+        initialArguments = args;
+        return { hybrid: true, candidatePassageKeys: [JSON.stringify(['meaning', 0])], rows: [asPassage({
           sourceId: 'meaning', question: 'Meaning', answer: 'The passage explains the phrase.', similarity: 0.8, metadata: {},
         })] };
+      },
+      searchPassageIndex: async (...args) => {
+        assert.equal(args[5], 'qa');
+        return { rows: [
+          asPassage({ sourceId: 'meaning', question: 'Meaning', answer: 'The passage explains the phrase.', similarity: 0.8 }),
+          asPassage({ sourceId: 'qa:extra', question: 'Extra', answer: 'A new passage.', similarity: 0.8 }),
+          asPassage({ sourceId: 'discourse:wrong', question: 'Another type', answer: 'Out of scope.', similarity: 0.95 }),
+        ] };
       },
     },
     deepSummaryManager,
   });
   assert.equal(started.length, 1);
-  assert.equal(exhaustiveCalls, 1);
+  assert.equal(initialCalls, 1);
   assert.equal(started[0].matches[0].sourceId, 'meaning');
-  assert.deepEqual(started[0].retrievalCoverage, { exhaustive: true, scannedPassages: 19777 });
+  assert.deepEqual(started[0].retrievalCoverage, {
+    exhaustive: false, scannedPassages: 1, totalPassages: 19777, initialCandidateCount: 1, retainedCandidateCount: 1,
+  });
+  const [probes] = await started[0].retrieveProbes(['Follow-up probe']);
+  assert.deepEqual(new Set(probes.map((row) => row.sourceId)), new Set(['meaning', 'qa:extra']));
+  assert.equal(started[0].retrievalCoverage.scannedPassages, 2);
   assert.equal(started[0].model, 'qwen3:14b-q8_0');
   assert.equal(started[0].parallelRequests, 1);
   assert.equal(started[0].requestTimeoutMs, 600000);
   assert.equal(started[0].maxRecords, 37);
-  assert.equal(exhaustiveArguments[4], 111);
+  assert.equal(initialArguments[4], 111);
+  assert.equal(initialArguments[6], 'qa');
   assert.equal(started[0].hardwarePreference, 'gpu');
 });
 
@@ -698,6 +738,7 @@ test('v4 remains available only for ordinary search during the role-aware rebuil
 test('distance search route delegates cleanly to distance engine and honors topK', async () => {
   let calledQuery;
   let calledLimit;
+  let calledSourceType;
   await withServer(async (baseUrl) => {
     const response = await fetch(`${baseUrl}/api/search`, {
       method: 'POST',
@@ -707,6 +748,7 @@ test('distance search route delegates cleanly to distance engine and honors topK
         question: 'meaning of gayatri mantra',
         searchMode: 'distance',
         topK: 15,
+        sourceType: 'discourse',
       }),
     });
     const payload = await response.json();
@@ -717,9 +759,10 @@ test('distance search route delegates cleanly to distance engine and honors topK
     assert.equal(payload.matches[0].title, 'Meaning of the Gayatri Mantra');
   }, {
     distanceSearch: {
-      searchDistanceCorpus: async (_pool, { query, limit }) => {
+      searchDistanceCorpus: async (_pool, { query, limit, sourceType }) => {
         calledQuery = query;
         calledLimit = limit;
+        calledSourceType = sourceType;
         return {
           query,
           totalFound: 1,
@@ -735,6 +778,7 @@ test('distance search route delegates cleanly to distance engine and honors topK
   });
   assert.equal(calledQuery, 'meaning of gayatri mantra');
   assert.equal(calledLimit, 15);
+  assert.equal(calledSourceType, 'discourse');
 });
 
 test('distance search route defaults topK to 35 when omitted by direct API callers', async () => {
@@ -767,4 +811,156 @@ test('distance search route defaults topK to 35 when omitted by direct API calle
     },
   });
   assert.equal(calledLimit, 35, 'Omitted topK must default to 35 for distance search');
+});
+
+test('distance search reuses results only for the same corpus revision and scope', async () => {
+  const pool = {};
+  let revision = 1;
+  let searches = 0;
+  await withServer(async (baseUrl) => {
+    const search = async (sourceType = 'all') => fetch(`${baseUrl}/api/search`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ indexConnection: { host: 'db', user: 'reader', database: 'index' },
+        question: 'Gayatri mantra', searchMode: 'distance', sourceType }),
+    }).then(response => response.json());
+    assert.equal((await search()).matches[0].title, 'revision 1');
+    assert.equal((await search()).matches[0].title, 'revision 1');
+    assert.equal(searches, 1);
+    await search('qa');
+    assert.equal(searches, 2);
+    revision++;
+    assert.equal((await search()).matches[0].title, 'revision 2');
+    assert.equal(searches, 3);
+  }, {
+    database: {
+      withDistancePool: async (_connection, search) => search(pool),
+      getCorpus: async () => ({ updatedAt: new Date(revision), recordCount: 1, retrievalSchemaVersion: RETRIEVAL_SCHEMA_VERSION }),
+    },
+    distanceSearch: {
+      searchDistanceCorpus: async () => {
+        searches++;
+        return { matches: [{ sourceId: 'qa:1', title: `revision ${revision}` }] };
+      },
+    },
+  });
+});
+
+test('semantic search reuses an identical response after checking corpus revision and model identity', async () => {
+  let revision = 1;
+  let embeddings = 0;
+  let digest = 'model-digest';
+  await withServer(async (baseUrl) => {
+    const search = (scope = 'all') => fetch(`${baseUrl}/api/search`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ indexConnection: { host: 'db', user: 'reader', database: 'index' },
+        question: 'What is devotion?', searchMode: 'semantic', sourceType: scope }),
+    });
+    const first = await (await search()).json();
+    assert.deepEqual(await (await search()).json(), first);
+    assert.equal(embeddings, 1);
+    await search('qa');
+    assert.equal(embeddings, 2);
+    revision++;
+    assert.equal((await search()).status, 200);
+    assert.equal(embeddings, 3);
+    digest = 'replaced-digest';
+    assert.equal((await search()).status, 409);
+    assert.equal(embeddings, 3);
+  }, {
+    database: {
+      getSearchIndexStatus: async () => ({ initialized: true, recordCount: 1, corpus: { updatedAt: new Date(revision),
+        embeddingModel: 'embeddinggemma', embeddingModelDigest: 'model-digest', embeddingDimension: 3,
+        embeddingFormatVersion: EMBEDDINGGEMMA_FORMAT, retrievalSchemaVersion: RETRIEVAL_SCHEMA_VERSION } }),
+      searchPassageIndex: async () => ({ hybrid: true, rows: [asPassage({ sourceId: 'qa:1', question: 'Devotion',
+        answer: 'Devotion is love of God.', similarity: 0.8 })] }),
+    },
+    ollama: {
+      getModelIdentity: async () => ({ digest }),
+      embedTexts: async () => { embeddings++; return [[0.1, 0.2, 0.3]]; },
+    },
+  });
+});
+
+test('website Semantic Search gives the accepted answer the visible slot before reference hits', async () => {
+  const env = {
+    SEMANTIC_QA_LOCAL_INDEX_URL: 'postgresql://reader@127.0.0.1/index',
+    SEMANTIC_QA_LOCAL_SOURCE_URL: 'postgresql://reader@127.0.0.1/source',
+    SEMANTIC_QA_LOCAL_WEBSITE_SNAPSHOT: '1',
+  };
+  const before = Object.fromEntries(Object.keys(env).map(name => [name, process.env[name]]));
+  Object.assign(process.env, env);
+  let referenceLookups = 0;
+  try {
+    await withServer(async baseUrl => {
+      const search = topK => fetch(`${baseUrl}/api/search`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: 'What is devotion?', searchMode: 'semantic', topK, threshold: 0.49 }),
+      }).then(response => response.json());
+      const single = await search(1);
+      assert.equal(single.matches[0].sourceId, single.acceptedMatch.sourceId);
+      assert.equal(referenceLookups, 0);
+      const multiple = await search(3);
+      assert.equal(multiple.matches[0].sourceId, multiple.acceptedMatch.sourceId);
+      assert.deepEqual(multiple.matches.map(row => row.sourceId), ['qa:1', 'community:2']);
+      assert.equal(referenceLookups, 1);
+    }, {
+      database: {
+        getSearchIndexStatus: async () => ({ initialized: true, recordCount: 1, corpus: {
+          embeddingModel: 'embeddinggemma', embeddingModelDigest: 'model-digest', embeddingDimension: 3,
+          embeddingFormatVersion: EMBEDDINGGEMMA_FORMAT, retrievalSchemaVersion: RETRIEVAL_SCHEMA_VERSION,
+        } }),
+        searchPassageIndex: async () => ({ hybrid: true, rows: [asPassage({ sourceId: 'qa:1', question: 'What is devotion?',
+          answer: 'Devotion is love of God.', similarity: 0.8 })] }),
+        searchReferenceIndex: async () => {
+          referenceLookups++;
+          return [{ sourceId: 'qa:1', referenceOnly: true }, { sourceId: 'community:2', exactTitle: true, referenceOnly: true }];
+        },
+      },
+    });
+  } finally {
+    for (const [name, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
+
+test('public search uses the server index and blocks admin and Deep Search requests', async () => {
+  const serverUrl = 'postgresql://reader@localhost/controlled';
+  await withServer(async (baseUrl) => {
+    const request = (path, body) => fetch(`${baseUrl}/api${path}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const health = await fetch(`${baseUrl}/api/capabilities`).then((response) => response.json());
+    assert.deepEqual(health, { ok: true, serverIndex: true, deepSearchEnabled: false });
+    const body = { question: 'What is devotion?', indexConnection: { connectionString: 'postgresql://elsewhere/other' } };
+    assert.equal((await request('/search', body)).status, 200);
+    assert.equal((await request('/search', { ...body, summary: { mode: 'deep' } })).status, 403);
+    assert.equal((await request('/sync', {})).status, 404);
+    assert.equal((await request('/source/test', {})).status, 404);
+    assert.equal((await request('/index/status', {})).status, 404);
+    const status = await fetch(`${baseUrl}/api/index/status`).then((response) => response.json());
+    assert.equal(status.ok, true);
+    assert.equal(status.ready, false);
+    assert.deepEqual(status.run, { status: 'running', processed: 200, total: 6010 });
+  }, {
+    publicIndexUrl: serverUrl,
+    database: {
+      getSearchIndexStatus: async (connection) => {
+        assert.equal(connection.connectionString, serverUrl);
+        return { initialized: false, corpus: null };
+      },
+      getLatestIndexRun: async (connection) => {
+        assert.equal(connection.connectionString, serverUrl);
+        return { status: 'running', processed: 200, total: 6010 };
+      },
+    },
+  });
+});
+
+test('the API token also protects differently capitalized Express routes', async () => {
+  await withServer(async (baseUrl) => {
+    assert.equal((await fetch(`${baseUrl}/API/health`)).status, 401);
+    assert.equal((await fetch(`${baseUrl}/API/health`, { headers: { Authorization: 'Bearer fixture-token' } })).status, 200);
+  }, { authToken: 'fixture-token' });
 });

@@ -8,9 +8,9 @@
     "dev": "node ../src/runPackageBin.js concurrently --kill-others=false \"node src/server.js\" \"node ../src/runPackageBin.js vite --config vite.config.js\"",
     "start": "node src/server.js",
     "setup:python": "node scripts/setupPython.js",
-    "test": "node --test test/*.test.js && python3 -m unittest discover -s test -p 'test_*.py'",
-    "test:node": "node --test test/*.test.js",
-    "test:python": "python3 -m unittest discover -s test -p 'test_*.py'",
+    "test": "node --test test/ && node scripts/runPythonTests.js",
+    "test:node": "node --test test/",
+    "test:python": "node scripts/runPythonTests.js",
     "build": "node ../src/runPackageBin.js vite build --config vite.config.js",
     "preview": "node ../src/runPackageBin.js vite preview --config vite.config.js --port 5177",
     "health": "node -e \"fetch('http://localhost:8791/api/health').then(r=>r.text()).then(t=>console.log(t)).catch(e=>{console.error(e.message); process.exit(1);})\""

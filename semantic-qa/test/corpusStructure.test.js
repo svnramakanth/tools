@@ -151,8 +151,10 @@ test('speaker-marked discourse without a recognized Swami transition is excluded
 test('QA answer text remains exact and defaults its author to Swami', () => {
   const text = 'Swami replied: Do the work.  Do not alter these spaces.';
   const parsed = parseAnswerUnits({ sourceId: 'qa:7', sourceType: 'qa', question: 'What should I do?', text });
-  assert.equal(parsed.units[0].text, text);
-  assert.equal(parsed.units[0].contentHash, sha256(text));
+  const answer = 'Do the work.  Do not alter these spaces.';
+  assert.equal(parsed.units[0].text, answer);
+  assert.equal(text.slice(parsed.units[0].start, parsed.units[0].end), answer);
+  assert.equal(parsed.units[0].contentHash, sha256(answer));
   assert.equal(parsed.units[0].author, 'Swami');
 });
 

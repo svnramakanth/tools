@@ -21,7 +21,11 @@
  *    Tier 1 (1M+), Tier 2 (600K), Tier 3 (250K), Tier 4 (0-50K). Title matches always outrank excerpt-only matches.
  */
 
-const { getCanonicalSpiritualTerm, getSpiritualVariants } = require('./spiritualEquivalents.js');
+const { foldDiacritics, getCanonicalSpiritualTerm, getSpiritualVariants } = require('./spiritualEquivalents.js');
+const { parseAnswerUnits, isCitableSwamiUnit } = require('./corpusStructure');
+const { extractRequestedPhrases, passageContainsPhrases, requestedTaskEvidence, requestsLiteralQuote } = require('./core');
+const { domainConcepts, domainEvidence, domainQueryPhrases } = require('./distanceDomainPhrases');
+const { isDiscourseSource, sourceTypeOf, sourceTypePredicate } = require('./sourceScope');
 const { addSingleUnitTitles, retrieveSingleUnitTitles } = require('./distanceTitleShortlist.js');
 const {
   retrieveEnglishBodyCandidates, addEnglishBodyCandidates, englishBodyBoost,
@@ -189,7 +193,7 @@ const GENERIC_WORDS = new Set([
   'a', 'about', 'above', 'after', 'again', 'all', 'also', 'am', 'an', 'and', 'any', 'are', 'as', 'at',
   'be', 'because', 'been', 'before', 'being', 'below', 'between', 'both', 'but', 'by',
   'can', 'could', 'did', 'do', 'does', 'doing', 'down', 'during',
-  'each', 'explain', 'few', 'for', 'from', 'further', 'give',
+  'each', 'explain', 'few', 'for', 'from', 'further', 'give', 'go', 'goes',
   'had', 'has', 'have', 'having', 'he', 'her', 'here', 'hers', 'herself', 'him', 'himself', 'his', 'how',
   'i', 'if', 'in', 'into', 'is', 'it', 'its', 'itself', 'just',
   'kindly', 'me', 'more', 'most', 'my', 'myself',
@@ -632,16 +636,6 @@ function classifyQueryTokens(qTokens) {
   return { subjects: uniqueSubjects, intents: uniqueIntents, modifiers };
 }
 
-/**
- * Generalized Sanskrit & Linguistic Transliteration Canonicalizer with Unicode / IAST Folding
- */
-function foldDiacritics(str) {
-  if (!str || typeof str !== 'string') return '';
-  return str
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-}
-
 function canonicalizeSpiritualTerm(term) {
   if (!term || typeof term !== 'string') return '';
   const cached = termCanonicalCache.get(term);
@@ -712,24 +706,21 @@ function normalizeSpiritual(text) {
     .split(/\s+/)
     .filter(Boolean);
 
-  let out = '';
+  const normalized = [];
   for (let i = 0; i < words.length; i++) {
-    const w1 = canonicalizeSpiritualTerm(words[i]);
-    const w2 = i + 1 < words.length ? canonicalizeSpiritualTerm(words[i + 1]) : null;
+    const word = canonicalizeSpiritualTerm(words[i]);
 
     // Composite phrase handling: "sandhya vandanam" -> canonical ritual concept "sandhyavandanam"
     // Leaves component words "sandhya" and "vandanam" completely independent when used individually.
-    if (w1 === 'sandhya' && w2 === 'vandanam') {
-      out += (out ? ' ' : '') + 'sandhyavandanam';
+    if (word === 'sandhya' && canonicalizeSpiritualTerm(words[i + 1]) === 'vandanam') {
+      normalized.push('sandhyavandanam');
       i++;
       continue;
     }
 
-    if (w1) {
-      out += (out ? ' ' : '') + w1;
-    }
+    if (word) normalized.push(word);
   }
-  return out;
+  return normalized.join(' ');
 }
 
 /**
@@ -798,22 +789,15 @@ function formatDate(dateValue) {
  * while preserving full multi-word query phrase matching:
  * <u><b><i>The meaning of Gayatri is</i></b></u>
  */
-function highlightSnippet(text, queryInput) {
+function highlightSnippet(text, queryInput, evidenceWords = []) {
   if (!text) return '';
   const queryStr = Array.isArray(queryInput) ? queryInput.join(' ') : String(queryInput || '');
   if (!queryStr.trim()) return escapeHtml(text);
 
   const normQuery = normalizeSpiritual(queryStr);
   const qTokens = normQuery.split(' ').filter(Boolean);
-  const contentWords = new Set(qTokens.filter(w => !GENERIC_WORDS.has(w)));
-
-  if (contentWords.has('meaning')) {
-    contentWords.add('means');
-    contentWords.add('meant');
-  }
-  if (contentWords.has('real')) {
-    contentWords.add('actual');
-  }
+  const { subjects } = classifyQueryTokens(qTokens);
+  const contentWords = new Set([...subjects, ...evidenceWords]);
 
   // Build query n-grams (length >= 2) that contain at least one content word
   const queryNgrams = new Set();
@@ -825,9 +809,10 @@ function highlightSnippet(text, queryInput) {
       }
     }
   }
+  for (const phrase of extractRequestedPhrases(queryStr)) queryNgrams.add(normalizeSpiritual(phrase));
 
   // Tokenize target text into words and separators preserving original casing & punctuation
-  const tokenMatches = [...text.matchAll(/([\p{L}\p{N}]+)|([^\p{L}\p{N}]+)/gu)];
+  const tokenMatches = [...text.matchAll(/([\p{L}\p{N}\p{M}]+)|([^\p{L}\p{N}\p{M}]+)/gu)];
   const tokens = tokenMatches.map(m => ({
     text: m[0],
     isWord: Boolean(m[1]),
@@ -851,7 +836,8 @@ function highlightSnippet(text, queryInput) {
   }
 
   // 2. Query n-gram matches across words
-  for (let len = Math.min(wordIndices.length, 6); len >= 2; len--) {
+  const phraseLengths = new Set([...queryNgrams].map(phrase => phrase.split(' ').length));
+  for (const len of phraseLengths) {
     for (let i = 0; i <= wordIndices.length - len; i++) {
       const sliceIndices = wordIndices.slice(i, i + len);
       const sliceNorm = sliceIndices.map(idx => tokens[idx].canonical || tokens[idx].lower).join(' ');
@@ -886,8 +872,7 @@ function highlightSnippet(text, queryInput) {
       out += escapedText;
     } else {
       // Separator / whitespace
-      const nextWordIdx = wordIndices.find(idx => idx > i);
-      const nextWordHighlighted = nextWordIdx != null && highlightWordMap[nextWordIdx];
+      const nextWordHighlighted = highlightWordMap[i + 1];
       if (inHighlight && nextWordHighlighted) {
         out += escapedText;
       } else {
@@ -1011,7 +996,6 @@ function prepareScoringDocument(doc) {
     doc.content_hash || doc.answer || '',
     doc.question || '',
     doc.matched_discovery_text || '',
-    doc.metadata?.question_context || '',
   ]);
   const cached = scoringDocumentCache.get(cacheKey);
   if (cached) return cached;
@@ -1021,14 +1005,11 @@ function prepareScoringDocument(doc) {
   const titleWords = normTitle.split(' ').filter(Boolean);
   const titleContentWords = titleWords.filter((word) => !GENERIC_WORDS.has(word));
   const origBody = doc.answer || '';
-  const origContext = doc.metadata?.question_context || '';
   const origDiscovery = doc.matched_discovery_text || '';
   const origAnswerUnit = doc.matched_answer_unit_text || '';
-  const scoringContext = origDiscovery || origContext;
   const scoringAnswer = origAnswerUnit || origBody;
   const normDiscovery = normalizeSpiritual(origDiscovery);
   const discoveryWords = normDiscovery.split(' ').filter(Boolean);
-  const normScoringContext = origDiscovery ? normDiscovery : normalizeSpiritual(scoringContext);
 
   let swamiSpeech = scoringAnswer;
   const repliedIdx = swamiSpeech.indexOf('Swami replied:-');
@@ -1040,8 +1021,6 @@ function prepareScoringDocument(doc) {
   const normSwamiSpeech = normalizeSpiritual(swamiSpeech);
   const normIntentAnswer = swamiSpeech === scoringAnswer ? normSwamiSpeech : normalizeSpiritual(scoringAnswer);
   const speechTokens = normSwamiSpeech.split(' ').filter(Boolean);
-  const normBody = `${normScoringContext} ${normSwamiSpeech}`.trim();
-  const bodyTokens = normBody.split(' ').filter(Boolean);
   const bodyLines = scoringAnswer.split('\n')
     .map((line) => line.trim())
     .filter((line) => line.length >= 6 && line.length <= 80)
@@ -1057,8 +1036,6 @@ function prepareScoringDocument(doc) {
     titleContentWords,
     origBody,
     origAnswerUnit,
-    normBody,
-    bodyTokens,
     normDiscovery,
     discoveryWords,
     normSwamiSpeech,
@@ -1074,11 +1051,41 @@ function classifySearchIntent(value) {
   return classifyNormalizedSearchIntent(normalizeSpiritual(String(value || '')));
 }
 
+function distanceEvidence(query) {
+  const specificFact = /\b(?:capital|population|currency) of\b|^\s*who won\b|\bwhere can i buy\b/iu.test(query);
+  const concepts = domainConcepts(query);
+  const aliases = domainQueryPhrases(concepts);
+  const normalizedQuery = normalizeSpiritual(query);
+  return {
+    phrases: extractRequestedPhrases(query),
+    literalLookup: requestsLiteralQuote(query),
+    task: requestedTaskEvidence(query, undefined, specificFact),
+    concepts,
+    aliases,
+    explicitConcept: aliases.some(alias => countPhraseOccurrences(normalizedQuery, normalizeSpiritual(alias)) > 0),
+  };
+}
+
+function rankDistanceReferences(references, query) {
+  const { subjects } = classifyQueryTokens(normalizeSpiritual(query).split(' ').filter(Boolean));
+  const topics = subjects.filter(word => !SPEAKER_TOKENS.has(word));
+  const required = topics.length ? topics : subjects;
+  const evidence = distanceEvidence(query);
+  return references.filter(({ exactTitle, snippet }) => {
+    if (evidence.task && !evidence.task(snippet, [], exactTitle)) return false;
+    if (evidence.phrases.length) return passageContainsPhrases({ text: snippet }, evidence.phrases);
+    return exactTitle || (required.length > 0 && splitIntoCleanSentences(snippet).some(({ text }) => {
+      const words = new Set(normalizeSpiritual(text).split(' '));
+      return required.every(word => words.has(word));
+    }));
+  }).map(item => ({ ...item, highlightedSnippet: highlightSnippet(item.snippet, query) }));
+}
+
 function classifyNormalizedSearchIntent(text) {
   if (!text) return 'general';
   if (/\b(?:difference|different|differ|distinction|compare|comparison|versus|vs|between)\b/u.test(text)) return 'comparison';
   if (/\b(?:who|identity of)\b/u.test(text)) return 'identity';
-  if (/\b(?:meaning|means|meant|definition|define|essence|interpretation|nature|what is|what are)\b/u.test(text)) return 'definition';
+  if (/\b(?:meaning|significance|means|meant|definition|define|essence|interpretation|nature|what is|what are|stands? for)\b/u.test(text)) return 'definition';
   if (/\b(?:why|reason|cause|because|due to)\b/u.test(text)) return 'causal';
   if (/\b(?:how to|how can|how should|method|practice|achieve|attain|overcome|become)\b/u.test(text)) return 'procedure';
   if (/^(?:is|are|can|could|do|does|did|should|would|will|may)\b/u.test(text)) return 'decision';
@@ -1087,9 +1094,14 @@ function classifyNormalizedSearchIntent(text) {
   return 'general';
 }
 
+function namedAnswerTopics(subjects, intent) {
+  if (intent !== 'definition' && intent !== 'comparison') return [];
+  return subjects.filter(word => !SPEAKER_TOKENS.has(word) && getCanonicalSpiritualTerm(word));
+}
+
 const ANSWER_INTENT_MARKERS = Object.freeze({
   comparison: ['difference', 'different', 'whereas', 'while', 'unlike', 'on the other hand'],
-  definition: ['means', 'meaning', 'defined', 'definition', 'refers to', 'is called'],
+  definition: ['means', 'meaning', 'defined', 'definition', 'refers to', 'is called', 'indicate', 'represents', 'signifies', 'stands for'],
   causal: ['because', 'reason', 'due to', 'therefore', 'hence', 'since'],
   procedure: ['should', 'must', 'can', 'practice', 'follow', 'by doing', 'in order to'],
   decision: ['yes', 'no', 'should', 'should not', 'can', 'cannot'],
@@ -1187,7 +1199,7 @@ function scoreMinimalCoveringSpan(tokens, subjects, minimumConcepts = 2) {
   return { score, span };
 }
 
-function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, idfMap, subjects = [], intents = []) {
+function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, idfMap, subjects = [], intents = [], evidence = distanceEvidence(query)) {
   if (!isSearchEligibleMetadata(doc?.metadata)) return null;
 
   const prepared = prepareScoringDocument(doc);
@@ -1198,8 +1210,6 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
     titleContentWords,
     origBody,
     origAnswerUnit,
-    normBody,
-    bodyTokens,
     normDiscovery,
     discoveryWords,
     normSwamiSpeech,
@@ -1226,22 +1236,25 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
 
   const titleHasSubject = effectiveSubjects.some(s => titleWords.includes(s)) ||
                           titleWords.some(w => allKnownVariants.has(w));
-  const bodyHasSubject = effectiveSubjects.some(s => bodyTokens.includes(s)) ||
-                         bodyTokens.some(t => allKnownVariants.has(t));
-
-  const bodySubjectCount = bodyTokens.filter(t => effectiveSubjects.includes(t) || allKnownVariants.has(t)).length;
+  const bodySubjectCount = speechTokens.filter(token => allKnownVariants.has(token)).length;
 
   const verifiedEnglishEvidence = doc.english_passage_evidence?.verified
     || Number(doc.english_body_coverage) >= 0.5 && (doc.english_body_matched_terms?.length || 0) >= 2;
-  if (!titleHasSubject && !bodyHasSubject && !verifiedEnglishEvidence && !doc.exact_surface_title) {
-    return null; // DISCARD off-topic discourses completely!
-  }
-
-  // When title does NOT contain the topic subject, require at least 2 mentions in the body
-  // to eliminate random off-topic discourses that mention the subject once in passing (e.g. Guru Dakshina).
-  if (!titleHasSubject && bodySubjectCount < 2 && !verifiedEnglishEvidence && !doc.exact_surface_title) {
-    return null;
-  }
+  const normQuery = normalizeSpiritual(query);
+  const queryIntent = classifyNormalizedSearchIntent(normQuery);
+  const discoveryHasExactQuery = Boolean(normQuery && normDiscovery.includes(normQuery));
+  const directLookup = doc.exact_surface_title || normTitle === normQuery
+    || (doc.matched_answer_unit_id && (doc.discovery_exact_match || discoveryHasExactQuery));
+  const answerQuote = evidence.phrases.length > 0 && passageContainsPhrases({ text: origAnswerUnit || origBody }, evidence.phrases);
+  const attachedQuestion = doc.matched_paired_question || doc.matched_associated_question
+    || (doc.discovery_retrieval_rank ? '' : doc.matched_discovery_text);
+  const pairedQuote = evidence.phrases.length > 0 && !evidence.literalLookup && doc.matched_answer_unit_id
+    && passageContainsPhrases({ text: attachedQuestion }, evidence.phrases);
+  if (evidence.phrases.length && !answerQuote && !pairedQuote) return null;
+  if (evidence.task && !evidence.task(origAnswerUnit || origBody, attachedQuestion ? [attachedQuestion] : [],
+    Boolean(doc.matched_answer_unit_id && normalizeSpiritual(attachedQuestion) === normQuery))) return null;
+  const explicitTopics = namedAnswerTopics(effectiveSubjects, queryIntent);
+  if (!directLookup && !answerQuote && !pairedQuote && explicitTopics.some(word => !speechTokens.includes(word))) return null;
 
   // ---------------------------------------------------------------------------
   // 1. TITLE MATCH ANALYSIS
@@ -1251,6 +1264,14 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
   let directDefBoost = 0;
   let defMatchKind = '';
   const openingSnippet = normSwamiSpeech.slice(0, 550);
+  const identityQuestion = /^who (is|was|are|were) (.+)$/u.exec(normQuery);
+  const identitySubject = identityQuestion?.[2];
+  const biographicalAnswer = identitySubject && /\b(?:biography|biographical profile|life and teachings)\b/u.test(normTitle)
+    && countPhraseOccurrences(normTitle, identitySubject) > 0
+    && identitySubject.split(' ').every(word => speechTokens.includes(word))
+    && /\b(?:born|birth|childhood|studied|professor|taught|incarnation)\b/u.test(normSwamiSpeech);
+  const identifiesSubject = biographicalAnswer
+    || (identityQuestion && countPhraseOccurrences(openingSnippet, `${identitySubject} ${identityQuestion[1]}`) > 0);
 
   const pSub = primarySubject;
   const sSub = effectiveSubjects[1] || '';
@@ -1260,8 +1281,7 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
     `${pSub} means`,
     sSub ? `${pSub} ${sSub} means` : null,
     sSub ? `meaning of ${pSub} ${sSub}` : null,
-    sSub ? `${sSub} means` : null,
-    'real essence',
+    explicitTopics.length === 1 ? `${explicitTopics[0]} is` : null,
     `definition of ${pSub}`,
     `word ${pSub} is made up`
   ].filter(Boolean);
@@ -1281,9 +1301,7 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
     `interpretation of ${pSub}`
   ].filter(Boolean);
 
-  const userRequestedDefinition = intents.some(it =>
-    ['meaning', 'means', 'meant', 'definition', 'define', 'essence', 'interpretation', 'nature'].includes(it)
-  );
+  const userRequestedDefinition = queryIntent === 'definition';
 
   if (userRequestedDefinition) {
     if (openingDefPatterns.some(pat => openingSnippet.includes(pat))) {
@@ -1297,17 +1315,16 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
       defMatchKind = 'Teaching definition in content';
     }
   }
+  if (!titleHasSubject && bodySubjectCount < 2 && !directDefBoost && !identifiesSubject && !answerQuote && !pairedQuote
+    && !verifiedEnglishEvidence && !directLookup) return null;
 
-  const normQuery = normalizeSpiritual(query);
   const uniqueDiscoveryContentHits = [...new Set(contentWords.filter((word) => discoveryWords.includes(word)))];
   const discoveryCoverage = uniqueDiscoveryContentHits.length / Math.max(1, contentWords.length);
-  const queryIntent = classifyNormalizedSearchIntent(normQuery);
   const isMultiConceptQuery = /\b(?:both of these issues|relationship between the ideas)\b/iu.test(query);
   const rankingIntentEligible = ['comparison', 'definition', 'causal', 'procedure', 'identity'].includes(queryIntent);
   const intentAlignment = isMultiConceptQuery || !rankingIntentEligible
     ? { score: 0, discoveryAligned: false, answerAligned: false }
     : scoreNormalizedIntentAlignment(queryIntent, normDiscovery, normIntentAnswer, discoveryCoverage);
-  const discoveryHasExactQuery = Boolean(normQuery && normDiscovery.includes(normQuery));
   let discoveryScore = 0;
   let discoveryMatchKind = '';
   if (discoveryHasExactQuery || doc.discovery_exact_match) {
@@ -1319,6 +1336,15 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
   } else if (uniqueDiscoveryContentHits.length >= 2) {
     discoveryScore = discoveryCoverage * 120000;
     discoveryMatchKind = `Embedded question coverage ${Math.round(discoveryCoverage * 100)}%`;
+  }
+  const pairedQuestions = [attachedQuestion];
+  if (doc.metadata?.source_type === 'qa'
+    && (doc.metadata.source_table === 'qna_questions' || Number(doc.metadata.answer_unit_count) === 1)) pairedQuestions.push(origTitle);
+  const alignedQuestion = evidence.explicitConcept && pairedQuestions.some(pair => pair && queryIntent === classifySearchIntent(pair)
+    && domainEvidence(evidence.concepts, domainConcepts(pair))[0] === 1);
+  if (alignedQuestion) {
+    discoveryScore = Math.max(discoveryScore, 480000);
+    discoveryMatchKind ||= 'Matching question phrased differently';
   }
   const titleHasExactQuery = (normTitle === normQuery || normTitle.includes(normQuery));
   const titleMatchedPhrases = weightedPhrases.filter(wp => countPhraseOccurrences(normTitle, wp.text) > 0);
@@ -1459,23 +1485,27 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
     : scoreMinimalCoveringSpan(speechTokens, effectiveSubjects);
 
   // F. Substantive Subject Density (Rewards comprehensive discourses with 20-35+ mentions)
-  const primaryCount = bodyTokens.filter(t => t === primarySubject).length;
-  const secondaryCount = effectiveSubjects[1] ? bodyTokens.filter(t => t === effectiveSubjects[1]).length : 0;
+  const primaryCount = speechTokens.filter(t => t === primarySubject).length;
+  const secondaryCount = effectiveSubjects[1] ? speechTokens.filter(t => t === effectiveSubjects[1]).length : 0;
   const densityScore = (Math.min(10, primaryCount) * 3000) + (Math.min(8, secondaryCount) * 1500);
 
   const bodyTotal = sectionHeadingScore + directDefBoost + openingScore + bodyPhraseScore
-    + (proximityScore * 1.5) + densityScore + minimalCovering.score + intentAlignment.score;
+    + (proximityScore * 1.5) + densityScore + minimalCovering.score + intentAlignment.score
+    + (identifiesSubject ? 200000 : 0);
 
   // TOTAL SCORE: Blends Title Authority, Section Headings, and Content Depth!
   const englishBodyScore = englishBodyBoost(doc);
   const englishPassageScore = doc.english_passage_evidence ? doc.english_passage_evidence.strength * doc.english_passage_weight : 0;
   const totalScore = titleTotal + discoveryScore + bodyTotal + englishBodyScore + englishPassageScore
-    + (doc.exact_surface_title ? 2400000 : 0);
+    + (doc.exact_surface_title ? 2400000 : 0) + (answerQuote ? 2400000 : 0);
 
   const decisionReasons = [];
   if (doc.exact_surface_title) decisionReasons.push('Exact source title');
+  if (answerQuote) decisionReasons.push('Quoted wording in the passage');
+  else if (pairedQuote) decisionReasons.push('Quoted wording in the paired question');
   if (discoveryMatchKind) decisionReasons.push(discoveryMatchKind);
   if (defMatchKind) decisionReasons.push(defMatchKind);
+  if (identifiesSubject) decisionReasons.push('Direct identification in the answer');
   if (titleMatchKind && titleTier < 4) decisionReasons.push(titleMatchKind);
   else if (foundSectionHeading) decisionReasons.push(`Section: "${foundSectionHeading}"`);
   if (minObservedDistance != null) {
@@ -1491,8 +1521,17 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
   if (intentAlignment.discoveryAligned || intentAlignment.answerAligned) decisionReasons.push(`Intent: ${queryIntent}`);
   if (doc.english_passage_evidence?.verified) decisionReasons.push('Matching concepts in the cited passage');
 
+  const sourceType = sourceTypeOf(doc.source_id, doc.metadata);
+  const passageStart = doc.matched_passage_start - doc.matched_answer_unit_start;
+  const passageText = doc.matched_passage_text;
+  const matchedPassage = passageText && Number.isInteger(passageStart) && passageStart >= 0
+    && origAnswerUnit.slice(passageStart, passageStart + passageText.length) === passageText
+    && (!evidence.phrases.length || passageContainsPhrases({ text: passageText }, evidence.phrases))
+    ? { start: passageStart, text: passageText } : null;
   return {
     sourceId: doc.source_id,
+    sourceType,
+    fromDiscourse: isDiscourseSource(sourceType, doc.metadata?.legacy_aliases),
     title: origTitle,
     date: doc.metadata?.record_date || '',
     formattedDate: formatDate(doc.metadata?.record_date),
@@ -1509,12 +1548,14 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
     intentScore: intentAlignment.score,
     queryIntent,
     minDistance: minObservedDistance,
-    decisionSummary: decisionReasons.join(' · ') || 'Exact phrase & proximity match',
+    decisionSummary: decisionReasons.join(' · ') || 'Matching source text',
     answer: origBody,
     answerUnitId: doc.matched_answer_unit_id || null,
     answerUnitHash: doc.matched_answer_unit_hash || null,
     answerUnitText: origAnswerUnit || null,
     answerUnitStart: Number.isInteger(doc.matched_answer_unit_start) ? doc.matched_answer_unit_start : null,
+    matchedPassage,
+    alignedQuestion: alignedQuestion && (queryIntent === 'causal' || queryIntent === 'definition' && intentAlignment.answerAligned),
     normSwamiSpeech,
   };
 }
@@ -1526,54 +1567,32 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
 function splitIntoCleanSentences(text) {
   if (!text) return [];
 
-  // Protect multi-dot and common spiritual/academic abbreviations
-  let masked = text
-    .replace(/\bw\.r\.t\./gi, 'w@@DOT@@r@@DOT@@t@@DOT@@')
-    .replace(/\be\.g\./gi, 'e@@DOT@@g@@DOT@@')
-    .replace(/\bi\.e\./gi, 'i@@DOT@@e@@DOT@@')
-    .replace(/\b(Mr|Mrs|Ms|Miss|Dr|Prof|Shri|Smt|Swami|etc|vs|viz|ch|no|vol|p|pp)\./gi, '$1@@DOT@@')
-    .replace(/(\d+)\.(\d+)/g, '$1@@NUMDOT@@$2');
-
-  // Match sentences ending in terminal punctuation followed by optional closing quotes/brackets and whitespace or newline
-  const regex = /([^.?!]+[.?!]+['"”’\)\]]*(?:\s+|$)|[^.?!]+$)/g;
-  const rawChunks = masked.match(regex) || [masked];
-
-  // Merge any chunk that doesn't begin with a capital letter, quote, or bracket with the prior sentence
-  const mergedChunks = [];
-  for (const chunk of rawChunks) {
-    const unmasked = chunk.replace(/@@DOT@@/g, '.').replace(/@@NUMDOT@@/g, '.');
-    const trimmed = unmasked.trim();
+  // A same-length mask keeps sentence offsets aligned to the original text.
+  const masked = text.replace(/\b(?:w\.r\.t|e\.g|i\.e|Mr|Mrs|Ms|Miss|Dr|Prof|Shri|Smt|Swami|etc|vs|viz|ch|no|vol|p|pp)\.|(?<=\d)\.(?=\d)/gi,
+    match => match.replace(/\./g, '\uE000'));
+  const sentences = [];
+  const boundaries = /[.!?]+['”’")\]]*(?=\s|$)|$/gu;
+  let previousEnd = 0;
+  for (const boundary of masked.matchAll(boundaries)) {
+    const nextEnd = boundary.index + boundary[0].length;
+    const chunk = text.slice(previousEnd, nextEnd);
+    const trimmed = chunk.trim();
+    const start = previousEnd + chunk.length - chunk.trimStart().length;
+    previousEnd = nextEnd;
     if (!trimmed) continue;
-
-    const startsSentence = /^["'“‘\[(A-Z0-9]/.test(trimmed);
-    if (mergedChunks.length > 0 && !startsSentence) {
-      mergedChunks[mergedChunks.length - 1] += ' ' + trimmed;
+    const end = start + trimmed.length;
+    const previous = sentences.at(-1);
+    if (previous && /^\p{Ll}/u.test(trimmed)) {
+      previous.end = end;
+      previous.text = text.slice(previous.start, end);
     } else {
-      mergedChunks.push(trimmed);
+      sentences.push({ text: trimmed, start, end });
     }
   }
-
-  const results = [];
-  let currentOffset = 0;
-
-  for (const sentence of mergedChunks) {
-    if (sentence.length < 8) continue;
-    const startIdx = text.indexOf(sentence, currentOffset);
-    const actualStart = startIdx !== -1 ? startIdx : currentOffset;
-    const actualEnd = actualStart + sentence.length;
-    currentOffset = actualEnd;
-
-    results.push({
-      text: sentence,
-      start: actualStart,
-      end: actualEnd,
-    });
-  }
-
-  return results;
+  return sentences.filter(sentence => sentence.text.length >= 8);
 }
 
-function selectMinimalCoveringSentenceRange(fullText, sentences, contentWords, maximumSentences = 3) {
+function selectMinimalCoveringSentenceRange(fullText, sentences, contentWords, maximumSentences = 3, requiredTopics = []) {
   const required = [...new Set((contentWords || [])
     .map((word) => canonicalizeSpiritualTerm(word))
     .filter((word) => word && !GENERIC_WORDS.has(word)))].slice(0, 8);
@@ -1596,7 +1615,7 @@ function selectMinimalCoveringSentenceRange(fullText, sentences, contentWords, m
       if (length > 700) break;
       const candidate = { start: rangeStart, end: rangeEnd, coverage: covered.size, length };
       if (
-        candidate.coverage >= 2
+        candidate.coverage >= 2 && requiredTopics.every(word => covered.has(word))
         && (!best || candidate.coverage > best.coverage
           || (candidate.coverage === best.coverage && candidate.length < best.length))
       ) best = candidate;
@@ -1611,7 +1630,7 @@ function selectMinimalCoveringSentenceRange(fullText, sentences, contentWords, m
  * Extract multi-sentence snippet with guaranteed complete sentence boundaries.
  * Returns { snippetText, targetPassage, passageOffset }
  */
-function extractMultiSentenceSnippet(fullText, contentWords, weightedPhrases, fallbackBody) {
+function extractMultiSentenceSnippet(fullText, contentWords, weightedPhrases, fallbackBody, requiredTopics = [], phrases = []) {
   if (!fullText) {
     const fb = (fallbackBody || '').slice(0, 450);
     return {
@@ -1622,6 +1641,10 @@ function extractMultiSentenceSnippet(fullText, contentWords, weightedPhrases, fa
   }
 
   const sentences = splitIntoCleanSentences(fullText);
+  if (phrases.length) {
+    const quote = sentences.find(sentence => passageContainsPhrases(sentence, phrases));
+    if (quote) return { snippetText: quote.text, targetPassage: quote.text, passageOffset: quote };
+  }
   if (!sentences.length) {
     const fb = (fallbackBody || fullText).slice(0, 450);
     return {
@@ -1631,12 +1654,18 @@ function extractMultiSentenceSnippet(fullText, contentWords, weightedPhrases, fa
     };
   }
 
-  const minimalRange = selectMinimalCoveringSentenceRange(fullText, sentences, contentWords);
+  const snippetWords = [...new Set([...requiredTopics, ...contentWords])];
+  const minimalRange = selectMinimalCoveringSentenceRange(fullText, sentences, snippetWords, 3, requiredTopics);
   if (minimalRange) {
+    const anchorIndex = sentences.findIndex(sentence => sentence.start === minimalRange.start);
+    const previous = sentences[anchorIndex - 1];
+    const start = previous && /^(?:this|that|it|these|such)\b/iu.test(minimalRange.text)
+      && minimalRange.end - previous.start <= 700 ? previous.start : minimalRange.start;
+    const evidence = fullText.slice(start, minimalRange.end);
     return {
-      snippetText: minimalRange.text,
-      targetPassage: minimalRange.text,
-      passageOffset: { start: minimalRange.start, end: minimalRange.end, text: minimalRange.text },
+      snippetText: evidence,
+      targetPassage: evidence,
+      passageOffset: { start, end: minimalRange.end, text: evidence },
     };
   }
 
@@ -1647,10 +1676,9 @@ function extractMultiSentenceSnippet(fullText, contentWords, weightedPhrases, fa
     if (!norm) return { idx, sObj, score: 0, contentHits: 0 };
     const words = norm.split(' ').filter(Boolean);
     let contentHits = 0;
-    let genericHits = 0;
+    const topicHits = requiredTopics.filter(word => words.includes(word)).length;
     for (const w of words) {
       if (contentSet.has(w)) contentHits++;
-      else if (GENERIC_WORDS.has(w)) genericHits++;
     }
     let phraseScore = 0;
     for (const wp of weightedPhrases) {
@@ -1661,8 +1689,9 @@ function extractMultiSentenceSnippet(fullText, contentWords, weightedPhrases, fa
     return {
       idx,
       sObj,
-      score: (contentHits * 140) + (genericHits * 5) + phraseScore,
+      score: (contentHits * 140) + phraseScore,
       contentHits,
+      topicHits,
     };
   });
 
@@ -1678,7 +1707,7 @@ function extractMultiSentenceSnippet(fullText, contentWords, weightedPhrases, fa
     };
   }
 
-  matching.sort((a, b) => b.score - a.score);
+  matching.sort((a, b) => b.topicHits - a.topicHits || b.score - a.score);
   const bestAnchor = matching[0];
 
   const selected = new Set();
@@ -1846,7 +1875,7 @@ async function hydrateSingleUnitTitleCandidates(pool, recordRows) {
   return result.rows;
 }
 
-async function resolveNumberedReference(pool, query) {
+async function resolveNumberedReference(pool, query, sourceType) {
   const text = String(query || '');
   const requestedByQuestion = (text.match(/\b(?:verse|chapter|section|part)\b/giu) || []).length === 1
     ? questionReference(text) : null;
@@ -1855,6 +1884,7 @@ async function resolveNumberedReference(pool, query) {
   const { rows } = await pool.query(`
     SELECT r.source_id, r.question FROM semantic_qa.records r
     WHERE r.question ILIKE $1 AND ${searchEligibilitySql('r')}
+      AND ${sourceTypePredicate('r', sourceType)}
     ORDER BY r.source_id LIMIT 501
   `, [`${request.name}%`]);
   if (rows.length > 500) return null;
@@ -1867,6 +1897,30 @@ async function resolveNumberedReference(pool, query) {
   // A lone title does not establish that the corpus stores a numbered series.
   if (new Set(titles.map(row => row.number)).size < 2) return null;
   return titles.filter(row => row.number === request.number);
+}
+
+function resolveDistanceAnswerUnits(row) {
+  if (row.matched_answer_unit_id) return [row];
+  if (!isSearchEligibleMetadata(row.metadata) || !row.answer) return [];
+  const parsed = parseAnswerUnits({
+    sourceId: row.source_id,
+    sourceType: sourceTypeOf(row.source_id, row.metadata),
+    text: row.answer,
+    question: row.question,
+    author: row.metadata?.author,
+    language: row.metadata?.language,
+  });
+  const indexedCount = Number(row.metadata?.answer_unit_count);
+  if (parsed.ambiguities.length || (indexedCount > 0 && parsed.units.length !== indexedCount)) return [];
+  return parsed.units.filter((unit) => unit.contextComplete && isCitableSwamiUnit({ ...unit, displayText: row.answer }))
+    .map((unit) => ({
+      ...row,
+      matched_answer_unit_id: unit.answerUnitId,
+      matched_answer_unit_text: unit.text,
+      matched_answer_unit_start: unit.start,
+      matched_answer_unit_hash: unit.contentHash,
+      matched_discovery_text: unit.associatedQuestion,
+    }));
 }
 
 // The optional full-text passage scan can be much slower than the exact
@@ -1891,13 +1945,15 @@ async function queryDistancePassages(pool, sql, params, timings) {
 }
 
 async function searchDistanceCorpus(pool, {
-  query, limit = 35, searchMode = 'normal', experimentalSingleUnitTitles: enableSingleUnitTitles = false,
+  query, limit = 35, searchMode = 'normal', sourceType = 'all', experimentalSingleUnitTitles: enableSingleUnitTitles = false,
   experimentalEnglishBodies: enableEnglishBodies = false, englishBodyWeight = 600000,
   experimentalEnglishPassages: enableEnglishPassages = false, englishPassageWeight = 900000,
   lexicalRanker = null, corpusGroundedEnglish = false,
 }) {
   const totalStartedAt = performance.now();
+  const evidence = distanceEvidence(query);
   const timings = {};
+  const eligibleSource = (alias) => `${searchEligibilitySql(alias)} AND ${sourceTypePredicate(alias, sourceType)}`;
   const targetLimit = Math.max(1, Math.min(100, Number(limit) || 35));
   const baseNormalization = normalizeSearchQuery(query);
   const contextualCorrection = correctContextualQueryTerms(baseNormalization.normalizedQuery);
@@ -1930,7 +1986,7 @@ async function searchDistanceCorpus(pool, {
     );
   }
   const retrievalSurfaceQuery = stripSearchFraming(correctedSurfaceQuery);
-  const numberedSourceRows = await resolveNumberedReference(pool, query);
+  const numberedSourceRows = await resolveNumberedReference(pool, query, sourceType);
   if (numberedSourceRows && !numberedSourceRows.length) {
     timings.totalMs = performance.now() - totalStartedAt;
     return {
@@ -2087,11 +2143,17 @@ async function searchDistanceCorpus(pool, {
     primaryPrefix = primarySubject.slice(0, 7);
   }
 
-  const queryStart = Date.now();
   const discoveryTerms = [...new Set([...contentWords, ...subjects, ...intents])]
     .filter((word) => word && word.length >= 3)
     .slice(0, 12);
   const discoveryTsQuery = discoveryTerms.length ? discoveryTerms.join(' | ') : primaryTermExpr;
+  const quoteNeedle = evidence.phrases.find(phrase => phrase.length >= 3);
+  const discoveryPhrases = [quoteNeedle || retrievalSurfaceQuery, ...evidence.aliases];
+  const focusedTopics = namedAnswerTopics(subjects, classifyNormalizedSearchIntent(normQuery));
+  const fuzzyAnchor = focusedTopics[0];
+  const fuzzyAnchorQuery = fuzzyAnchor
+    ? getSpiritualVariants(fuzzyAnchor).map(formatTsQueryVariant).slice(0, 14).join(' | ')
+    : discoveryTsQuery;
   const recordCandidatesPromise = exactNumberedOnly ? Promise.resolve({ rows: [] }) : (async () => {
     const startedAt = performance.now();
     try {
@@ -2099,7 +2161,7 @@ async function searchDistanceCorpus(pool, {
         return await pool.query(`
           SELECT r.source_id, r.question, r.answer, r.metadata, r.content_hash
           FROM semantic_qa.records r
-          WHERE ${searchEligibilitySql('r')}
+          WHERE ${eligibleSource('r')}
             AND (r.search_vector @@ to_tsquery('simple', $1) OR r.question ILIKE $2 OR r.question ILIKE $4)
           ORDER BY (
             CASE
@@ -2116,7 +2178,7 @@ async function searchDistanceCorpus(pool, {
         return await pool.query(`
           SELECT r.source_id, r.question, r.answer, r.metadata, r.content_hash
           FROM semantic_qa.records r
-          WHERE ${searchEligibilitySql('r')}
+          WHERE ${eligibleSource('r')}
             AND (r.search_vector @@ to_tsquery('simple', $1) OR r.question ILIKE $2 OR r.answer ILIKE $2)
           LIMIT 100
         `, [primaryTermExpr, `%${primaryPrefix}%`]);
@@ -2131,23 +2193,25 @@ async function searchDistanceCorpus(pool, {
     try {
       const result = await pool.query(`
         WITH exact_matches AS MATERIALIZED (
-          SELECT d.source_id, d.answer_unit_id, d.discovery_text, d.discovery_index,
-                 true AS exact_match,
+          SELECT d.source_id, d.answer_unit_id, d.discovery_text, d.discovery_index, d.discovery_kind,
+                 (position(lower($2) in lower(d.discovery_text)) > 0) AS exact_match,
+                 true AS phrase_match,
                  ts_rank_cd(d.search_vector, to_tsquery('simple', $1)) AS discovery_rank
           FROM semantic_qa.discovery_passages d
           JOIN semantic_qa.records eligible ON eligible.source_id = d.source_id
-          WHERE ${searchEligibilitySql('eligible')}
-            AND d.discovery_text ILIKE $3
-          ORDER BY length(d.discovery_text), d.source_id, d.discovery_index
+          WHERE ${eligibleSource('eligible')}
+            AND d.discovery_text ILIKE ANY($3::text[])
+          ORDER BY exact_match DESC, (d.discovery_kind = 'paired_question') DESC, length(d.discovery_text), d.source_id, d.discovery_index
           LIMIT 60
         ),
         lexical_matches AS MATERIALIZED (
-          SELECT d.source_id, d.answer_unit_id, d.discovery_text, d.discovery_index,
+          SELECT d.source_id, d.answer_unit_id, d.discovery_text, d.discovery_index, d.discovery_kind,
                  (position(lower($2) in lower(d.discovery_text)) > 0) AS exact_match,
+                 false AS phrase_match,
                  ts_rank_cd(d.search_vector, to_tsquery('simple', $1)) AS discovery_rank
           FROM semantic_qa.discovery_passages d
           JOIN semantic_qa.records eligible ON eligible.source_id = d.source_id
-          WHERE ${searchEligibilitySql('eligible')}
+          WHERE ${eligibleSource('eligible')}
             AND d.search_vector @@ to_tsquery('simple', $1)
           ORDER BY ts_rank_cd(d.search_vector, to_tsquery('simple', $1)) DESC,
                    d.source_id, d.discovery_index
@@ -2162,7 +2226,8 @@ async function searchDistanceCorpus(pool, {
           SELECT combined.*,
                  row_number() OVER (
                    PARTITION BY combined.source_id, coalesce(combined.answer_unit_id, '')
-                   ORDER BY combined.exact_match DESC, combined.discovery_rank DESC, combined.discovery_index
+                   ORDER BY combined.exact_match DESC, combined.phrase_match DESC, (combined.discovery_kind = 'paired_question') DESC,
+                            combined.discovery_rank DESC, combined.discovery_index
                  ) AS source_rank
           FROM combined
         )
@@ -2170,6 +2235,9 @@ async function searchDistanceCorpus(pool, {
                CASE WHEN u.answer_unit_id IS NULL THEN r.answer ELSE ''::text END AS answer,
                r.metadata, r.content_hash,
                ranked.discovery_text AS matched_discovery_text,
+               u.associated_question AS matched_associated_question,
+               CASE WHEN ranked.discovery_kind = 'paired_question' THEN ranked.discovery_text END AS matched_paired_question,
+               ranked.phrase_match AS discovery_phrase_match,
                ranked.answer_unit_id AS matched_answer_unit_id,
                ranked.exact_match AS discovery_exact_match,
                ranked.discovery_rank,
@@ -2180,9 +2248,9 @@ async function searchDistanceCorpus(pool, {
         JOIN semantic_qa.records r USING (source_id)
         LEFT JOIN semantic_qa.answer_units u ON u.answer_unit_id = ranked.answer_unit_id
         WHERE ranked.source_rank = 1
-        ORDER BY ranked.exact_match DESC, ranked.discovery_rank DESC, r.source_id
+        ORDER BY ranked.exact_match DESC, ranked.phrase_match DESC, ranked.discovery_rank DESC, r.source_id
         LIMIT 180
-      `, [discoveryTsQuery, retrievalSurfaceQuery, `%${retrievalSurfaceQuery}%`]);
+      `, [discoveryTsQuery, retrievalSurfaceQuery, discoveryPhrases.map(phrase => `%${phrase}%`)]);
       return result.rows;
     } catch {
       return [];
@@ -2206,7 +2274,7 @@ async function searchDistanceCorpus(pool, {
                  2.0::double precision AS channel_weight
           FROM semantic_qa.answer_units u
           JOIN semantic_qa.records eligible ON eligible.source_id = u.source_id
-          WHERE ${searchEligibilitySql('eligible')}
+          WHERE ${eligibleSource('eligible')}
             AND u.context_complete = true
             AND u.associated_question ILIKE $3
           ORDER BY length(u.associated_question), u.source_id, u.unit_index
@@ -2223,9 +2291,9 @@ async function searchDistanceCorpus(pool, {
                  1.2::double precision AS channel_weight
           FROM semantic_qa.answer_units u
           JOIN semantic_qa.records eligible ON eligible.source_id = u.source_id
-          WHERE ${searchEligibilitySql('eligible')}
+          WHERE ${eligibleSource('eligible')}
             AND u.context_complete = true
-            AND u.search_vector @@ to_tsquery('simple', $1)
+            AND u.search_vector @@ to_tsquery('simple', $5)
           ORDER BY ts_rank_cd(u.search_vector, to_tsquery('simple', $1)) DESC,
                    u.source_id, u.unit_index
           LIMIT 500
@@ -2241,9 +2309,10 @@ async function searchDistanceCorpus(pool, {
                  1.5::double precision AS channel_weight
           FROM semantic_qa.answer_units u
           JOIN semantic_qa.records eligible ON eligible.source_id = u.source_id
-          WHERE ${searchEligibilitySql('eligible')}
+          WHERE ${eligibleSource('eligible')}
             AND u.context_complete = true
             AND $4::boolean
+            AND u.search_vector @@ to_tsquery('simple', $5)
             AND u.associated_question % $2
           ORDER BY similarity(u.associated_question, $2) DESC,
                    u.source_id, u.unit_index
@@ -2261,9 +2330,10 @@ async function searchDistanceCorpus(pool, {
           FROM fuzzy_settings
           CROSS JOIN semantic_qa.answer_units u
           JOIN semantic_qa.records eligible ON eligible.source_id = u.source_id
-          WHERE ${searchEligibilitySql('eligible')}
+          WHERE ${eligibleSource('eligible')}
             AND u.context_complete = true
             AND $4::boolean
+            AND u.search_vector @@ to_tsquery('simple', $5)
             AND $2 <% u.associated_question
           ORDER BY word_similarity($2, u.associated_question) DESC,
                    u.source_id, u.unit_index
@@ -2303,7 +2373,7 @@ async function searchDistanceCorpus(pool, {
         JOIN semantic_qa.answer_units u ON u.answer_unit_id = fused.answer_unit_id
         JOIN semantic_qa.records r ON r.source_id = fused.source_id
         ORDER BY fused.exact_match DESC, fused.rrf_score DESC, r.source_id, fused.answer_unit_id
-      `, [discoveryTsQuery, retrievalSurfaceQuery, `%${retrievalSurfaceQuery}%`, fuzzyQuestionSearch]);
+      `, [discoveryTsQuery, retrievalSurfaceQuery, `%${retrievalSurfaceQuery}%`, fuzzyQuestionSearch, fuzzyAnchorQuery]);
       return result.rows;
     } catch {
       return [];
@@ -2314,9 +2384,9 @@ async function searchDistanceCorpus(pool, {
 
   const passageCandidatesPromise = exactNumberedOnly ? Promise.resolve([]) : (async () => {
     const startedAt = performance.now();
-    const passagePhrase = topTitlePhrase?.text || primarySubject || '';
-    const needsFullTextPassage = /\bcompare\b|\bproof\s+that\b/u.test(normQuery);
-    const passageAnchors = [...subjects]
+    const passagePhrase = quoteNeedle || topTitlePhrase?.text || primarySubject || '';
+    const needsFullTextPassage = focusedTopics.length >= 2 || /\bcompare\b|\bproof\s+that\b/u.test(normQuery);
+    const passageAnchors = focusedTopics.length >= 2 ? focusedTopics : [...subjects]
       .filter((word) => word && word.length >= 3)
       .sort((left, right) => (idfMap[right] || 1) - (idfMap[left] || 1))
       .slice(0, 1);
@@ -2335,7 +2405,7 @@ async function searchDistanceCorpus(pool, {
                  1.5::double precision AS channel_weight
           FROM semantic_qa.passages p
           JOIN semantic_qa.records eligible ON eligible.source_id = p.source_id
-          WHERE ${searchEligibilitySql('eligible')}
+          WHERE ${eligibleSource('eligible')}
             AND p.context_complete = true AND p.story_complete = true
             AND $2 <> '' AND p.passage_text ILIKE $3
           ORDER BY length(p.passage_text), p.source_id, p.passage_index
@@ -2352,7 +2422,7 @@ async function searchDistanceCorpus(pool, {
           FROM semantic_qa.passages p
           JOIN semantic_qa.records eligible ON eligible.source_id = p.source_id
           WHERE $4::boolean
-            AND ${searchEligibilitySql('eligible')}
+            AND ${eligibleSource('eligible')}
             AND p.context_complete = true AND p.story_complete = true
             AND p.search_vector @@ to_tsquery('simple', $1)
           ORDER BY ts_rank_cd(p.search_vector, to_tsquery('simple', $1)) DESC,
@@ -2415,17 +2485,17 @@ async function searchDistanceCorpus(pool, {
     passageCandidatesPromise,
     experimentalSingleUnitTitles && !exactNumberedOnly ? (async () => {
       const started = performance.now();
-      try { return await retrieveSingleUnitTitles(pool, literalTitleQuery); }
+      try { return await retrieveSingleUnitTitles(pool, literalTitleQuery, sourceType); }
       finally { timings.literalTitleCandidatesMs = performance.now() - started; }
     })() : Promise.resolve([]),
     englishBodyEligible && !exactNumberedOnly ? (async () => {
       const started=performance.now();
-      try { return await retrieveEnglishBodyCandidates(pool, englishSurface, {limit:120}); }
+      try { return await retrieveEnglishBodyCandidates(pool, englishSurface, { limit: 120, sourceType }); }
       finally { timings.englishBodyCandidatesMs=performance.now()-started; }
     })() : Promise.resolve({rows:[],terms:[]}),
     experimentalEnglishPassages && !exactNumberedOnly && !isNumberedReferenceLookup(retrievalSurfaceQuery) ? (async () => {
       const started = performance.now();
-      try { return await retrieveEnglishPassageCandidates(pool, query, englishSurface, 90, groundedPassageSearch); }
+      try { return await retrieveEnglishPassageCandidates(pool, query, englishSurface, 90, groundedPassageSearch, sourceType); }
       finally { timings.englishPassageCandidatesMs = performance.now() - started; }
     })() : Promise.resolve([]),
   ]);
@@ -2453,7 +2523,7 @@ async function searchDistanceCorpus(pool, {
       const fallbackResult = await pool.query(`
         SELECT r.source_id, r.question, r.answer, r.metadata, r.content_hash
         FROM semantic_qa.records r
-        WHERE ${searchEligibilitySql('r')}
+        WHERE ${eligibleSource('r')}
           AND (r.search_vector @@ to_tsquery('simple', $1) OR r.question ILIKE $2)
         ORDER BY ts_rank_cd(r.search_vector, to_tsquery('simple', $1)) DESC, r.source_id ASC
         LIMIT 200
@@ -2479,6 +2549,8 @@ async function searchDistanceCorpus(pool, {
     const leftExact = left.discovery_exact_match ? 1 : 0;
     const rightExact = right.discovery_exact_match ? 1 : 0;
     if (rightExact !== leftExact) return rightExact - leftExact;
+    const phrasePriority = Number(Boolean(right.discovery_phrase_match)) - Number(Boolean(left.discovery_phrase_match));
+    if (evidence.explicitConcept && phrasePriority) return phrasePriority;
     const leftRrf = (left.record_retrieval_rank ? 1 / (60 + left.record_retrieval_rank) : 0)
       + (left.discovery_retrieval_rank ? 1.2 / (60 + left.discovery_retrieval_rank) : 0)
       + (left.answer_unit_retrieval_rank ? 1.4 / (60 + left.answer_unit_retrieval_rank) : 0)
@@ -2528,7 +2600,8 @@ async function searchDistanceCorpus(pool, {
   }
 
   const scoringStartedAt = performance.now();
-  const evaluateCandidate = row => scoreDiscourse(row, normQuery, rawWords, contentWords, weightedPhrases, idfMap, subjects, intents);
+  candidates = candidates.flatMap(resolveDistanceAnswerUnits);
+  const evaluateCandidate = row => scoreDiscourse(row, normQuery, rawWords, contentWords, weightedPhrases, idfMap, subjects, intents, evidence);
   let scored = candidates.map(evaluateCandidate).filter(Boolean);
   if (englishPassageRows.length) {
     const priorBest = scored.reduce((maximum, match) => Math.max(maximum, match.totalScore), 0);
@@ -2577,48 +2650,61 @@ async function searchDistanceCorpus(pool, {
   if (lexicalRanker && !numberedSourceRows && enableEnglishExpansion) {
     const rankingStarted = performance.now();
     lexicalRanking = await lexicalRanker.rank(pool, query, scored, { limit: targetLimit, evaluateCandidate,
-      groundedEnglish: groundedPassageSearch !== null, repairedQuery: englishSurface, incumbentUnits });
+      groundedEnglish: groundedPassageSearch !== null, repairedQuery: englishSurface, incumbentUnits, sourceType });
     timings.lexicalRankingMs = performance.now() - rankingStarted;
   }
   // 6. Return up to targetLimit discourses (default 35, capped at 100)
-  const finalMatches = lexicalRanking?.matches || scored.slice(0, targetLimit);
+  const finalMatches = [];
 
   // 7. Generate snippets, highlighting, and passage deep-link offsets ONLY for winning matches
   // Offsets are measured directly on match.answer (rendered in reader) to prevent question_context drift.
   const snippetsStartedAt = performance.now();
-  for (const match of finalMatches) {
-    const snippetSource = match.answerUnitText || match.answer;
-    let { snippetText, targetPassage, passageOffset } = extractMultiSentenceSnippet(
-      snippetSource,
-      contentWords,
+  const learnedMatches = lexicalRanking?.matches || scored;
+  const alignedMatches = evidence.phrases.length ? [] : [...new Map([...learnedMatches, ...scored]
+    .filter(match => match.alignedQuestion).map(match => [match.answerUnitId, match])).values()];
+  const alignedIds = new Set(alignedMatches.map(match => match.answerUnitId));
+  const matches = alignedIds.size ? [
+    ...learnedMatches.filter(match => match.discoveryScore >= 1500000 && !alignedIds.has(match.answerUnitId)),
+    ...alignedMatches,
+    ...learnedMatches.filter(match => match.discoveryScore < 1500000 && !alignedIds.has(match.answerUnitId)),
+  ] : learnedMatches;
+  const relatedWords = alignedIds.size ? [...new Set(evidence.aliases.flatMap(alias => {
+    const { subjects: words } = classifyQueryTokens(normalizeSpiritual(alias).split(' '));
+    return words.flatMap(word => [word, word.replace(/s$/u, '')]);
+  }))].filter(Boolean) : [];
+  for (const match of matches) {
+    const snippetSource = match.answerUnitText;
+    if (!snippetSource || !Number.isInteger(match.answerUnitStart)) continue;
+    const passageTerms = match.alignedQuestion ? relatedWords : [];
+    const displayedText = match.matchedPassage?.text || snippetSource;
+    const displayedStart = match.matchedPassage?.start || 0;
+    const { snippetText, targetPassage, passageOffset } = extractMultiSentenceSnippet(
+      displayedText,
+      passageTerms.length ? [...new Set([...contentWords, ...passageTerms])] : contentWords,
       weightedPhrases,
-      match.normSwamiSpeech
+      displayedText,
+      focusedTopics,
+      evidence.phrases
     );
-    if (match.answerUnitText && Number.isInteger(match.answerUnitStart)) {
-      const adjusted = {
-        ...passageOffset,
-        start: match.answerUnitStart + passageOffset.start,
-        end: match.answerUnitStart + passageOffset.end,
-      };
-      if (!match.answer || match.answer.slice(adjusted.start, adjusted.end) === adjusted.text) {
-        passageOffset = adjusted;
-      } else {
-        ({ snippetText, targetPassage, passageOffset } = extractMultiSentenceSnippet(
-          match.answer,
-          contentWords,
-          weightedPhrases,
-          normalizeSpiritual(match.answer)
-        ));
-      }
-    }
+    if (displayedText.slice(passageOffset.start, passageOffset.end) !== passageOffset.text) continue;
+    const adjusted = {
+      ...passageOffset,
+      start: match.answerUnitStart + displayedStart + passageOffset.start,
+      end: match.answerUnitStart + displayedStart + passageOffset.end,
+    };
+    if (match.answer && match.answer.slice(adjusted.start, adjusted.end) !== adjusted.text) continue;
     match.snippet = snippetText;
     match.targetPassage = targetPassage;
-    match.passageOffset = passageOffset;
-    match.highlightedSnippet = highlightSnippet(snippetText, normQuery);
+    match.passageOffset = adjusted;
+    match.highlightedSnippet = highlightSnippet(snippetText, evidence.phrases.length ? query : normQuery, passageTerms);
     delete match.answer;
     delete match.answerUnitText;
     delete match.answerUnitStart;
+    delete match.matchedPassage;
     delete match.normSwamiSpeech;
+    delete match.alignedQuestion;
+    finalMatches.push(match);
+    if (finalMatches.length === targetLimit) break;
   }
   timings.snippetsMs = performance.now() - snippetsStartedAt;
   timings.totalMs = performance.now() - totalStartedAt;
@@ -2629,7 +2715,7 @@ async function searchDistanceCorpus(pool, {
     retrievalQuery: retrievalSurfaceQuery,
     corrections,
     searchMode,
-    executionTimeMs: numberedSourceRows ? timings.totalMs : Date.now() - queryStart,
+    executionTimeMs: timings.totalMs,
     timings,
     totalFound: lexicalRanking?.rankedAnswerUnitIds.length || scored.length,
     matches: finalMatches,
@@ -2669,6 +2755,7 @@ module.exports = {
   searchDistanceCorpus,
   scoreDiscourse,
   highlightSnippet,
+  rankDistanceReferences,
   extractMultiSentenceSnippet,
   selectMinimalCoveringSentenceRange,
   splitIntoCleanSentences,

@@ -2,6 +2,7 @@ const crypto = require('node:crypto');
 const { performance } = require('node:perf_hooks');
 const ollama = require('./ollama');
 const { sha256, isCitableSwamiUnit } = require('./corpusStructure');
+const { requestedTaskEvidence } = require('./core');
 const { sanitizeError } = require('./syncManager');
 
 const MAX_DEEP_RECORDS = 100;
@@ -323,14 +324,17 @@ function fallbackUnits(evidence) {
   }));
 }
 
-function boundedReadingUnit(unit, question, maximum = MAX_READING_UNIT_CHARACTERS) {
+function boundedReadingUnit(unit, question, maximum = MAX_READING_UNIT_CHARACTERS, anchorOffset = null) {
   const text = String(unit.text || '');
   if (text.length <= maximum) return unit;
   const paragraphs = [...text.matchAll(/[^\n]+(?:\n(?!\n)[^\n]+)*/gu)];
   const tokens = [...new Set(directMatchTokens(question))];
-  const ranked = paragraphs.map((match) => ({ match, score: tokens.filter((token) => directMatchTokens(match[0]).includes(token)).length / Math.sqrt(Math.max(1, match[0].length / 500)) }))
+  const ranked = paragraphs.map((match) => ({ match,
+    containsAnchor: anchorOffset != null && anchorOffset >= match.index && anchorOffset < match.index + match[0].length,
+    score: tokens.filter((token) => directMatchTokens(match[0]).includes(token)).length / Math.sqrt(Math.max(1, match[0].length / 500)),
+  }))
     .filter(({ match }) => match[0].length <= maximum)
-    .sort((a, b) => b.score - a.score || a.match.index - b.match.index);
+    .sort((a, b) => Number(b.containsAnchor) - Number(a.containsAnchor) || b.score - a.score || a.match.index - b.match.index);
   if (!ranked.length) return null; // Never cut an oversized paragraph mid-sentence.
   const anchor = ranked[0].match;
   const index = paragraphs.indexOf(anchor);
@@ -360,19 +364,25 @@ function selectAdjudicationUnits(
       relevanceScore: 0,
       semanticSimilarity: 0,
       originalQueryRank: Number.POSITIVE_INFINITY,
+      passageStart: null,
     };
     current.bestProbeRank = Math.min(current.bestProbeRank, Number(item.bestProbeRank) || Number.POSITIVE_INFINITY);
     current.matchedProbeCount = Math.max(current.matchedProbeCount, Number(item.matchedProbeCount) || 0);
     current.relevanceScore = Math.max(current.relevanceScore, Number(item.relevanceScore) || 0);
     current.semanticSimilarity = Math.max(current.semanticSimilarity, Number(item.semanticSimilarity) || 0);
-    current.originalQueryRank = Math.min(current.originalQueryRank, Number(item.originalQueryRank) || Number.POSITIVE_INFINITY);
+    const originalRank = Number(item.originalQueryRank) || Number.POSITIVE_INFINITY;
+    if (originalRank < current.originalQueryRank && Number.isInteger(item.start)) current.passageStart = item.start;
+    current.originalQueryRank = Math.min(current.originalQueryRank, originalRank);
     candidates.set(key, current);
   }
   const sourceUnits = Array.isArray(units) ? units : [];
   const eligible = (candidates.size
     ? sourceUnits.filter((unit) => candidates.has(String(unit.answerUnitId)))
     : sourceUnits).filter((unit) => isCitableSwamiUnit(unit));
-  const ranked = eligible.map((unit) => boundedReadingUnit(unit, question)).filter(Boolean).map((unit) => {
+  const ranked = eligible.map((unit) => {
+    const anchor = candidates.get(String(unit.answerUnitId))?.passageStart;
+    return boundedReadingUnit(unit, question, MAX_READING_UNIT_CHARACTERS, anchor == null ? null : anchor - unit.start);
+  }).filter(Boolean).map((unit) => {
     const signals = candidates.get(String(unit.answerUnitId)) || {};
     const length = String(unit.text || '').length;
     const bestProbeRank = Number(signals.bestProbeRank) || Number.POSITIVE_INFINITY;
@@ -585,17 +595,26 @@ function createDeepSummaryManager({
 
       beginPhase(job, 'plan', 1, `Checking thinking capability for ${config.model}`);
       await oneModelCall(job, `Checking thinking capability for ${config.model}`, () => requireThinking(common));
-      const plannedProbes = await oneModelCall(job, 'Planning practical, principle, qualification, and counter-teaching probes', () => planProbes({ ...common, question: config.question }));
-      const probes = augmentDeepSearchProbes(config.question, plannedProbes);
+      const verifiedPair = passage => passage.isExact && passage.answerUnitId && passage.author === 'Swami'
+        && passage.contextComplete !== false && passage.storyComplete !== false;
+      const exactMatch = config.deliberation === 'fast' && config.matches?.find(match =>
+        match.rankingSignals?.exactQaDiscovery && match.matchedPassages?.some(verifiedPair));
+      const initialMatches = exactMatch ? [{ ...exactMatch,
+        matchedPassages: exactMatch.matchedPassages.filter(verifiedPair),
+      }] : config.matches;
+      const probes = exactMatch ? [String(config.question).trim()] : augmentDeepSearchProbes(config.question,
+        await oneModelCall(job, 'Planning practical, principle, qualification, and counter-teaching probes',
+          () => planProbes({ ...common, question: config.question })));
       advance(job, 1);
       completePhase(job);
-      log(job, `Planned ${probes.length} focused probes without changing the user question.`);
+      log(job, exactMatch ? 'Fast Deep Search found an exact paired reply and will adjudicate that reply.'
+        : `Planned ${probes.length} focused probes without changing the user question.`);
 
       beginPhase(job, 'retrieve', probes.length, 'Searching citable teachings and non-citable discovery context');
       const resultSets = [];
-      const hasInitialMatches = Array.isArray(config.matches) && config.matches.length > 0;
+      const hasInitialMatches = Array.isArray(initialMatches) && initialMatches.length > 0;
       if (hasInitialMatches) {
-        resultSets.push(config.matches);
+        resultSets.push(initialMatches);
       }
 
       const pendingProbes = [];
@@ -604,7 +623,7 @@ function createDeepSummaryManager({
         if (index === 0 && hasInitialMatches && probe.toLowerCase() === String(config.question || '').trim().toLowerCase()) {
           job.metrics.probeRetrievals.push({
             probeNumber: 1,
-            resultCount: config.matches.length,
+            resultCount: initialMatches.length,
             durationMs: 0,
             reusedInitial: true,
           });
@@ -788,11 +807,13 @@ function createDeepSummaryManager({
             const isBothDirect = left?.classification === 'direct_answer' && right?.classification === 'direct_answer';
             const contextOk = left?.contextComplete !== false && right?.contextComplete !== false;
             const storyOk = left?.storyComplete !== false && right?.storyComplete !== false;
-            const chosenDecision = isBothDirect ? right : (right.classification === 'irrelevant' ? right : right);
+            const classification = right.classification === 'direct_answer' && !isBothDirect
+              ? left.classification : right.classification;
             return {
               unit,
               decision: {
-                ...chosenDecision,
+                ...right,
+                classification,
                 contextComplete: contextOk,
                 storyComplete: storyOk,
               },
@@ -800,9 +821,14 @@ function createDeepSummaryManager({
           }
           return { unit, decision: left };
         }
-        return { unit, decision: left };
+        // An otherwise accepted principle can directly answer the exact stored question it was written for.
+        const answersPairedQuestion = exactMatch && !unit.readingTruncated && left?.classification === 'governing_principle'
+          && exactMatch.matchedPassages.some(passage => passage.answerUnitId === unit.answerUnitId);
+        return { unit, decision: answersPairedQuestion ? { ...left, classification: 'direct_answer' } : left };
       });
-      const accepted = adjudicated.filter(({ unit, decision }) => decision && !(unit.readingTruncated && decision.classification === 'illustration') && decision.classification !== 'irrelevant' && decision.contextComplete === true &&
+      const taskEvidence = requestedTaskEvidence(config.question);
+      const accepted = adjudicated.filter(({ unit, decision }) => decision && (!taskEvidence || taskEvidence(unit.text)) &&
+        !(unit.readingTruncated && decision.classification === 'illustration') && decision.classification !== 'irrelevant' && decision.contextComplete === true &&
         (decision.classification !== 'illustration' || decision.storyComplete === true));
       job.metrics.candidateFlow.acceptedAfterAdjudication = accepted.length;
 

@@ -171,7 +171,7 @@ test('the final response order preserves an explicit quote identity constraint',
 test('current embedding formats include distinct source context and retain the EmbeddingGemma prompts', () => {
   assert.equal(GENERIC_EMBEDDING_FORMAT, 'generic-contextual-v4');
   assert.equal(EMBEDDINGGEMMA_FORMAT, 'embeddinggemma-asymmetric-v4');
-  assert.equal(RETRIEVAL_SCHEMA_VERSION, 'answer-unit-v7');
+  assert.equal(RETRIEVAL_SCHEMA_VERSION, 'answer-unit-v8');
   assert.equal(
     buildDocumentEmbeddingText('Who is Ada?', 'Ada was a mathematician.', {
       model: 'embeddinggemma',
@@ -326,6 +326,97 @@ test('shared document words cannot supply missing physical task evidence', () =>
   const grounded = [{ ...rows[0], passageText: answer, answer }];
   const query = 'What is the temperature of an oil lamp flame?';
   assert.equal(buildSearchResponse(rerankPassageMatches(grounded, query, 5), 0.49, query).strongMatch, true);
+});
+
+test('passage focus can resolve a close rank without overriding answer admission', () => {
+  const selected = buildSearchResponse([
+    { sourceId: 'below', similarity: 0.7, relevanceScore: 0.48, rankingSignals: { passageFocus: 1 } },
+    { sourceId: 'surface', similarity: 0.7, relevanceScore: 0.64 },
+    { sourceId: 'passage', similarity: 0.7, relevanceScore: 0.63, rankingSignals: { passageFocus: 0.5 } },
+  ], 0.49, 'How does a devotee attain liberation through service?');
+  assert.equal(selected.acceptedMatch.sourceId, 'passage');
+  assert.equal(selected.matches.at(-1).sourceId, 'below');
+  assert.equal(buildSearchResponse([selected.matches.at(-1)], 0.49).strongMatch, false);
+});
+
+test('passage focus gives less weight to the outcome alone when a question names an activity', () => {
+  const question = 'How does chanting the divine name with mental focus purify the mind from negative thoughts?';
+  const matches = rerankPassageMatches([
+    { sourceId: 'outcome', passageIndex: 0, similarity: 0.7,
+      passageText: 'Mental focus can purify the mind when it is distracted by negative thoughts.' },
+    { sourceId: 'activity', passageIndex: 0, similarity: 0.7,
+      passageText: 'Chant the divine name to turn the mind toward God.' },
+  ], question);
+  assert.ok(matches.find(match => match.sourceId === 'activity').rankingSignals.passageFocus >
+    matches.find(match => match.sourceId === 'outcome').rankingSignals.passageFocus);
+});
+
+test('a single topic with question framing keeps exploratory matches until a precise answer is available', () => {
+  const question = 'Question on rigidity';
+  const nearest = { sourceId: 'discussion', similarity: 0.8, passageIndex: 0, passageText: 'The rigidity of past habits is discussed.' };
+  const rank = rows => buildSearchResponse(rerankPassageMatches(rows, question, 5, 0.49), 0.49, question);
+  const exploratory = rank([nearest]);
+  assert.equal(exploratory.strongMatch, false);
+  assert.equal(exploratory.matches[0].sourceId, 'discussion');
+  const exact = { ...nearest, discoveryExact: true, answerUnitId: 'paired', discoveryAnswerUnitId: 'paired' };
+  assert.equal(rank([exact]).strongMatch, true);
+});
+
+test('a question about a named doctrine requires evidence of that doctrine', () => {
+  const question = 'What is the swedenborgian teaching about correspondence between heaven and human anatomy?';
+  const unrelated = {
+    sourceId: 'unrelated', passageIndex: 0, similarity: 0.83,
+    passageText: 'The spiritual correspondence between heaven and human anatomy has been explained in many traditions.',
+  };
+  const exactSubject = {
+    sourceId: 'named', passageIndex: 1, similarity: 0.70,
+    passageText: 'Swedenborg described the relation of heaven to the organs of the human body.',
+  };
+  const rank = rows => buildSearchResponse(rerankPassageMatches(rows, question, 5, 0.49), 0.49, question);
+  assert.equal(rank([unrelated]).strongMatch, false);
+  assert.equal(rank([unrelated, exactSubject]).acceptedMatch.sourceId, 'named');
+  const sameSource = { ...exactSubject, sourceId: unrelated.sourceId };
+  assert.equal(rank([unrelated, sameSource]).acceptedMatch.matchedPassages[0].text, exactSubject.passageText);
+});
+
+test('the same number of a different subject cannot outrank the requested subject', () => {
+  const question = 'Why were twenty-four gurus selected?';
+  const nearby = { sourceId: 'similar', passageIndex: 0, similarity: 0.69,
+    passageText: 'This philosophy counts twenty-four natural elements.' };
+  const direct = { sourceId: 'specific', passageIndex: 0, similarity: 0.54,
+    passageText: 'The 24 gurus show that one can learn a spiritual lesson from nature.' };
+  const matches = rerankPassageMatches([nearby, direct], question, 5, 0.49);
+  assert.equal(matches[0].sourceId, 'specific');
+  assert.equal(buildSearchResponse(matches, 0.49, question).acceptedMatch.sourceId, 'specific');
+});
+
+test('a named event can match its translated terms when they occur together in a passage', () => {
+  const question = 'What is the inner meaning of the churning of the cosmic ocean (Samudra Manthana)?';
+  assert.match(buildLexicalQuery(question, { expandSpiritual: true }), /\('samudra' <-> 'manthana'\) \| \(\('churning' \| 'churn'\) & 'ocean'\)$/u);
+  const nearby = { sourceId: 'similar', passageIndex: 0, similarity: 0.71,
+    passageText: 'The ocean represents a mind filled with desires.' };
+  const analogy = { sourceId: 'analogy', passageIndex: 0, similarity: 0.65,
+    passageText: 'The opportunity was as rare as obtaining nectar from the churned ocean.' };
+  const direct = { sourceId: 'specific', passageIndex: 0, similarity: 0.54,
+    passageText: 'From the ocean of knowledge came nectar, on churning by these three preachers. The nectar represents divine knowledge.' };
+  const matches = rerankPassageMatches([nearby, analogy, direct], question, 5, 0.49);
+  assert.equal(buildSearchResponse(matches, 0.49, question).acceptedMatch.sourceId, 'specific');
+  assert.equal(buildSearchResponse(rerankPassageMatches([nearby], question), 0.49, question).strongMatch, false);
+});
+
+test('an outcome question about two defined practices ranks partial evidence without certifying it', () => {
+  const question = 'How does self-control (dama) and mental control (shama) help in conquering sensual cravings?';
+  const nearby = { sourceId: 'cravings', passageIndex: 0, similarity: 0.73,
+    passageText: 'The teaching addresses sensual cravings and temptation in general.' };
+  const paired = { sourceId: 'practices', passageIndex: 0, similarity: 0.51,
+    passageText: 'Shama is control of the mind. Dama is control of the senses.' };
+  const rank = rows => buildSearchResponse(rerankPassageMatches(rows, question, 5, 0.49), 0.49, question);
+  const partial = rank([nearby, paired]);
+  assert.equal(partial.strongMatch, false);
+  assert.equal(partial.matches[0].sourceId, 'practices');
+  const direct = { ...paired, sourceId: 'direct', similarity: 0.58,
+    passageText: 'Dama and shama help in conquering sensual cravings by restraining the senses and directing the mind.' };
+  assert.equal(rank([nearby, paired, direct]).acceptedMatch.sourceId, 'direct');
 });
 
 test('content hashes are stable and change with source content', () => {

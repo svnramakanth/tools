@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { followLink, navigateTo, toolSegments, toolUrl, useLocation } from '../../../src/ui/navigation.mjs';
 import { DEFAULT_SETTINGS, LOCAL_DEMO_SETTINGS, UNIVERSAL_QA_SETTINGS, mergeSettings, reconcileCatalogMapping, stripSecrets } from './settings.mjs';
+import sourceTypes from '../sourceTypes.json';
+import { estimateSnapshotEmbeddingSeconds } from './snapshotIndexEta.mjs';
 import './semantic-qa.css';
 
 const STANDALONE_RUNTIME = {
@@ -9,6 +12,39 @@ const STANDALONE_RUNTIME = {
   homePath: '/',
   storagePrefix: 'semantic-qa.standalone',
 };
+
+function sourceOptions(runtime) {
+  if (runtime.websiteSnapshot) return Object.entries({ ...sourceTypes, discourse: 'Discourses and migrated discourses' });
+  return Object.entries(sourceTypes).filter(([type]) => ['all', 'discourse', 'qa'].includes(type));
+}
+
+function sourceReaderRequest(location, reference) {
+  if (!reference) return null;
+  const passage = location.searchParams.get('passage');
+  const parts = passage?.split(',') || [];
+  const [startText, endText, textHash] = parts.splice(-3);
+  const sourceId = parts.join(',');
+  const start = Number(startText);
+  const end = Number(endText);
+  const highlights = sourceId && /^[0-9a-f]{64}$/u.test(textHash || '') && Number.isSafeInteger(start)
+    && Number.isSafeInteger(end) && start >= 0 && end > start
+    ? [{ sourceId, start, end, textHash, label: 'Matching passage' }] : [];
+  const saved = window.history.state?.sourceReader;
+  if (saved?.reference === reference) return saved;
+  return { reference, highlights, legacyPassage: Boolean(passage && !highlights.length) };
+}
+
+function sourceReaderUrl(runtime, segments, query, request) {
+  const first = request.highlights?.find(({ sourceId, start, end, textHash }) => sourceId && textHash && Number.isSafeInteger(start) && Number.isSafeInteger(end) && end > start);
+  return toolUrl(runtime.homePath, [...segments, 'sources', request.reference], {
+    ...query, passage: first ? `${first.sourceId},${first.start},${first.end},${first.textHash}` : '',
+  });
+}
+
+function closeSourceReader(returnUrl) {
+  if (window.history.state?.sourceReader) window.history.back();
+  else navigateTo(returnUrl, { replace: true });
+}
 
 function joinPath(base, path) {
   return `${String(base || '/api').replace(/\/+$/, '')}/${String(path || '').replace(/^\/+/, '')}`;
@@ -28,7 +64,7 @@ function authQuery(url) {
   return parsed.toString();
 }
 
-async function api(runtime, path, { body, method = 'POST', timeoutMs = 30000 } = {}) {
+async function api(runtime, path, { body, method = 'POST', timeoutMs = 30000, includeServerDate = false } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const token = getAuthToken();
@@ -47,7 +83,7 @@ async function api(runtime, path, { body, method = 'POST', timeoutMs = 30000 } =
       const message = typeof payload.error === 'string' ? payload.error : JSON.stringify(payload.error || response.statusText);
       throw new Error(message || 'Request failed');
     }
-    return payload;
+    return includeServerDate ? { ...payload, serverDate: response.headers.get('date') } : payload;
   } finally {
     clearTimeout(timer);
   }
@@ -242,35 +278,10 @@ function DiscourseReaderView({ runtime, indexConnection, request, onBack }) {
     })
       .then((value) => {
         if (active) {
-          let doc = value.document;
-          // Fallback: If no highlights mapped, locate targetText in full reconstructed text
-          if (doc && (!doc.highlights || doc.highlights.length === 0) && request.targetText && doc.text) {
-            const rawTarget = request.targetText.replace(/\.\.\./g, ' ').replace(/\s+/g, ' ').trim();
-            let idx = doc.text.indexOf(rawTarget);
-            let matchLen = rawTarget.length;
-            if (idx === -1 && rawTarget.length > 50) {
-              const prefix = rawTarget.slice(0, 50);
-              idx = doc.text.indexOf(prefix);
-              matchLen = prefix.length;
-            }
-            if (idx !== -1) {
-              doc = {
-                ...doc,
-                highlights: [{
-                  start: idx,
-                  end: idx + matchLen,
-                  label: 'Matching snippet passage',
-                  isTargetSnippet: true,
-                }]
-              };
-            }
-          } else if (doc && doc.highlights && doc.highlights.length > 0) {
-            doc = {
-              ...doc,
-              highlights: doc.highlights.map((h, i) => i === 0 ? { ...h, isTargetSnippet: true } : h)
-            };
-          }
-          setDocumentResult(doc);
+          const doc = value.document;
+          setDocumentResult(doc && { ...doc,
+            highlights: doc.highlights?.map((h, i) => i === 0 ? { ...h, isTargetSnippet: true } : h),
+          });
           setBusy(false);
         }
       })
@@ -297,9 +308,13 @@ function DiscourseReaderView({ runtime, indexConnection, request, onBack }) {
   }, [documentResult]);
 
   if (!request) return null;
+  const isQuestion = documentResult?.sourceType === 'qa';
+  const questionText = isQuestion ? String(documentResult.metadata?.question_context || '').trim() : '';
+  const heading = documentResult?.title || request.title || 'Source document';
+  const showQuestionText = questionText && questionText.replace(/\s+/gu, ' ') !== heading.replace(/\s+/gu, ' ');
 
   return (
-    <article className="qa-reader-page" aria-label="Full discourse reader">
+    <article className="qa-reader-page" aria-label={isQuestion ? 'Question and answer reader' : 'Source document reader'}>
       {/* Top navigation bar */}
       <nav className="qa-reader-top-bar" aria-label="Reader navigation">
         <button
@@ -310,11 +325,11 @@ function DiscourseReaderView({ runtime, indexConnection, request, onBack }) {
           ← Back to search results
         </button>
         <div className="qa-reader-top-meta">
-          <span className="qa-reader-pill">📖 Full Discourse</span>
-          {documentResult?.sourceGroup ? (
+          <span className="qa-reader-pill">{isQuestion ? 'Q&A' : 'Source document'}</span>
+          {documentResult?.sourceGroup && !isQuestion ? (
             <span className="qa-reader-subpill">{documentResult.sourceGroup}</span>
           ) : null}
-          {documentResult?.chunks ? (
+          {documentResult?.chunks && !isQuestion ? (
             <span className="qa-reader-subpill">
               {documentResult.chunks.length} section{documentResult.chunks.length === 1 ? '' : 's'}
             </span>
@@ -326,7 +341,7 @@ function DiscourseReaderView({ runtime, indexConnection, request, onBack }) {
       <div className="qa-reader-container">
         {busy ? (
           <div className="qa-reader-loading">
-            <p>Loading full discourse…</p>
+            <p>Loading source…</p>
           </div>
         ) : null}
 
@@ -336,17 +351,21 @@ function DiscourseReaderView({ runtime, indexConnection, request, onBack }) {
           <>
             <header className="qa-reader-header">
               <div className="qa-reader-header-meta">
-                <span className="qa-reader-badge">Universal-Spirituality</span>
-                {documentResult.sourceGroup ? (
+                <span className="qa-reader-badge">{isQuestion ? 'Question' : 'Universal-Spirituality'}</span>
+                {documentResult.sourceGroup && !isQuestion ? (
                   <span className="qa-reader-id-tag">{documentResult.sourceGroup}</span>
                 ) : null}
               </div>
               <h1 className="qa-reader-title">
-                {documentResult.title || request.title || 'Discourse'}
+                {heading}
               </h1>
+              {showQuestionText ? <p className="qa-full-document">{questionText}</p> : null}
               <div className="qa-reader-divider" />
             </header>
 
+            {isQuestion ? <h2 className="qa-reader-badge">Source text</h2> : null}
+            {documentResult.unverifiedHighlights || request.legacyPassage
+              ? <p role="status" className="hint">The linked passage could not be verified in this version of the source.</p> : null}
             <HighlightedDocument text={documentResult.text} highlights={documentResult.highlights} />
 
             <footer className="qa-reader-footer">
@@ -364,7 +383,7 @@ function DiscourseReaderView({ runtime, indexConnection, request, onBack }) {
                   className="qa-reader-scroll-top-btn"
                   onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
                 >
-                  ↑ Top of discourse
+                  ↑ Back to top
                 </button>
               </div>
             </footer>
@@ -464,7 +483,7 @@ function DeepSummary({ question, searchMode, job, onOpenDocument, onCancel }) {
       <div className="qa-deep-article">{(result.paragraphs || []).map((paragraph, index) => <p key={index}>{paragraph.text}</p>)}</div>
       <details className="qa-deep-evidence"><summary>Evidence ({result.evidence.length})</summary><ol className="qa-summary-lines">{result.evidence.map((item) => <li key={item.evidenceNumber}>
         <div className="qa-evidence-heading">
-          <div><span className="qa-evidence-title-label">{evidenceTitleLabel(item)}</span><button className="qa-evidence-title" type="button" onClick={() => onOpenDocument({ reference: item.sourceGroup || item.sourceId, title: evidenceSourceTitle(item), highlights: [{ sourceId: item.sourceId, start: item.start, end: item.end, evidenceNumber: item.evidenceNumber, label: `Evidence ${item.evidenceNumber}` }] })}>[{item.evidenceNumber}] {evidenceSourceTitle(item)}</button></div>
+          <div><span className="qa-evidence-title-label">{evidenceTitleLabel(item)}</span><button className="qa-evidence-title" type="button" onClick={() => onOpenDocument({ reference: item.sourceGroup || item.sourceId, title: evidenceSourceTitle(item), highlights: [{ sourceId: item.sourceId, start: item.start, end: item.end, expectedText: item.text, textHash: item.contentHash, evidenceNumber: item.evidenceNumber, label: `Evidence ${item.evidenceNumber}` }] })}>[{item.evidenceNumber}] {evidenceSourceTitle(item)}</button></div>
           <span className="hint">Source {item.sourceId}</span>
         </div>
         <div className="qa-summary-text">{item.text}</div>
@@ -508,8 +527,8 @@ function SemanticDiscourseCard({ match, originalIdx, query, onOpenDocument, hasA
   const [showFullAnswer, setShowFullAnswer] = useState(false);
   const bestPassage = match.matchedPassages?.[0];
   const passageText = bestPassage?.text || match.snippet || (match.answer ? (match.answer.length > 380 ? match.answer.slice(0, 380) + '…' : match.answer) : '');
-  const title = match.title || match.question || `Discourse ${match.sourceId}`;
-  const sourceLabel = match.formattedDate || match.date || (match.sourceId ? `Source discourse: ${match.sourceId}` : null);
+  const title = match.title || match.question || match.sourceId;
+  const sourceLabel = [sourceTypes[match.sourceType], match.formattedDate || match.date].filter(Boolean).join(' · ');
   const relevanceScore = match.relevanceScore != null ? Number(match.relevanceScore).toFixed(3) : null;
   const cosineScore = match.similarity != null ? Number(match.similarity).toFixed(3) : (bestPassage?.semanticSimilarity != null ? Number(bestPassage.semanticSimilarity).toFixed(3) : null);
   const highlightedSnippetHtml = useMemo(() => highlightQueryTerms(passageText, query), [passageText, query]);
@@ -523,6 +542,8 @@ function SemanticDiscourseCard({ match, originalIdx, query, onOpenDocument, hasA
         sourceId: String(match.sourceId),
         start: bestPassage.start,
         end: bestPassage.end,
+        expectedText: bestPassage.text,
+        textHash: bestPassage.textHash,
         label: 'Best matching passage',
       }] : [],
     });
@@ -620,7 +641,7 @@ function GroundedSummary({ summary, relevantMatches, onOpenDocument, searchMode 
             <div className="qa-summary-text">{item.text}</div>
             <div className="qa-summary-citation">
               <span className="badge">Evidence {item.evidenceNumber ?? index + 1}</span>
-              <button className="badge qa-source-button" type="button" onClick={() => onOpenDocument?.({ reference: item.sourceId, title: item.question, highlights: [{ sourceId: item.sourceId, start: item.start, end: item.end, evidenceNumber: item.evidenceNumber, label: `Evidence ${item.evidenceNumber}` }] })}>Source {item.sourceId}</button>
+              <button className="badge qa-source-button" type="button" onClick={() => onOpenDocument?.({ reference: item.sourceId, title: item.question, highlights: [{ sourceId: item.sourceId, start: item.start, end: item.end, expectedText: item.text, textHash: item.textHash, evidenceNumber: item.evidenceNumber, label: `Evidence ${item.evidenceNumber}` }] })}>Source {item.sourceId}</button>
               <span className="badge">{searchMode === 'search' ? 'Passage search' : 'Passage meaning'} {Number(item.semanticSimilarity).toFixed(3)}</span>
               <span className="badge">Record relevance {Number(item.recordRelevance).toFixed(3)}</span>
             </div>
@@ -652,11 +673,16 @@ function useColumnCount() {
   return columns;
 }
 
-function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
-  const [question, setQuestion] = useState('what is the real meaning of Gayatri mantra?');
+function SearchScreen({ runtime, settings, setSettings, onNavigate, location, mode, reference }) {
+  const submittedQuestion = location.searchParams.get('q') || '';
+  const deepJobId = location.searchParams.get('job') || '';
+  const [question, setQuestion] = useState(submittedQuestion || 'what is the real meaning of Gayatri mantra?');
   const [result, setResult] = useState(null);
   const [deepJob, setDeepJob] = useState(null);
-  const [viewerRequest, setViewerRequest] = useState(null);
+  const viewerRequest = useMemo(() => sourceReaderRequest(location, reference), [location, reference]);
+  const activeSearch = useRef(0);
+  const startedSearch = useRef('');
+  const mounted = useRef(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [latencyMs, setLatencyMs] = useState(null);
@@ -687,24 +713,24 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
     return cols;
   }, [result?.matches, columnCount]);
 
-  const isSemantic = settings.searchMode === 'semantic';
+  const isSemantic = mode === 'semantic';
+  const requestedSource = location.searchParams.get('type');
+  const selectedSource = sourceOptions(runtime).some(([type]) => type === requestedSource) ? requestedSource : 'all';
+  const requestedAnswer = location.searchParams.get('answer') || 'standard';
+  const summaryMode = requestedAnswer === 'off' || (requestedAnswer === 'deep' && runtime.deepSearchEnabled !== false)
+    ? requestedAnswer : 'standard';
+  const searchPath = ['search', mode];
+  const searchParams = { q: submittedQuestion, type: selectedSource === 'all' ? '' : selectedSource,
+    answer: isSemantic && summaryMode !== 'standard' ? summaryMode : '', job: isSemantic ? deepJobId : '' };
+  const searchUrl = toolUrl(runtime.homePath, searchPath, searchParams);
+  const setViewerRequest = (request) => navigateTo(sourceReaderUrl(runtime, searchPath, searchParams, request), { state: { sourceReader: request } });
 
-  useEffect(() => () => deepEvents.current?.close(), []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; deepEvents.current?.close(); };
+  }, []);
 
-  const readyForSearch = connectionConfigured(settings.indexConnection);
-
-  if (!readyForSearch) {
-    return (
-      <div className="card qa-empty-state">
-        <h3>Index database credentials are required</h3>
-        <div className="hint">Configure the index PostgreSQL connection, initialize it, and complete a first sync before searching.</div>
-        <div className="toolbar">
-          <button className="btn primary" onClick={() => onNavigate('setup')}>Open setup</button>
-          <button className="btn" onClick={() => onNavigate('settings')}>Open Settings</button>
-        </div>
-      </div>
-    );
-  }
+  const readyForSearch = runtime.serverIndex || runtime.localIndex || connectionConfigured(settings.indexConnection);
 
   const followDeepJob = (jobId) => {
     deepEvents.current?.close();
@@ -721,10 +747,10 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
   };
 
   // 1. Semantic Search Execution (1024-d Vectors + HNSW + Ollama / Deep AI)
-  const searchSemantic = async (event, queryText = question) => {
-    if (event && event.preventDefault) event.preventDefault();
+  const runSemanticSearch = async (queryText, sourceType) => {
     const text = String(queryText || '').trim();
     if (!text) return;
+    const requestId = ++activeSearch.current;
     setBusy(true);
     setError('');
     setResult(null);
@@ -741,10 +767,10 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
           searchMode: 'semantic',
           topK: settings.topK,
           threshold: settings.threshold,
-          sourceType: settings.sourceType || 'all',
+          sourceType,
           summary: {
-            enabled: settings.summaryMode === 'standard',
-            mode: settings.summaryMode,
+            enabled: summaryMode === 'standard',
+            mode: summaryMode,
             model: settings.summaryModel,
             deepModel: settings.deepSummaryModel,
             deliberation: settings.deepSummaryDeliberation,
@@ -758,16 +784,18 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
         },
         timeoutMs: 180000,
       });
+      if (!mounted.current || requestId !== activeSearch.current) return;
       setLatencyMs(Date.now() - start);
       setResult(response);
       if (response.deepSummaryJob?.id) {
         setDeepJob(response.deepSummaryJob);
         followDeepJob(response.deepSummaryJob.id);
+        navigateTo(toolUrl(runtime.homePath, searchPath, { ...searchParams, q: text, job: response.deepSummaryJob.id }), { replace: true });
       }
     } catch (searchError) {
-      setError(searchError.message);
+      if (mounted.current && requestId === activeSearch.current) setError(searchError.message);
     } finally {
-      setBusy(false);
+      if (mounted.current && requestId === activeSearch.current) setBusy(false);
     }
   };
 
@@ -780,9 +808,10 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
   };
 
   // 2. Distance Search Execution (Lexical proximity + GIN indices + Exact phrases)
-  const searchDistance = async (queryText = question) => {
+  const runDistanceSearch = async (queryText, sourceType) => {
     const text = String(queryText || '').trim();
     if (!text) return;
+    const requestId = ++activeSearch.current;
     setBusy(true);
     setError('');
     setResult(null);
@@ -796,18 +825,80 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
           question: text,
           searchMode: 'distance',
           topK: 35,
-          sourceType: settings.sourceType || 'all',
+          sourceType,
         },
         timeoutMs: 60000,
       });
+      if (!mounted.current || requestId !== activeSearch.current) return;
       setLatencyMs(Date.now() - start);
       setResult(response);
     } catch (searchError) {
-      setError(searchError.message);
+      if (mounted.current && requestId === activeSearch.current) setError(searchError.message);
     } finally {
-      setBusy(false);
+      if (mounted.current && requestId === activeSearch.current) setBusy(false);
     }
   };
+
+  const updateSearch = (text, sourceType = selectedSource, answer = summaryMode) => {
+    navigateTo(toolUrl(runtime.homePath, searchPath, {
+      q: text, type: sourceType === 'all' ? '' : sourceType, answer: isSemantic && answer !== 'standard' ? answer : '',
+    }));
+  };
+
+  const submitSearch = (queryText = question, sourceType = selectedSource) => {
+    const text = queryText.trim();
+    if (!text) { updateSearch('', sourceType); return; }
+    updateSearch(text, sourceType);
+    if (isSemantic && summaryMode === 'deep') {
+      startedSearch.current = JSON.stringify([mode, text, sourceType, summaryMode, '']);
+      void runSemanticSearch(text, sourceType);
+    } else if (text === submittedQuestion && sourceType === selectedSource) {
+      if (isSemantic) void runSemanticSearch(text, sourceType);
+      else void runDistanceSearch(text, sourceType);
+    }
+  };
+
+  useEffect(() => {
+    if (!readyForSearch || viewerRequest) return;
+    const key = JSON.stringify([mode, submittedQuestion, selectedSource, summaryMode, deepJobId]);
+    if (startedSearch.current === key) return;
+    startedSearch.current = key;
+    if (submittedQuestion) setQuestion(submittedQuestion);
+    if (isSemantic && summaryMode === 'deep' && deepJobId) {
+      if (deepJob?.id === deepJobId) return;
+      const requestId = ++activeSearch.current;
+      deepEvents.current?.close();
+      setResult(null);
+      setDeepJob(null);
+      setError('');
+      setBusy(false);
+      api(runtime, `/deep-summary/${encodeURIComponent(deepJobId)}`, { method: 'GET' })
+        .then(({ job }) => {
+          if (!mounted.current || requestId !== activeSearch.current) return;
+          setDeepJob(job);
+          if (['queued', 'running'].includes(job.status)) followDeepJob(job.id);
+        })
+        .catch((reason) => { if (mounted.current && requestId === activeSearch.current) setError(reason.message); });
+    } else if (submittedQuestion && !(isSemantic && summaryMode === 'deep')) {
+      if (isSemantic) void runSemanticSearch(submittedQuestion, selectedSource);
+      else void runDistanceSearch(submittedQuestion, selectedSource);
+    } else {
+      activeSearch.current++;
+      deepEvents.current?.close();
+      setDeepJob(null);
+      setResult(null);
+      setError('');
+      setBusy(false);
+    }
+  }, [readyForSearch, mode, submittedQuestion, selectedSource, summaryMode, deepJobId, viewerRequest]);
+
+  if (!readyForSearch) {
+    return <div className="card qa-empty-state"><h3>Index database credentials are required</h3>
+      <div className="hint">Configure the index PostgreSQL connection, initialize it, and complete a first sync before searching.</div>
+      <div className="toolbar"><button className="btn primary" onClick={() => onNavigate('setup')}>Open setup</button>
+        <button className="btn" onClick={() => onNavigate('settings')}>Open Settings</button></div>
+    </div>;
+  }
 
   const acceptedMatch = result?.acceptedMatch || null;
   const deepReady = deepJob?.status === 'completed' && deepJob?.result?.status === 'ready';
@@ -834,10 +925,7 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
           runtime={runtime}
           indexConnection={settings.indexConnection}
           request={viewerRequest}
-          onBack={() => {
-            setViewerRequest(null);
-            window.scrollTo({ top: 0, behavior: 'instant' });
-          }}
+          onBack={() => closeSourceReader(searchUrl)}
         />
       </div>
     );
@@ -852,11 +940,7 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
           role="tab"
           aria-selected={isSemantic}
           className={`qa-mode-btn ${isSemantic ? 'active' : ''}`}
-          onClick={() => {
-            setSettings((current) => ({ ...current, searchMode: 'semantic' }));
-            setResult(null);
-            setError('');
-          }}
+          onClick={() => navigateTo(toolUrl(runtime.homePath, ['search', 'semantic'], { q: submittedQuestion, type: searchParams.type }))}
         >
           <div className="qa-mode-title">✨ Semantic Search</div>
           <div className="qa-mode-subtitle">1,024-d Vector Embeddings · HNSW Cosine Index · Ollama &amp; Deep AI</div>
@@ -866,11 +950,7 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
           role="tab"
           aria-selected={!isSemantic}
           className={`qa-mode-btn ${!isSemantic ? 'active' : ''}`}
-          onClick={() => {
-            setSettings((current) => ({ ...current, searchMode: 'distance' }));
-            setResult(null);
-            setError('');
-          }}
+          onClick={() => navigateTo(toolUrl(runtime.homePath, ['search', 'distance'], { q: submittedQuestion, type: searchParams.type }))}
         >
           <div className="qa-mode-title">⚡ Distance Search</div>
           <div className="qa-mode-subtitle">Lexical Proximity · Exact Phrases · GIN Indices &amp; .org Grid</div>
@@ -882,7 +962,7 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
           ========================================================================= */}
       {isSemantic ? (
         <>
-          <form className="card qa-search-card" onSubmit={searchSemantic}>
+          <form className="card qa-search-card" onSubmit={(event) => { event.preventDefault(); submitSearch(); }}>
             <div className="qa-search-brand-row" style={{ marginBottom: 14 }}>
               <div className="qa-brand-left">
                 <span className="qa-brand-tag">
@@ -950,7 +1030,7 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
                     className="qa-suggestion-chip"
                     onClick={() => {
                       setQuestion(queryText);
-                      searchSemantic(null, queryText);
+                      submitSearch(queryText);
                     }}
                   >
                     {queryText}
@@ -961,38 +1041,30 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
 
             <div className="toolbar" style={{ marginTop: 14 }}>
               <button className="btn primary" type="submit" disabled={busy || !question.trim()}>
-                {busy ? 'Searching…' : settings.summaryMode === 'deep' ? 'Run Deep Search' : settings.summaryMode === 'standard' ? 'Select verbatim teachings' : 'Semantic Search'}
+                {busy ? 'Searching…' : summaryMode === 'deep' ? 'Run Deep Search' : summaryMode === 'standard' ? 'Select verbatim teachings' : 'Semantic Search'}
               </button>
               <label className="field qa-summary-select">
                 <span className="field-label">Answer mode</span>
                 <select
-                  value={settings.summaryMode}
-                  onChange={(event) => setSettings((current) => ({
-                    ...current,
-                    summaryMode: event.target.value,
-                    summaryEnabled: event.target.value === 'standard',
-                  }))}
+                  value={summaryMode}
+                  onChange={(event) => updateSearch(submittedQuestion, selectedSource, event.target.value)}
                 >
                   <option value="off">No Summary</option>
                   <option value="standard">Verbatim Selection</option>
-                  <option value="deep">Deep Search</option>
+                  {runtime.deepSearchEnabled !== false ? <option value="deep">Deep Search</option> : null}
                 </select>
               </label>
               <label className="field qa-summary-select">
                 <span className="field-label">Source</span>
                 <select
-                  value={settings.sourceType || 'all'}
-                  onChange={(event) => setSettings((current) => ({
-                    ...current,
-                    sourceType: event.target.value,
-                  }))}
+                  value={selectedSource}
+                  disabled={busy}
+                  onChange={(event) => updateSearch(submittedQuestion, event.target.value)}
                 >
-                  <option value="all">All Sources</option>
-                  <option value="discourse">Discourses Only</option>
-                  <option value="qa">Q&amp;A Only</option>
+                  {sourceOptions(runtime).map(([type, label]) => <option key={type} value={type}>{label}</option>)}
                 </select>
               </label>
-              {settings.summaryMode === 'deep' ? (
+              {summaryMode === 'deep' ? (
                 <label className="field qa-summary-select qa-device-choice">
                   <span className="field-label">Deep Search processor</span>
                   <select
@@ -1011,8 +1083,8 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
               <span className="badge">Top {settings.topK}</span>
               <span className="badge">Threshold {Number(settings.threshold).toFixed(2)}</span>
               <span className="badge">1,024-d HNSW</span>
-              {settings.summaryMode === 'standard' ? <span className="badge">Pool up to {settings.summaryMaxRecords}</span> : null}
-              {settings.summaryMode === 'deep' ? <span className="badge">Deep candidate pool · process top {settings.deepSummaryMaxRecords}</span> : null}
+              {summaryMode === 'standard' ? <span className="badge">Pool up to {settings.summaryMaxRecords}</span> : null}
+              {summaryMode === 'deep' ? <span className="badge">Deep candidate pool · process top {settings.deepSummaryMaxRecords}</span> : null}
             </div>
           </form>
 
@@ -1041,7 +1113,7 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
             <div className="qa-distance-results-container" style={{ marginTop: 18 }}>
               <div className="qa-distance-results-meta">
                 <div className="qa-meta-left">
-                  Found <strong>{result.matches?.length || 0}</strong> discourses in <strong>{latencyMs || 0} ms</strong>
+                  Found <strong>{result.matches?.length || 0}</strong> sources in <strong>{latencyMs || 0} ms</strong>
                 </div>
                 <div className="qa-meta-right">
                   Ranked by 1,024-d HNSW Vector Cosine Distance &amp; Hybrid Discovery
@@ -1110,7 +1182,7 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
               className="qa-distance-search-form"
               onSubmit={(e) => {
                 e.preventDefault();
-                searchDistance();
+                submitSearch();
               }}
             >
               <div className="qa-distance-input-wrapper">
@@ -1133,7 +1205,7 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
                     className="qa-distance-clear-btn"
                     onClick={() => {
                       setQuestion('');
-                      setResult(null);
+                      updateSearch('');
                     }}
                     title="Clear search"
                   >
@@ -1170,7 +1242,7 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
                     className="qa-suggestion-chip"
                     onClick={() => {
                       setQuestion(queryText);
-                      searchDistance(queryText);
+                      submitSearch(queryText);
                     }}
                   >
                     {queryText}
@@ -1183,16 +1255,11 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
               <label className="field qa-summary-select" style={{ flexDirection: 'row', alignItems: 'center', gap: 8, margin: 0 }}>
                 <span className="field-label" style={{ margin: 0 }}>Filter:</span>
                 <select
-                  value={settings.sourceType || 'all'}
-                  onChange={(event) => {
-                    const newType = event.target.value;
-                    setSettings((current) => ({ ...current, sourceType: newType }));
-                    if (question.trim()) searchDistance(question);
-                  }}
+                  value={selectedSource}
+                  disabled={busy}
+                  onChange={(event) => updateSearch(submittedQuestion, event.target.value)}
                 >
-                  <option value="all">All Sources</option>
-                  <option value="discourse">Discourses Only</option>
-                  <option value="qa">Q&amp;A Only</option>
+                  {sourceOptions(runtime).map(([type, label]) => <option key={type} value={type}>{label}</option>)}
                 </select>
               </label>
               <span className="badge">Lexical Proximity &amp; Title Tiers</span>
@@ -1200,13 +1267,19 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
           </div>
 
           {error ? <div className="alert warn" style={{ marginTop: 16 }}>{error}</div> : null}
+          {!busy && result && !result.matches?.length ? (
+            <div className="alert warn" style={{ marginTop: 16 }}>
+              No matching sources in {sourceTypes[selectedSource] || 'this filter'}.
+              {selectedSource !== 'all' ? <button type="button" className="btn" onClick={() => updateSearch(submittedQuestion, 'all')}>Search all sources</button> : null}
+            </div>
+          ) : null}
 
           {/* Grid Based Results: Theme-Aware (Dark = Blue Gradient with White Text, Light = White with Dark Text) */}
           {result && (result.matches || []).length > 0 ? (
             <div className="qa-distance-results-container">
               <div className="qa-distance-results-meta">
                 <div className="qa-meta-left">
-                  Found <strong>{result.totalFound || result.matches?.length || 0}</strong> discourses in <strong>{latencyMs || result.executionTimeMs || 0} ms</strong>
+                  Found <strong>{result.totalFound || result.matches?.length || 0}</strong> sources in <strong>{latencyMs || result.executionTimeMs || 0} ms</strong>
                 </div>
                 <div className="qa-meta-right">
                   Ranked by token proximity, exact phrase density &amp; title match
@@ -1221,16 +1294,15 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
                         <header className="us-card-header">
                           <div className="us-card-meta-bar">
                             <span className="us-card-rank-badge">#{originalIdx + 1}</span>
-                            <div className="us-card-date">{match.formattedDate || match.date}</div>
+                            <div className="us-card-date">{[sourceTypes[match.sourceType], match.formattedDate || match.date].filter(Boolean).join(' · ')}</div>
                           </div>
                           <h4 className="us-card-title">{match.title}</h4>
                         </header>
 
                         <div className="us-card-body">
-                          <div
-                            className="us-card-snippet"
-                            dangerouslySetInnerHTML={{ __html: match.highlightedSnippet || match.snippet }}
-                          />
+                          {match.highlightedSnippet
+                            ? <div className="us-card-snippet" dangerouslySetInnerHTML={{ __html: match.highlightedSnippet }} />
+                            : <div className="us-card-snippet">{match.snippet}</div>}
 
                           {match.decisionSummary ? (
                             <div className="us-card-decision" title="Ranking decision factors">
@@ -1250,6 +1322,8 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
                                   sourceId: String(match.sourceId),
                                   start: match.passageOffset.start,
                                   end: match.passageOffset.end,
+                                  expectedText: match.passageOffset.text,
+                                  textHash: match.passageOffset.textHash,
                                   label: 'Matching snippet passage',
                                 }] : [],
                               })
@@ -1271,24 +1345,36 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate }) {
   );
 }
 
-function DiscoursesScreen({ runtime, settings, onNavigate }) {
-  const [query, setQuery] = useState('');
-  const [submittedQuery, setSubmittedQuery] = useState('');
-  const [page, setPage] = useState(1);
+function CorpusScreen({ runtime, settings, onNavigate, location, reference }) {
+  const submittedQuery = location.searchParams.get('q') || '';
+  const [query, setQuery] = useState(submittedQuery);
+  const rawPage = Number(location.searchParams.get('page'));
+  const page = Number.isSafeInteger(rawPage) && rawPage > 1 && rawPage <= 100000 ? rawPage : 1;
+  const requestedType = location.searchParams.get('type');
+  const sourceType = Object.hasOwn(sourceTypes, requestedType) ? requestedType : 'all';
   const [result, setResult] = useState(null);
-  const [viewerRequest, setViewerRequest] = useState(null);
+  const viewerRequest = useMemo(() => sourceReaderRequest(location, reference), [location, reference]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const ready = connectionConfigured(settings.indexConnection);
-  const load = async (nextPage = page, nextQuery = submittedQuery) => {
-    if (!ready) return;
+  const ready = runtime.serverIndex || runtime.localIndex || connectionConfigured(settings.indexConnection);
+  const browsePath = ['browse'];
+  const browseParams = { q: submittedQuery, type: sourceType === 'all' ? '' : sourceType, page: page > 1 ? page : '' };
+  const browseUrl = toolUrl(runtime.homePath, browsePath, browseParams);
+  const updateBrowse = (changes) => navigateTo(toolUrl(runtime.homePath, browsePath, { ...browseParams, ...changes }));
+  useEffect(() => setQuery(submittedQuery), [submittedQuery]);
+  useEffect(() => {
+    if (!ready || reference) return undefined;
+    let active = true;
     setBusy(true); setError('');
-    try {
-      setResult(await api(runtime, '/documents/list', { body: { indexConnection: settings.indexConnection, query: nextQuery, page: nextPage, pageSize: 50 }, timeoutMs: 60000 }));
-    } catch (loadError) { setError(loadError.message); }
-    finally { setBusy(false); }
-  };
-  useEffect(() => { void load(page, submittedQuery); }, [page, submittedQuery, ready]);
+    api(runtime, '/documents/list', {
+      body: { indexConnection: settings.indexConnection, query: submittedQuery, page, pageSize: 50,
+        ...(runtime.websiteSnapshot ? { sourceType } : {}) },
+      timeoutMs: 60000,
+    }).then((value) => { if (active) setResult(value); })
+      .catch((loadError) => { if (active) { setResult(null); setError(loadError.message); } })
+      .finally(() => { if (active) setBusy(false); });
+    return () => { active = false; };
+  }, [page, submittedQuery, sourceType, ready, reference, runtime.websiteSnapshot, runtime.apiBasePath, settings.indexConnection]);
 
   if (viewerRequest) {
     return (
@@ -1297,10 +1383,7 @@ function DiscoursesScreen({ runtime, settings, onNavigate }) {
           runtime={runtime}
           indexConnection={settings.indexConnection}
           request={viewerRequest}
-          onBack={() => {
-            setViewerRequest(null);
-            window.scrollTo({ top: 0, behavior: 'instant' });
-          }}
+          onBack={() => closeSourceReader(browseUrl)}
         />
       </div>
     );
@@ -1309,34 +1392,141 @@ function DiscoursesScreen({ runtime, settings, onNavigate }) {
   if (!ready) return <div className="card qa-empty-state"><h3>Index database credentials are required</h3><button className="btn primary" onClick={() => onNavigate('settings')}>Open Settings</button></div>;
   const pages = Math.max(1, Math.ceil(Number(result?.total || 0) / Number(result?.pageSize || 50)));
   return <div className="qa-stack">
-    <form className="card qa-discourse-search" onSubmit={(event) => { event.preventDefault(); setPage(1); setSubmittedQuery(query.trim()); }}><div className="qa-card-title"><div><h3>Browse Discourses</h3><div className="hint">Searches every discourse question and its complete answer content. Open a card to reconstruct all ordered chunks.</div></div><span className="badge">{result?.total ?? '—'} discourses</span></div><div className="toolbar"><input style={{ flex: 1, minWidth: 240 }} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search questions and full answers…" /><button className="btn primary" disabled={busy}>{busy ? 'Searching…' : 'Search discourses'}</button>{submittedQuery ? <button className="btn" type="button" onClick={() => { setQuery(''); setPage(1); setSubmittedQuery(''); }}>Clear</button> : null}</div></form>
+    <form className="card qa-discourse-search" onSubmit={(event) => { event.preventDefault(); updateBrowse({ q: query.trim(), page: '' }); }}>
+      <div className="qa-card-title">
+        <h3>{runtime.websiteSnapshot ? 'Browse corpus' : 'Browse discourses'}</h3>
+        <span className="badge">{result?.total?.toLocaleString() ?? '—'} sources</span>
+      </div>
+      <div className="toolbar">
+        {runtime.websiteSnapshot ? <label className="field"><span className="field-label">Content type</span>
+          <select value={sourceType} onChange={(event) => updateBrowse({ type: event.target.value === 'all' ? '' : event.target.value, page: '' })}>
+            {sourceOptions(runtime).map(([type, label]) => <option key={type} value={type}>{label}</option>)}
+          </select>
+        </label> : null}
+        <input aria-label="Search the corpus" style={{ flex: 1, minWidth: 240 }} value={query}
+          onChange={(event) => setQuery(event.target.value)} placeholder="Search titles, questions, and text…" />
+        <button className="btn primary" disabled={busy}>{busy ? 'Searching…' : 'Search'}</button>
+        {submittedQuery ? <button className="btn" type="button" onClick={() => updateBrowse({ q: '', page: '' })}>Clear</button> : null}
+      </div>
+    </form>
     {error ? <div className="alert warn">{error}</div> : null}
-    {!busy && result && !(result.documents || []).length ? <div className="card qa-empty-state"><h3>No matching discourses</h3><div className="hint">No question or answer content matched “{submittedQuery}”.</div></div> : null}
+    {!busy && result && !(result.documents || []).length ? <div className="card qa-empty-state"><h3>No matching sources</h3></div> : null}
     <div className="qa-discourse-list">{(result?.documents || []).map((document) => {
       const highlightStart = document.highlightStart == null ? null : Number(document.highlightStart);
       const highlightEnd = document.highlightEnd == null ? null : Number(document.highlightEnd);
       const highlights = Number.isInteger(highlightStart) && Number.isInteger(highlightEnd) && highlightEnd > highlightStart
-        ? [{ sourceId: document.previewSourceId || document.firstSourceId, start: highlightStart, end: highlightEnd, label: 'Browse search match' }]
+        ? [{ sourceId: document.previewSourceId || document.firstSourceId, start: highlightStart, end: highlightEnd,
+          expectedText: document.highlightText, textHash: document.highlightHash, label: 'Browse search match' }]
         : [];
-      return <button className="card qa-discourse-card" type="button" key={document.sourceGroup} onClick={() => setViewerRequest({ reference: document.sourceGroup, title: document.title, highlights })}>
-        <div className="qa-discourse-card-top"><span className="badge">{document.matchKind || 'Discourse'}</span><span className="hint">{document.sourceGroup}</span></div>
-        <div className="qa-discourse-question"><span className="qa-preview-label">Question</span><strong>{document.title}</strong></div>
-        <div className="qa-discourse-answer"><span className="qa-preview-label">Answer preview</span><p>{document.answerPreview || 'No answer preview is available.'}</p></div>
-        <div className="qa-discourse-card-footer"><span className="hint">{document.language || 'Unknown language'} · {document.chunkCount} chunk{document.chunkCount === 1 ? '' : 's'}</span><span className="qa-open-discourse">Open full discourse →</span></div>
-      </button>;
+      const request = { reference: document.sourceGroup, title: document.title, highlights };
+      const href = sourceReaderUrl(runtime, browsePath, browseParams, request);
+      return <a className="card qa-discourse-card" href={href} key={document.sourceGroup} onClick={(event) => followLink(event, href, { state: { sourceReader: request } })}>
+        <div className="qa-discourse-card-top"><span className="badge">{sourceTypes[document.sourceType] || document.matchKind || 'Discourse'}</span></div>
+        <div className="qa-discourse-question"><strong>{document.title}</strong></div>
+        <div className="qa-discourse-answer"><p>{document.answerPreview || 'Preview unavailable'}</p></div>
+        <div className="qa-discourse-card-footer"><span className="hint">{document.language}</span><span className="qa-open-discourse">Open source →</span></div>
+      </a>;
     })}</div>
-    <div className="toolbar qa-pagination"><button className="btn" disabled={busy || page <= 1} onClick={() => setPage((value) => value - 1)}>Previous</button><span className="badge">Page {page} of {pages}</span><button className="btn" disabled={busy || page >= pages} onClick={() => setPage((value) => value + 1)}>Next</button></div>
+    <div className="toolbar qa-pagination"><button className="btn" disabled={busy || page <= 1} onClick={() => updateBrowse({ page: page > 2 ? page - 1 : '' })}>Previous</button><span className="badge">Page {page} of {pages}</span><button className="btn" disabled={busy || page >= pages} onClick={() => updateBrowse({ page: page + 1 })}>Next</button></div>
   </div>;
 }
 
-function IndexScreen({ runtime, settings }) {
+function ManagedIndexScreen({ runtime }) {
+  const [status, setStatus] = useState(null);
+  const [error, setError] = useState('');
+  const [refreshCount, setRefreshCount] = useState(0);
+  const { apiBasePath } = runtime;
+
+  useEffect(() => {
+    let active = true;
+    let timer;
+    const refresh = async () => {
+      try {
+        const response = await api({ apiBasePath }, '/index/status', { method: 'GET', timeoutMs: 10000 });
+        if (!active) return;
+        setStatus(response);
+        setError('');
+        if (!response.ready || ['queued', 'running'].includes(response.run?.status)) {
+          timer = setTimeout(refresh, 5000);
+        }
+      } catch (failure) {
+        if (!active) return;
+        setError(failure.message);
+        timer = setTimeout(refresh, 5000);
+      }
+    };
+    void refresh();
+    return () => { active = false; clearTimeout(timer); };
+  }, [apiBasePath, refreshCount]);
+
+  const run = status?.run;
+  const building = ['queued', 'running'].includes(run?.status);
+  const state = building ? 'Building index'
+    : status?.ready ? 'Ready'
+    : run?.status === 'failed' ? 'Build failed'
+    : run?.status === 'cancelled' ? 'Build stopped'
+    : status ? 'Waiting for an index' : 'Checking status';
+  const count = (value) => value == null ? '—' : value.toLocaleString();
+
+  return (
+    <div className="card">
+      <div className="qa-card-title">
+        <h3>Vector index</h3>
+        <button className="btn" onClick={() => setRefreshCount((current) => current + 1)}>Refresh status</button>
+      </div>
+      {error ? <div className="alert warn" role="status">{error}</div> : null}
+      {building && run.total > 0 ? (
+        <div role="status">
+          <p>{count(run.processed)} of {count(run.total)} source documents processed</p>
+          <progress aria-label="Index build progress" value={run.processed} max={run.total} style={{ width: '100%' }} />
+        </div>
+      ) : null}
+      <div className="qa-stat-grid">
+        <div><span>State</span><strong>{state}</strong></div>
+        <div><span>Indexed documents</span><strong>{count(status?.recordCount)}</strong></div>
+        <div><span>Answer passages</span><strong>{count(status?.passageCount)}</strong></div>
+        <div><span>Model</span><strong>{status?.embeddingModel || '—'}</strong></div>
+        <div><span>Dimensions</span><strong>{count(status?.embeddingDimension)}</strong></div>
+        <div><span>Last sync</span><strong>{status?.lastSyncedAt ? new Date(status.lastSyncedAt).toLocaleString() : '—'}</strong></div>
+      </div>
+    </div>
+  );
+}
+
+function IndexScreen({ runtime, settings, runId }) {
   const [status, setStatus] = useState(null);
   const [job, setJob] = useState(null);
+  const [jobSample, setJobSample] = useState(null);
+  const [snapshotWorkload, setSnapshotWorkload] = useState(null);
+  const [historyRun, setHistoryRun] = useState(null);
   const [message, setMessage] = useState(null);
   const [busy, setBusy] = useState(false);
   const eventSource = useRef(null);
-  const indexConfigured = connectionConfigured(settings.indexConnection);
-  const syncConfigured = indexConfigured && connectionConfigured(settings.sourceConnection) && mappingConfigured(settings.mapping);
+  const indexConfigured = runtime.localIndex || connectionConfigured(settings.indexConnection);
+  const syncConfigured = runtime.localIndex || (indexConfigured && connectionConfigured(settings.sourceConnection) && mappingConfigured(settings.mapping));
+  const indexUrl = toolUrl(runtime.homePath, ['index']);
+  const runUrl = (id) => toolUrl(runtime.homePath, ['index', 'runs', id]);
+
+  const fetchJob = async (jobId) => {
+    const sample = await api(runtime, `/sync/${encodeURIComponent(jobId)}`, {
+      method: 'GET', includeServerDate: runtime.websiteSnapshot,
+    });
+    if (sample.job) {
+      setJob(sample.job);
+      if (sample.serverDate) setJobSample(sample);
+    }
+    return sample.job;
+  };
+
+  useEffect(() => {
+    if (!runtime.websiteSnapshot) return;
+    const controller = new AbortController();
+    fetch('/index-workload.json', { cache: 'no-store', signal: controller.signal })
+      .then((response) => response.ok ? response.json() : null)
+      .then((workload) => setSnapshotWorkload(workload))
+      .catch(() => {});
+    return () => controller.abort();
+  }, [runtime.websiteSnapshot, job?.id]);
 
   const followJob = (jobId) => {
     eventSource.current?.close();
@@ -1355,38 +1545,15 @@ function IndexScreen({ runtime, settings }) {
     ['status', 'progress', 'log'].forEach((name) => source.addEventListener(name, update));
   };
 
-  const loadRun = async (runId) => {
-    setMessage(null);
-    try {
-      const res = await api(runtime, `/sync/${encodeURIComponent(runId)}`, { method: 'GET' });
-      if (res?.job) {
-        setJob(res.job);
-        if (['running', 'queued'].includes(res.job.status)) {
-          followJob(runId);
-        }
-        return;
-      }
-    } catch {
-      const run = status?.recentRuns?.find((r) => r.id === runId);
-      if (run) {
-        setJob({
-          id: run.id,
-          mode: run.mode,
-          status: run.status,
-          processed: run.processed,
-          changed: run.changed,
-          total: run.total,
-          percent: run.total ? Math.round((run.processed / run.total) * 100) : 0,
-          error: run.error,
-          logs: run.error ? [`[${run.startedAt}] Status: ${run.status}`, `Error: ${run.error}`] : [`[${run.startedAt}] Status: ${run.status}`],
-          createdAt: run.startedAt,
-          finishedAt: run.finishedAt,
-        });
-        return;
-      }
-      setMessage({ kind: 'error', message: `Run ${runId} details are no longer available in server memory.` });
-    }
-  };
+  useEffect(() => {
+    setHistoryRun(null);
+    if (!runId || !indexConfigured) return;
+    let active = true;
+    api(runtime, `/index/runs/${encodeURIComponent(runId)}`, { body: { indexConnection: settings.indexConnection } })
+      .then(({ run }) => { if (active) setHistoryRun(run); })
+      .catch((error) => { if (active) setMessage({ kind: 'error', message: error.message }); });
+    return () => { active = false; };
+  }, [runId, indexConfigured, job?.status, runtime.apiBasePath, settings.indexConnection]);
 
   const refresh = async () => {
     setBusy(true);
@@ -1397,11 +1564,8 @@ function IndexScreen({ runtime, settings }) {
       const runningRun = nextStatus?.recentRuns?.find((r) => ['running', 'queued'].includes(r.status));
       if (runningRun) {
         try {
-          const res = await api(runtime, `/sync/${encodeURIComponent(runningRun.id)}`, { method: 'GET' });
-          if (res?.job) {
-            setJob(res.job);
-            followJob(runningRun.id);
-          }
+          const current = await fetchJob(runningRun.id);
+          if (current && ['running', 'queued'].includes(current.status)) followJob(runningRun.id);
         } catch { /* ignore */ }
       }
     } catch (error) {
@@ -1414,19 +1578,14 @@ function IndexScreen({ runtime, settings }) {
       void refresh();
     }
     return () => eventSource.current?.close();
-  }, []);
+  }, [indexConfigured]);
 
   useEffect(() => {
     if (!job?.id || !['running', 'queued'].includes(job.status)) return;
     const interval = setInterval(async () => {
       try {
-        const res = await api(runtime, `/sync/${encodeURIComponent(job.id)}`, { method: 'GET' });
-        if (res?.job) {
-          setJob(res.job);
-          if (!['running', 'queued'].includes(res.job.status)) {
-            void refresh();
-          }
-        }
+        const current = await fetchJob(job.id);
+        if (current && !['running', 'queued'].includes(current.status)) void refresh();
       } catch { /* ignore */ }
     }, 5000);
     return () => clearInterval(interval);
@@ -1468,6 +1627,7 @@ function IndexScreen({ runtime, settings }) {
       } });
       setJob(response.job);
       followJob(response.job.id);
+      navigateTo(runUrl(response.job.id));
     } catch (error) { setMessage({ kind: 'error', message: error.message }); }
     finally { setBusy(false); }
   };
@@ -1476,6 +1636,13 @@ function IndexScreen({ runtime, settings }) {
     ? job
     : status?.recentRuns?.find((r) => ['queued', 'running'].includes(r.status));
   const isSyncRunning = Boolean(activeRunningRun);
+  const hasLiveIndex = Number(status?.recordCount) > 0;
+  const needsRebuild = hasLiveIndex && status?.requiresRebuild;
+  const indexState = isSyncRunning ? 'Building index'
+    : !status ? 'Unknown'
+    : needsRebuild ? 'Rebuild required'
+    : hasLiveIndex ? 'Ready'
+    : status.initialized ? 'Empty' : 'Not initialized';
 
   const cancel = async (targetId) => {
     const runId = targetId || job?.id || activeRunningRun?.id;
@@ -1500,13 +1667,13 @@ function IndexScreen({ runtime, settings }) {
   return (
     <div className="qa-stack">
       <div className="card">
-        <div className="qa-card-title"><div><h3>Vector index</h3><div className="hint">The previous live index remains available until a sync commits successfully.</div></div><button className="btn" disabled={busy} onClick={refresh}>Refresh status</button></div>
+        <div className="qa-card-title"><div><h3>Vector index</h3><div className="hint">{hasLiveIndex ? 'The current index stays active until the build completes.' : isSyncRunning ? 'The first index will become searchable when the build completes.' : 'Run a full rebuild to make the source documents searchable.'}</div></div><button className="btn" disabled={busy} onClick={refresh}>Refresh status</button></div>
         <StatusMessage status={message} />
         {!indexConfigured ? <div className="alert warn">Configure the index PostgreSQL credentials in Settings before initializing.</div> : null}
         {indexConfigured && !syncConfigured ? <div className="alert warn">Initialization is available, but synchronization also needs source credentials and a complete corpus mapping.</div> : null}
-        {status?.requiresRebuild ? <div className="alert warn">This index cannot be searched safely until a full rebuild completes. {(status.rebuildReasons || []).join('; ')}.</div> : null}
+        {needsRebuild && !isSyncRunning ? <div className="alert warn">Run a full rebuild to make this index searchable. {(status.rebuildReasons || []).join('; ')}.</div> : null}
         <div className="qa-stat-grid">
-          <div><span>State</span><strong>{status ? (status.requiresRebuild ? 'Rebuild required' : status.initialized ? 'Ready' : 'Not initialized') : 'Unknown'}</strong></div>
+          <div><span>State</span><strong>{indexState}</strong></div>
           <div><span>Records</span><strong>{status?.recordCount ?? '—'}</strong></div>
           <div><span>Answer passages</span><strong>{status?.passageCount ?? '—'}</strong></div>
           <div><span>Model</span><strong>{status?.corpus?.embeddingModel || '—'}</strong></div>
@@ -1515,7 +1682,7 @@ function IndexScreen({ runtime, settings }) {
         </div>
         <div className="toolbar" style={{ marginTop: 16 }}>
           <button className="btn" onClick={initialize} disabled={!indexConfigured || busy || isSyncRunning}>Initialize</button>
-          <button className="btn primary" onClick={() => startSync('incremental')} disabled={!syncConfigured || status?.requiresRebuild || busy || isSyncRunning}>Incremental sync</button>
+          <button className="btn primary" onClick={() => startSync('incremental')} disabled={!syncConfigured || !hasLiveIndex || needsRebuild || busy || isSyncRunning}>Incremental sync</button>
           <button className="btn danger" onClick={() => startSync('rebuild')} disabled={!syncConfigured || busy || isSyncRunning}>Full rebuild</button>
           {isSyncRunning ? (
             <button
@@ -1532,7 +1699,7 @@ function IndexScreen({ runtime, settings }) {
       {job ? (() => {
         const elapsedSec = job.createdAt ? Math.max(0, Math.round((Date.now() - new Date(job.createdAt).getTime()) / 1000)) : 0;
         const processedRecords = job.processed || 0;
-        const totalRecords = job.total || 6010;
+        const totalRecords = job.total || (runtime.websiteSnapshot ? 0 : 6010);
         const remainingRecords = Math.max(0, totalRecords - processedRecords);
         // When resuming, exclude pre-staged numbers so fast-forwarding doesn't distort ETA
         const resumeLog = (job.logs || []).find((l) => l.includes('already staged'));
@@ -1542,7 +1709,11 @@ function IndexScreen({ runtime, settings }) {
         const passageRate = sessionPassages > 0 && elapsedSec > 5 ? sessionPassages / elapsedSec : 2.15;
         // Remaining discourses average ~8.5 passages/doc
         const estimatedRemainingPassages = remainingRecords * 8.5;
-        const etaSec = remainingRecords > 0 && passageRate > 0
+        const finalizing = runtime.websiteSnapshot && (job.logs || []).some((line) => line.includes('Committing rebuilt index'));
+        const snapshotEtaSec = runtime.websiteSnapshot && !finalizing
+          ? estimateSnapshotEmbeddingSeconds(job, snapshotWorkload, jobSample)
+          : null;
+        const etaSec = !runtime.websiteSnapshot && remainingRecords > 0 && passageRate > 0
           ? Math.round(estimatedRemainingPassages / passageRate)
           : null;
         const progressPercent = totalRecords > 0
@@ -1555,6 +1726,13 @@ function IndexScreen({ runtime, settings }) {
               <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                 {job.status === 'running' && etaSec != null ? (
                   <span className="badge" style={{ background: '#0369a1', color: '#fff' }}>ETA: {formatDuration(etaSec)}</span>
+                ) : null}
+                {job.status === 'running' && runtime.websiteSnapshot && job.mode === 'rebuild' ? (
+                  <span className="badge" style={{ background: '#0369a1', color: '#fff' }}
+                    title="Uses the live rate of newly generated embeddings. PostgreSQL index creation follows embedding.">
+                    {finalizing ? 'Finalizing PostgreSQL indexes' : snapshotEtaSec == null
+                      ? 'Measuring embedding pace' : `Embedding ETA ~${formatDuration(snapshotEtaSec)}`}
+                  </span>
                 ) : null}
                 <span className="badge">{job.status}</span>
                 {['queued', 'running'].includes(job.status) ? (
@@ -1571,8 +1749,11 @@ function IndexScreen({ runtime, settings }) {
             </div>
             <div className="qa-progress"><span style={{ width: `${progressPercent}%` }} /></div>
             <div className="hint">
-              {job.processed} / {job.total} scanned · {job.changed} records changed · {job.passages || 0} answer passages embedded · {progressPercent}%
-              {elapsedSec > 0 ? ` · elapsed ${formatDuration(elapsedSec)}` : ''}
+              {job.processed} / {job.total} scanned · {job.changed} records changed · {job.passages || 0} answer passages embedded
+              {runtime.websiteSnapshot ? ` · ${job.discoveryPassages || 0} discovery passages embedded` : ''}
+              {job.reusedEmbeddings > 0 ? ` · ${job.reusedEmbeddings} embeddings reused` : ''}
+              {` · ${progressPercent}%`}
+              {!runtime.websiteSnapshot && elapsedSec > 0 ? ` · elapsed ${formatDuration(elapsedSec)}` : ''}
               {job.status === 'running' && etaSec != null ? ` · estimated remaining ${formatDuration(etaSec)}` : ''}
             </div>
             {job.error ? <div className="alert warn" style={{ marginTop: 12 }}>{job.error}</div> : null}
@@ -1580,20 +1761,20 @@ function IndexScreen({ runtime, settings }) {
           </div>
         );
       })() : null}
-      {status?.recentRuns?.length ? (
+      {status ? (
         <div className="card">
-          <h3>Recent runs</h3>
+          <h3>Rebuild and sync history</h3>
+          {!status.recentRuns?.length ? <p className="hint">No builds have been recorded for this index.</p> : null}
           <div className="qa-run-list">
-            {status.recentRuns.map((run) => (
+            {(status.recentRuns || []).map((run) => (
               <div
                 key={run.id}
-                style={{ cursor: 'pointer', display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 8px', borderRadius: 4 }}
-                title="Click to view details and logs"
-                onClick={() => loadRun(run.id)}
+                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 8px', borderRadius: 4 }}
               >
-                <span className="mono">{run.id}</span>
+                <a className="mono" href={runUrl(run.id)} onClick={(event) => followLink(event, runUrl(run.id))}>{run.id}</a>
                 <span>{run.mode}</span>
                 <span className="badge">{run.status}</span>
+                <span>{run.startedAt ? new Date(run.startedAt).toLocaleString() : '—'}</span>
                 <span>{run.changed} changed</span>
                 {['queued', 'running'].includes(run.status) ? (
                   <button
@@ -1608,6 +1789,18 @@ function IndexScreen({ runtime, settings }) {
               </div>
             ))}
           </div>
+          {historyRun ? (
+            <div className="card" style={{ marginTop: 12 }}>
+              <div className="qa-card-title">
+                <h4>Run {historyRun.id}</h4>
+                <a className="btn" href={indexUrl} onClick={(event) => followLink(event, indexUrl)}>Close</a>
+              </div>
+              <p>{historyRun.status} · {historyRun.processed.toLocaleString()} of {historyRun.total.toLocaleString()} records processed</p>
+              {historyRun.finishedAt ? <p className="hint">Finished {new Date(historyRun.finishedAt).toLocaleString()}</p> : null}
+              {historyRun.error ? <div className="alert warn">{historyRun.error}</div> : null}
+              {historyRun.logs?.length ? <pre className="qa-log">{historyRun.logs.join('\n')}</pre> : null}
+            </div>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -1694,7 +1887,7 @@ function SettingsScreen({ runtime, settings, setSettings, catalog, setCatalog })
         <h3>Ollama models</h3>
         <div className="form-grid">
           <label className="field"><span className="field-label">Base URL</span><input value={settings.ollamaBaseUrl} onChange={(event) => setSettings((current) => ({ ...current, ollamaBaseUrl: event.target.value }))} /></label>
-          <label className="field"><span className="field-label">Embedding model</span><input value={settings.model} onChange={(event) => setSettings((current) => ({ ...current, model: event.target.value }))} /></label>
+          <label className="field"><span className="field-label">Embedding model</span><input value={runtime.localIndex ? 'bge-m3' : settings.model} readOnly={Boolean(runtime.localIndex)} onChange={(event) => setSettings((current) => ({ ...current, model: event.target.value }))} /></label>
           <label className="field"><span className="field-label">Deep Search model</span><select value={settings.deepSummaryModel} onChange={(event) => setSettings((current) => ({ ...current, deepSummaryModel: event.target.value }))}><option value="qwen2.5:7b">qwen2.5:7b (default)</option><option value="qwen2.5:7b-instruct">qwen2.5:7b-instruct</option><option value="llama3.1:8b">llama3.1:8b</option><option value="llama3.1:8b-instruct">llama3.1:8b-instruct</option><option value="qwen3:14b-q8_0">qwen3:14b-q8_0 (thinking)</option><option value="qwen3:14b-q4_K_M">qwen3:14b-q4_K_M (thinking)</option></select><span className="hint">Selects and classifies stored source text. Qwen 3 uses thinking with 32K context; Qwen 2.5 and Llama use structured responses with 8K context.</span></label>
           <label className="field"><span className="field-label">Deep Search processor</span><select value={settings.summaryHardwarePreference} onChange={(event) => setSettings((current) => ({ ...current, summaryHardwarePreference: event.target.value }))}><option value="auto">Auto (recommended)</option><option value="gpu">Prefer GPU</option><option value="cpu">CPU only</option></select><span className="hint">Auto lets Ollama choose. Prefer GPU requests maximum layer offload; CPU only disables GPU offload.</span></label>
         </div>
@@ -1751,34 +1944,71 @@ function SettingsScreen({ runtime, settings, setSettings, catalog, setCatalog })
 }
 
 export default function SemanticQaTool({ runtime: providedRuntime }) {
-  const runtime = { ...STANDALONE_RUNTIME, ...(providedRuntime || {}) };
+  const [capabilities, setCapabilities] = useState({});
+  const runtime = { ...STANDALONE_RUNTIME, ...(providedRuntime || {}), ...capabilities };
   const storageKey = `${runtime.storagePrefix}.settings`;
-  const [tab, setTab] = useState('search');
+  const location = useLocation();
   const [settings, setSettings] = useState(() => {
     try { return mergeSettings(JSON.parse(localStorage.getItem(storageKey) || '{}')); }
     catch { return { ...DEFAULT_SETTINGS }; }
   });
   const [catalog, setCatalog] = useState([]);
+  const tabs = runtime.serverIndex
+    ? [['search', 'Search'], ['browse', 'Browse'], ['index', 'Index']]
+    : [['setup', 'Setup'], ['search', 'Search'], ['browse', 'Browse'], ['index', 'Index'], ['settings', 'Settings']];
+  const [section, subpage, detail, id] = toolSegments(location.pathname, runtime.homePath);
+  const requestedTab = section || location.searchParams.get('tab') || 'search';
+  const tab = requestedTab === 'discourses' ? 'browse' : requestedTab;
+  const activeTab = tabs.some(([name]) => name === tab) ? tab : 'search';
+  const mode = subpage === 'semantic' ? 'semantic' : subpage === 'distance' ? 'distance'
+    : settings.searchMode === 'semantic' ? 'semantic' : 'distance';
+  const tabUrl = (name) => toolUrl(runtime.homePath, name === 'search' ? ['search', mode] : [name]);
+  const setTab = (name) => navigateTo(tabUrl(name));
+  const sourceReference = activeTab === 'browse' && subpage === 'sources' ? detail
+    : activeTab === 'search' && detail === 'sources' ? id : undefined;
+  const knownPage = !section || (section === 'discourses' && !subpage)
+    || (section === 'search' && (!subpage || ['distance', 'semantic'].includes(subpage)) && (!detail || (detail === 'sources' && id)))
+    || (section === 'browse' && (!subpage || (subpage === 'sources' && detail)))
+    || (section === 'index' && (!subpage || (subpage === 'runs' && detail)))
+    || (['setup', 'settings'].includes(section) && !subpage);
+
+  useEffect(() => {
+    if (section && section !== 'discourses' && !(section === 'search' && !subpage)) return;
+    const params = Object.fromEntries(['q', 'type', 'page', 'answer', 'job'].map((key) => [key, location.searchParams.get(key)]));
+    navigateTo(toolUrl(runtime.homePath, activeTab === 'search' ? ['search', mode] : [activeTab], params), { replace: true });
+  }, [section, subpage, activeTab, mode, location, runtime.homePath]);
+
+  useEffect(() => {
+    let active = true;
+    api({ apiBasePath: runtime.apiBasePath }, '/capabilities', { method: 'GET', timeoutMs: 5000 })
+      .then(({ serverIndex, deepSearchEnabled, localIndex, websiteSnapshot }) => {
+        if (active) setCapabilities({ serverIndex, deepSearchEnabled, localIndex, websiteSnapshot });
+      })
+      .catch(() => { /* Older tool servers may lack capabilities. */ });
+    return () => { active = false; };
+  }, [runtime.apiBasePath]);
 
   useEffect(() => {
     try { localStorage.setItem(storageKey, JSON.stringify(stripSecrets(settings))); }
     catch { /* localStorage can be unavailable */ }
   }, [settings, storageKey]);
 
-  const screen = useMemo(() => {
-    if (tab === 'setup') return <SetupScreen runtime={runtime} settings={settings} onNavigate={setTab} onLoadDemo={() => setSettings(mergeSettings(LOCAL_DEMO_SETTINGS))} onLoadUniversal={() => setSettings(mergeSettings(UNIVERSAL_QA_SETTINGS))} />;
-    if (tab === 'discourses') return <DiscoursesScreen runtime={runtime} settings={settings} onNavigate={setTab} />;
-    if (tab === 'index') return <IndexScreen runtime={runtime} settings={settings} />;
-    if (tab === 'settings') return <SettingsScreen runtime={runtime} settings={settings} setSettings={setSettings} catalog={catalog} setCatalog={setCatalog} />;
-    return <SearchScreen runtime={runtime} settings={settings} setSettings={setSettings} onNavigate={setTab} />;
-  }, [tab, runtime.apiBasePath, settings, catalog]);
+  let screen;
+  if (!knownPage) screen = <div className="card qa-empty-state"><h3>Search Engine page not found</h3><a className="btn" href={tabUrl('search')} onClick={(event) => followLink(event, tabUrl('search'))}>Open Search</a></div>;
+  else if (activeTab === 'setup') screen = <SetupScreen runtime={runtime} settings={settings} onNavigate={setTab} onLoadDemo={() => setSettings(mergeSettings(LOCAL_DEMO_SETTINGS))} onLoadUniversal={() => setSettings(mergeSettings(UNIVERSAL_QA_SETTINGS))} />;
+  else if (activeTab === 'browse') screen = <CorpusScreen runtime={runtime} settings={settings} onNavigate={setTab} location={location} reference={sourceReference} />;
+  else if (activeTab === 'index') screen = runtime.serverIndex
+    ? <ManagedIndexScreen runtime={runtime} />
+    : <IndexScreen runtime={runtime} settings={settings} runId={subpage === 'runs' ? detail : undefined} />;
+  else if (activeTab === 'settings') screen = <SettingsScreen runtime={runtime} settings={settings} setSettings={setSettings} catalog={catalog} setCatalog={setCatalog} />;
+  else screen = <SearchScreen runtime={runtime} settings={settings} setSettings={setSettings} onNavigate={setTab} location={location} mode={mode} reference={sourceReference} />;
 
   return (
     <div className="semantic-qa">
       <div className="panel">
         <div className="panel-header">
           <div><h3 style={{ margin: 0 }}>Search Engine</h3><div className="hint" style={{ marginTop: 5 }}>Semantic and conventional search with grounded summaries and complete source documents.</div></div>
-          <div className="tabs" role="tablist">{[['setup', 'Setup'], ['search', 'Search'], ['discourses', 'Discourses'], ['index', 'Index'], ['settings', 'Settings']].map(([id, label]) => <button key={id} className="tab" aria-selected={tab === id} onClick={() => setTab(id)}>{label}</button>)}</div>
+          <nav className="tabs" aria-label="Search Engine sections">{tabs.map(([id, label]) => <a key={id} className="tab" href={tabUrl(id)} aria-current={activeTab === id ? 'page' : undefined} onClick={(event) => followLink(event, tabUrl(id))}>{label}</a>)}</nav>
         </div>
         <div className="panel-body">{screen}</div>
       </div>

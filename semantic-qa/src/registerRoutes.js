@@ -1,3 +1,4 @@
+const { createHash } = require('node:crypto');
 const { requireToolDep } = require('../requireToolDep');
 const database = require('./database');
 const ollama = require('./ollama');
@@ -13,12 +14,16 @@ const {
 } = require('./deepSummaryManager');
 const { reconstructDocument, mapDocumentHighlights } = require('./documentService');
 const { createDistanceSearchService } = require('./distanceSearchService');
+const { LRUCache } = require('./distanceSearch');
+const { mixWebsiteResults, mixDistanceWebsiteResults, mixSemanticWebsiteResults } = require('./websiteResultMixing');
+const { DISCOURSE_ARCHIVE, matchesSourceType } = require('./sourceScope');
+const sourceTypes = require('./sourceTypes.json');
+const { isLoopbackHost } = require('../../src/localAuth');
 const {
   buildLexicalQuery,
   buildQueryEmbeddingText,
   buildSearchResponse,
   embeddingFormatForModel,
-  orderMatches,
   rerankPassageMatches,
   rerankTextMatches,
   NO_MATCH_MESSAGE,
@@ -37,6 +42,9 @@ const {
 const express = requireToolDep('express');
 const { z } = requireToolDep('zod');
 const SEARCH_THRESHOLD = 0.08;
+const SEMANTIC_MODEL_KEEP_ALIVE = '30m';
+const SEMANTIC_RESULT_TTL_MS = 60000;
+const { sha256 } = require('./corpusStructure');
 
 const ConnectionSchema = z.object({
   connectionString: z.string().optional().default(''),
@@ -130,7 +138,45 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
   const distanceEngine = deps.distanceSearch || createDistanceSearchService({
     useEnglish: process.env.SEMANTIC_QA_DISTANCE_PROFILE !== 'classic',
   });
-  const syncManager = deps.syncManager || createSyncManager({ db, embed: embedding.embedTexts, probe: embedding.testOllama });
+  const distanceResults = new WeakMap();
+  const semanticResults = new LRUCache(20);
+  const publicIndexUrl = String(deps.publicIndexUrl ?? process.env.SEMANTIC_QA_PUBLIC_INDEX_URL ?? '').trim();
+  if (publicIndexUrl && !/^postgres(?:ql)?:\/\//iu.test(publicIndexUrl)) {
+    throw new Error('SEMANTIC_QA_PUBLIC_INDEX_URL must be a PostgreSQL connection URL.');
+  }
+  const publicOllamaUrl = process.env.SEMANTIC_QA_PUBLIC_OLLAMA_URL || 'http://127.0.0.1:11434';
+  const localIndexUrl = String(process.env.SEMANTIC_QA_LOCAL_INDEX_URL || '').trim();
+  const localSourceUrl = String(process.env.SEMANTIC_QA_LOCAL_SOURCE_URL || '').trim();
+  const localIndex = !publicIndexUrl && Boolean(localIndexUrl && localSourceUrl);
+  const websiteSnapshot = process.env.SEMANTIC_QA_LOCAL_WEBSITE_SNAPSHOT === '1';
+  const previousIndexUrl = websiteSnapshot ? String(process.env.SEMANTIC_QA_LOCAL_PREVIOUS_INDEX_URL || '').trim() : '';
+  if (websiteSnapshot && (!localIndex || [localSourceUrl, localIndexUrl, previousIndexUrl]
+    .filter(Boolean).some((url) => !isLoopbackHost(new URL(url).hostname)))) {
+    throw new Error('The restored website corpus requires loopback-only source and index connections.');
+  }
+  const localEmbeddingModel = 'bge-m3';
+  const localEmbeddingDimension = 1024;
+  const deepSearchFlag = process.env.SEMANTIC_QA_DEEP_SEARCH_ENABLED;
+  const deepSearchEnabled = !publicIndexUrl && (deps.deepSearchEnabled ?? (deepSearchFlag === '1'
+    || (process.env.NODE_ENV !== 'production' && deepSearchFlag !== '0')));
+  const probeEmbedding = async (config) => {
+    const model = await embedding.testOllama(config);
+    if (localIndex && model.dimension !== localEmbeddingDimension) {
+      throw new Error('The local index requires BGE-M3 with 1,024 dimensions.');
+    }
+    return model;
+  };
+  const prepareDistance = async (connection) => {
+    if (distanceEngine.prepare && db.withDistancePool) {
+      // Idle database sockets still close independently of the lexical caches.
+      await db.withDistancePool(connection, pool => distanceEngine.prepare(pool), { keepWarm: true });
+    }
+  };
+  const syncManager = deps.syncManager || createSyncManager({ db, embed: embedding.embedTexts, probe: probeEmbedding,
+    onIndexCommitted: (connection) => {
+      distanceEngine.invalidate?.();
+      return prepareDistance(connection);
+    } });
   const deepSummaryManager = deps.deepSummaryManager || createDeepSummaryManager({
     requireThinking: embedding.requireThinkingModel,
     planProbes: embedding.planDeepSearchProbes,
@@ -138,9 +184,85 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
     inspectHardware: embedding.getOllamaHardware,
   });
   const router = express.Router();
+  const publicPaths = new Set(['/search', '/documents/list', '/documents/get']);
+  if (publicIndexUrl) {
+    router.use((req, res, next) => {
+      if (req.method === 'GET' && ['/health', '/capabilities', '/index/status'].includes(req.path)) return next();
+      if (req.method === 'POST' && publicPaths.has(req.path)) return next();
+      return res.status(404).json({ ok: false, error: 'Endpoint unavailable.' });
+    });
+  }
   router.use(express.json({ limit: '2mb' }));
+  if (publicIndexUrl) {
+    router.use((req, _res, next) => {
+      if (publicPaths.has(req.path)) {
+        req.body = { ...req.body, indexConnection: { connectionString: publicIndexUrl }, ollamaBaseUrl: publicOllamaUrl };
+      }
+      next();
+    });
+  }
+  if (localIndex) {
+    const { mapping } = websiteSnapshot ? require('../scripts/websiteCorpus') : require('../scripts/universalV5Config');
+    const indexConnection = { connectionString: localIndexUrl };
+    const sourceConnection = { connectionString: localSourceUrl };
+    router.use(async (req, res, next) => {
+      if (websiteSnapshot && !isLoopbackHost(String(req.socket.remoteAddress || '').replace(/^::ffff:/u, ''))) {
+        return res.status(403).json({ ok: false, error: 'This corpus is available only on the local machine.' });
+      }
+      if (req.method === 'POST') {
+        req.body = { ...req.body, indexConnection, sourceConnection };
+        if (websiteSnapshot) {
+          req.body.ollamaBaseUrl = 'http://127.0.0.1:11434';
+          if (previousIndexUrl && publicPaths.has(req.path)) {
+            const status = await db.getSearchIndexStatus(indexConnection).catch(() => null);
+            if (!status?.recordCount || indexCompatibility(status).requiresRebuild) {
+              req.body.indexConnection = { connectionString: previousIndexUrl };
+              res.locals.previousIndex = true;
+            } else {
+              res.locals.searchIndexStatus = status;
+            }
+          }
+        }
+        if (req.path.startsWith('/source/')) req.body.connection = sourceConnection;
+        if (req.path === '/index/test') req.body.connection = indexConnection;
+        if (['/diagnostics', '/ollama/test', '/index/initialize', '/sync'].includes(req.path)) {
+          req.body.model = localEmbeddingModel;
+        }
+        if (req.path === '/sync') req.body.mapping = mapping;
+      }
+      next();
+    });
+  }
 
   router.get('/health', (_req, res) => res.json({ ok: true, tool: 'semantic-qa' }));
+  router.get('/capabilities', (_req, res) => res.json({
+    ok: true, serverIndex: Boolean(publicIndexUrl), deepSearchEnabled, ...(localIndex ? { localIndex: true } : {}),
+    ...(websiteSnapshot ? { websiteSnapshot: true } : {}),
+  }));
+  if (publicIndexUrl) {
+    router.get('/index/status', async (_req, res) => {
+      const connection = { connectionString: publicIndexUrl };
+      try {
+        const [status, run] = await Promise.all([
+          db.getSearchIndexStatus(connection, { countPassages: true }),
+          db.getLatestIndexRun(connection),
+        ]);
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          ready: status.initialized && status.recordCount > 0 && !indexCompatibility(status).requiresRebuild,
+          recordCount: status.recordCount || 0,
+          passageCount: status.passageCount || 0,
+          embeddingModel: status.corpus?.embeddingModel || null,
+          embeddingDimension: status.corpus?.embeddingDimension || null,
+          lastSyncedAt: status.corpus?.lastSyncedAt || null,
+          run,
+        });
+      } catch {
+        res.status(503).json({ ok: false, error: 'Index status is temporarily unavailable.' });
+      }
+    });
+  }
 
   router.post('/diagnostics', async (req, res) => {
     const ollamaInput = OllamaSchema.safeParse(req.body || {});
@@ -226,7 +348,7 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
     const data = parseOrReply(schema, req.body, res);
     if (!data) return;
     try {
-      const model = await embedding.testOllama({ baseUrl: data.ollamaBaseUrl, model: data.model });
+      const model = await probeEmbedding({ baseUrl: data.ollamaBaseUrl, model: data.model });
       const result = await db.initializeIndex(data.indexConnection, {
         model: data.model,
         modelDigest: model.digest,
@@ -245,20 +367,23 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
       if (status?.recentRuns?.length) {
         for (const run of status.recentRuns) {
           if (['running', 'queued'].includes(run.status) && !syncManager.get(run.id)) {
-            run.status = 'cancelled';
-            run.error = run.error || 'Interrupted by server restart';
             try {
-              const pool = db.createPool(data.indexConnection);
-              const client = await pool.connect();
-              try {
-                await client.query(
-                  "UPDATE semantic_qa.sync_runs SET status = 'cancelled', error = COALESCE(error, 'Interrupted by server restart'), finished_at = COALESCE(finished_at, now()) WHERE id = $1 AND status IN ('running', 'queued')",
-                  [run.id]
-                );
-                await db.dropSyncStage(client, db.stageNames(run.id));
-              } finally {
-                client.release();
-              }
+              await db.withPool(data.indexConnection, async (pool) => {
+                const client = await pool.connect();
+                try {
+                  if (!await db.tryIndexWriteLock(client)) return;
+                  const updated = await client.query(
+                    "UPDATE semantic_qa.sync_runs SET status = 'cancelled', error = COALESCE(error, 'Interrupted by server restart'), finished_at = COALESCE(finished_at, now()) WHERE id = $1 AND status IN ('running', 'queued')",
+                    [run.id]
+                  );
+                  if (!updated.rowCount) return;
+                  run.status = 'cancelled';
+                  run.error ||= 'Interrupted by server restart';
+                  if (run.mode !== 'rebuild') await db.dropSyncStage(client, db.stageNames(run.id));
+                } finally {
+                  client.release();
+                }
+              });
             } catch { /* ignore cleanup error */ }
           }
         }
@@ -273,9 +398,13 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
       query: z.string().max(500).optional().default(''),
       page: z.coerce.number().int().min(1).default(1),
       pageSize: z.coerce.number().int().min(10).max(100).default(50),
+      sourceType: z.enum(Object.keys(sourceTypes)).optional(),
     }), req.body, res);
     if (!data) return;
-    try { res.json({ ok: true, ...await db.listDocuments(data.indexConnection, data) }); }
+    try {
+      const options = websiteSnapshot ? { ...data, sourceType: data.sourceType || 'all' } : data;
+      res.json({ ok: true, ...await db.listDocuments(data.indexConnection, options) });
+    }
     catch (error) { routeError(res, error); }
   });
 
@@ -287,6 +416,8 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
         sourceId: z.string().trim().min(1).max(500),
         start: z.coerce.number().int().min(0),
         end: z.coerce.number().int().positive(),
+        textHash: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
+        expectedText: z.string().max(100000).optional(),
         label: z.string().max(200).optional(),
         evidenceNumber: z.coerce.number().int().positive().optional(),
       })).max(100).optional().default([]),
@@ -296,7 +427,9 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
       const records = await db.getDocumentRecords(data.indexConnection, data.reference);
       if (!records.length) return res.status(404).json({ ok: false, error: 'Source document not found' });
       const document = reconstructDocument(records);
-      res.json({ ok: true, document: { ...document, highlights: mapDocumentHighlights(document, data.highlights) } });
+      const highlights = mapDocumentHighlights(document, data.highlights);
+      res.json({ ok: true, document: { ...document, highlights,
+        unverifiedHighlights: (data.highlights?.length || 0) - highlights.length } });
     } catch (error) { routeError(res, error); }
   });
 
@@ -313,8 +446,19 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
     if (!data) return;
     try {
       db.validateMapping(data.mapping);
-      res.status(202).json({ ok: true, job: syncManager.start(data) });
+      res.status(202).json({ ok: true, job: syncManager.start({ ...data, reuseCheckpoint: websiteSnapshot }) });
     } catch (error) { routeError(res, error, 400); }
+  });
+
+  router.post('/index/runs/:jobId', async (req, res) => {
+    const data = parseOrReply(z.object({ indexConnection: ConnectionSchema }), req.body, res);
+    if (!data) return;
+    try {
+      const run = await db.getIndexRun(data.indexConnection, req.params.jobId);
+      if (!run) return res.status(404).json({ ok: false, error: 'Index run not found' });
+      const live = syncManager.get(run.id);
+      res.json({ ok: true, run: live ? { ...run, logs: live.logs } : run });
+    } catch (error) { routeError(res, error); }
   });
 
   router.get('/sync/:jobId', (req, res) => {
@@ -329,38 +473,37 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
       const indexConnection = req.body?.indexConnection;
       if (indexConnection) {
         try {
-          const pool = db.createPool(indexConnection);
-          const client = await pool.connect();
-          try {
-            const check = await client.query(
-              'SELECT id, mode, status, processed, changed, total, started_at FROM semantic_qa.sync_runs WHERE id = $1',
-              [req.params.jobId]
-            );
-            if (check.rows.length) {
-              await client.query(`
+          await db.withPool(indexConnection, async (pool) => {
+            const client = await pool.connect();
+            try {
+              if (!await db.tryIndexWriteLock(client)) throw Object.assign(new Error('This job is running in another process.'), { code: 'SYNC_ACTIVE' });
+              const { rows: [run] } = await client.query(`
                 UPDATE semantic_qa.sync_runs
                 SET status = 'cancelled', error = 'Synchronization cancelled by user', finished_at = now()
-                WHERE id = $1
+                WHERE id = $1 AND status IN ('queued', 'running')
+                RETURNING id, mode, processed, changed, total, started_at, finished_at
               `, [req.params.jobId]);
-              await db.dropSyncStage(client, db.stageNames(req.params.jobId));
-              const r = check.rows[0];
+              if (!run) return;
+              if (run.mode !== 'rebuild') await db.dropSyncStage(client, db.stageNames(req.params.jobId));
               job = {
-                id: r.id,
-                mode: r.mode,
+                id: run.id,
+                mode: run.mode,
                 status: 'cancelled',
-                processed: Number(r.processed),
-                changed: Number(r.changed),
-                total: Number(r.total),
+                processed: Number(run.processed),
+                changed: Number(run.changed),
+                total: Number(run.total),
                 error: 'Synchronization cancelled by user',
                 logs: [`[${new Date().toISOString()}] Synchronization cancelled by user`],
-                createdAt: r.started_at,
-                finishedAt: new Date().toISOString(),
+                createdAt: run.started_at,
+                finishedAt: run.finished_at,
               };
+            } finally {
+              client.release();
             }
-          } finally {
-            client.release();
-          }
-        } catch { /* ignore fallback error */ }
+          });
+        } catch (error) {
+          if (error.code === 'SYNC_ACTIVE') return routeError(res, error);
+        }
       }
     }
     if (!job) return res.status(404).json({ ok: false, error: 'Synchronization job not found' });
@@ -411,7 +554,7 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
       searchMode: z.enum(['semantic', 'search', 'distance']).default('semantic'),
       topK: z.coerce.number().int().min(1).max(100).optional(),
       threshold: z.coerce.number().min(-1).max(1).default(0.60),
-      sourceType: z.enum(['all', 'discourse', 'qa']).default('all'),
+      sourceType: z.enum(websiteSnapshot ? Object.keys(sourceTypes) : ['all', 'discourse', 'qa']).default('all'),
       summary: z.object({
         enabled: z.boolean().default(false),
         mode: z.enum(['off', 'standard', 'deep']).optional(),
@@ -448,54 +591,63 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
     const data = parseOrReply(schema, req.body, res);
     if (!data) return;
     try {
+      const scope = websiteSnapshot && !res.locals.previousIndex && data.sourceType === 'discourse'
+        ? DISCOURSE_ARCHIVE : data.sourceType;
+      const inSourceScope = (row) => matchesSourceType(scope, row);
       if (data.searchMode === 'distance') {
+        const startedAt = performance.now();
         const targetLimit = Math.max(1, Math.min(100, Number(data.topK != null ? data.topK : 35)));
         const withSearchPool = db.withDistancePool || db.withPool;
-        if (typeof withSearchPool === 'function') {
-          return await withSearchPool.call(db, data.indexConnection, async (pool) => {
-            const distanceResult = await distanceEngine.searchDistanceCorpus(pool, {
-              query: data.question,
-              limit: targetLimit,
-            });
-            let distanceMatches = distanceResult.matches || [];
-            if (data.sourceType && data.sourceType !== 'all') {
-              distanceMatches = distanceMatches.filter((m) => {
-                const st = m.metadata?.source_type || (String(m.sourceId).startsWith('discourse') ? 'discourse' : 'qa');
-                return st === data.sourceType;
-              });
-            }
-            return res.json({
-              ok: true,
-              searchMode: 'distance',
-              executionTimeMs: distanceResult.executionTimeMs,
-              totalFound: distanceMatches.length,
-              matches: distanceMatches,
-              query: data.question,
-            });
-          });
-        }
-        const distanceResult = await distanceEngine.searchDistanceCorpus(null, {
-          query: data.question,
-          limit: targetLimit,
-        });
-        let distanceMatches = distanceResult?.matches || [];
-        if (data.sourceType && data.sourceType !== 'all') {
-          distanceMatches = distanceMatches.filter((m) => {
-            const st = m.metadata?.source_type || (String(m.sourceId).startsWith('discourse') ? 'discourse' : 'qa');
-            return st === data.sourceType;
-          });
-        }
+        const includeReferences = websiteSnapshot && !res.locals.previousIndex;
+        const search = async (pool) => {
+          const corpus = res.locals.searchIndexStatus?.corpus || (pool && await db.getCorpus?.(pool).catch(() => null));
+          if (corpus?.recordCount && corpus.retrievalSchemaVersion !== RETRIEVAL_SCHEMA_VERSION) {
+            throw Object.assign(new Error('The search index is outdated. Run a full rebuild to update speaker attribution.'), { code: 'REBUILD_REQUIRED' });
+          }
+          const version = corpus?.updatedAt && JSON.stringify([corpus.updatedAt, corpus.lastSyncedAt, corpus.recordCount]);
+          let entry = pool && distanceResults.get(pool);
+          if (pool && version && entry?.version !== version) {
+            entry = { version, results: new LRUCache(48) };
+            distanceResults.set(pool, entry);
+          }
+          const key = JSON.stringify([data.question, targetLimit, scope, includeReferences]);
+          const cached = version && entry?.results.get(key);
+          if (cached?.expiresAt > Date.now()) return cached.payload;
+
+          const [result, references] = await Promise.all([
+            distanceEngine.searchDistanceCorpus(pool, { query: data.question, limit: targetLimit, sourceType: scope }),
+            includeReferences ? db.searchReferenceIndex(data.indexConnection, data.question, null, targetLimit, scope) : [],
+          ]);
+          const scopedMatches = (result?.matches || []).filter(inSourceScope);
+          const matches = includeReferences
+            ? mixDistanceWebsiteResults(scopedMatches, references, data.question, targetLimit) : scopedMatches;
+          const payload = { rankingProfile: result?.rankingProfile, rankingFallback: result?.rankingFallback,
+            matches: matches.map(match => match.passageOffset ? { ...match, passageOffset: {
+              ...match.passageOffset, textHash: sha256(match.passageOffset.text),
+            } } : match) };
+          if (version && matches.length && !result?.rankingFallback && !result?.timings?.fullTextPassageTimedOut) {
+            entry.results.set(key, { payload, expiresAt: Date.now() + 60000 });
+          }
+          return payload;
+        };
+        const result = typeof withSearchPool === 'function'
+          ? await withSearchPool.call(db, data.indexConnection, search) : await search(null);
         return res.json({
           ok: true,
           searchMode: 'distance',
-          executionTimeMs: distanceResult?.executionTimeMs || 0,
-          totalFound: distanceMatches.length,
-          matches: distanceMatches,
+          executionTimeMs: Math.round(performance.now() - startedAt),
+          ...result,
+          totalFound: result.matches.length,
           query: data.question,
         });
       }
       const summaryMode = data.summary.mode || (data.summary.enabled ? 'standard' : 'off');
-      const status = await db.getIndexStatus(data.indexConnection);
+      if (summaryMode === 'deep' && !deepSearchEnabled) {
+        return res.status(403).json({ ok: false, error: 'Deep Search is disabled on this server.' });
+      }
+      const getSearchStatus = db.getSearchIndexStatus || db.getIndexStatus;
+      const status = (summaryMode !== 'deep' && res.locals.searchIndexStatus)
+        || await getSearchStatus(data.indexConnection, { countPassages: summaryMode === 'deep' });
       if (!status.initialized || !status.corpus || !status.recordCount) {
         const effectiveThreshold = data.searchMode === 'semantic' ? data.threshold : SEARCH_THRESHOLD;
         const deepSummaryJob = summaryMode === 'deep' ? deepSummaryManager.start({
@@ -503,7 +655,7 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
           searchMode: data.searchMode,
           threshold: effectiveThreshold,
           matches: [],
-          retrievalCoverage: { exhaustive: true, scannedPassages: 0 },
+          retrievalCoverage: { exhaustive: false, scannedPassages: 0, totalPassages: 0 },
           maxRecords: data.summary.deepMaxRecords,
           baseUrl: data.ollamaBaseUrl,
           model: data.summary.deepModel,
@@ -561,6 +713,17 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
           });
         }
       }
+      // Check both the active corpus revision and Ollama digest before reusing a response.
+      const corpus = status.corpus;
+      const cacheKey = needsSemanticVector && summaryMode !== 'deep' && corpus.updatedAt && corpus.embeddingModelDigest
+        && typeof embedding.getModelIdentity === 'function'
+        ? createHash('sha256').update(JSON.stringify([data, scope, Boolean(res.locals.previousIndex),
+          corpus.updatedAt, corpus.lastSyncedAt, corpus.recordCount, corpus.embeddingModelDigest, corpus.embeddingFormatVersion])).digest('hex')
+        : null;
+      if (cacheKey) {
+        const cached = semanticResults.get(cacheKey);
+        if (cached?.expiresAt > Date.now()) return res.type('json').send(cached.body);
+      }
       let vectors = null;
       if (needsSemanticVector) {
         vectors = await embedding.embedTexts({
@@ -570,6 +733,9 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
             model: status.corpus.embeddingModel,
             formatVersion: status.corpus.embeddingFormatVersion,
           })],
+          timeoutMs: 30000,
+          maxAttempts: 1,
+          keepAlive: SEMANTIC_MODEL_KEEP_ALIVE,
         });
         if (vectors[0].length !== Number(status.corpus.embeddingDimension)) {
           return res.status(409).json({ ok: false, error: 'Embedding dimension changed; run a full rebuild.' });
@@ -585,10 +751,10 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
       // questions can lead to answer passages whose own embedding is much less
       // similar than the question, so always fuse a broad bounded candidate pool.
       const candidateLimit = Math.max(200, rankedRecordLimit * 12);
-      const exhaustiveSemanticSearch = summaryMode === 'deep'
+      const useDeepRetrieval = summaryMode === 'deep'
         && needsSemanticVector
         && typeof db.searchAllPassageIndex === 'function';
-      const result = exhaustiveSemanticSearch
+      const passages = useDeepRetrieval
         ? await db.searchAllPassageIndex(
           data.indexConnection,
           vectors[0],
@@ -596,7 +762,7 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
           Math.max(0.25, data.threshold - 0.18),
           rankedRecordLimit * 3,
           data.question,
-          data.sourceType || 'all',
+          scope,
         )
         : needsSemanticVector
           ? await db.searchPassageIndex(
@@ -605,34 +771,41 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
             buildLexicalQuery(data.question, { expandSpiritual: true }),
             candidateLimit,
             data.question,
-            data.sourceType || 'all',
+            scope,
           )
-        : await db.searchTextIndex(data.indexConnection, data.question, rankedRecordLimit);
-      let candidateRows = result.rows || [];
-      if (data.sourceType && data.sourceType !== 'all') {
-        candidateRows = candidateRows.filter((r) => {
-          const st = r.metadata?.source_type || (String(r.sourceId).startsWith('discourse') ? 'discourse' : 'qa');
-          return st === data.sourceType;
-        });
-      }
+        : await db.searchTextIndex(data.indexConnection, data.question, rankedRecordLimit, scope);
+      const includeReferences = websiteSnapshot && !res.locals.previousIndex;
+      const result = await passages;
+      const candidateRows = (result.rows || []).filter(inSourceScope);
       const rerankLimit = rankedRecordLimit;
       const effectiveThreshold = needsSemanticVector ? data.threshold : SEARCH_THRESHOLD;
-      const rankedMatches = orderMatches(
+      const rankedResponse = buildSearchResponse(
         needsSemanticVector
           ? rerankPassageMatches(candidateRows, data.question, rerankLimit, effectiveThreshold)
-          : rerankTextMatches(candidateRows, rankedRecordLimit),
-        data.question,
-        effectiveThreshold,
-      );
-      const rankedResponse = buildSearchResponse(
-        rankedMatches.slice(0, effectiveTopK),
+          : rerankTextMatches(candidateRows, candidateRows.length),
         effectiveThreshold,
         data.question,
       );
-      const stripRankingSignals = ({ rankingSignals: _rankingSignals, ...match }) => match;
+      const rankedMatches = rankedResponse.matches;
+      const stripRankingSignals = ({ rankingSignals: _rankingSignals, ...match }) => ({
+        ...match,
+        ...(match.matchedPassages ? { matchedPassages: match.matchedPassages.map(passage => ({
+          ...passage, textHash: sha256(passage.text),
+        })) } : {}),
+      });
+      // Navigational lookups and sparse answer sets can still use the reference
+      // index. A full page of ranked answers has no reference slots to fill.
+      const hasAnswer = needsSemanticVector && rankedResponse.strongMatch;
+      const references = includeReferences && (!hasAnswer || rankedMatches.length < effectiveTopK)
+        ? await db.searchReferenceIndex(data.indexConnection, data.question, vectors?.[0], effectiveTopK, scope)
+        : [];
+      const visibleMatches = includeReferences
+        ? (needsSemanticVector ? mixSemanticWebsiteResults(rankedMatches, references, hasAnswer, effectiveTopK)
+          : mixWebsiteResults(rankedMatches, references, effectiveTopK))
+        : rankedResponse.matches.slice(0, effectiveTopK);
       const response = {
         ...rankedResponse,
-        matches: rankedResponse.matches.map(stripRankingSignals),
+        matches: visibleMatches.map(stripRankingSignals),
         ...(rankedResponse.acceptedMatch
           ? { acceptedMatch: stripRankingSignals(rankedResponse.acceptedMatch) }
           : {}),
@@ -654,6 +827,7 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
             summaryResult = await buildSemanticSummary({
               question: data.question,
               matches: rankedMatches,
+              acceptedSourceId: response.acceptedMatch?.sourceId,
               threshold: effectiveThreshold,
               maxRecords: data.summary.maxRecords,
               maxLines: data.summary.maxLines,
@@ -686,19 +860,27 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
       }
       let deepSummaryJob;
       if (summaryMode === 'deep') {
+        const passageKey = (row) => JSON.stringify([row.sourceId, row.passageIndex]);
+        const candidatePassages = new Set(result.candidatePassageKeys || candidateRows.map(passageKey));
+        const retrievalCoverage = {
+          exhaustive: false,
+          scannedPassages: candidatePassages.size,
+          totalPassages: Number(status.passageCount) || 0,
+          initialCandidateCount: candidatePassages.size,
+          retainedCandidateCount: candidateRows.length,
+        };
+        const rankProbeRows = (rows, probe) => {
+          const scopedRows = rows.filter(inSourceScope);
+          for (const row of scopedRows) candidatePassages.add(passageKey(row));
+          retrievalCoverage.scannedPassages = candidatePassages.size;
+          return rerankPassageMatches(scopedRows, probe, data.summary.deepMaxRecords);
+        };
         deepSummaryJob = deepSummaryManager.start({
           question: data.question,
           searchMode: data.searchMode,
           threshold: effectiveThreshold,
           matches: rankedMatches,
-          retrievalCoverage: {
-            exhaustive: Boolean(result.exhaustive),
-            scannedPassages: Number(result.scannedPassages) || 0,
-            ...Object.fromEntries([
-              'totalPassages', 'candidatePoolSize', 'denseCandidateCount', 'lexicalCandidateCount',
-              'initialCandidateCount', 'discoveryCandidateCount', 'retainedCandidateCount',
-            ].filter((key) => Number.isFinite(result[key])).map((key) => [key, result[key]])),
-          },
+          retrievalCoverage,
           maxRecords: data.summary.deepMaxRecords,
           baseUrl: data.ollamaBaseUrl,
           model: data.summary.deepModel,
@@ -733,12 +915,9 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
                     buildLexicalQuery(probe, { expandSpiritual: true }),
                     Math.max(60, data.summary.deepMaxRecords * 4),
                     probe,
-                    data.sourceType || 'all',
+                    scope,
                   );
-                  results[slot] = orderMatches(
-                    rerankPassageMatches(semanticResult.rows, probe, data.summary.deepMaxRecords),
-                    probe,
-                  ).slice(0, data.summary.deepMaxRecords);
+                  results[slot] = rankProbeRows(semanticResult.rows, probe);
                 })(i));
               }
               await Promise.all(promises);
@@ -760,17 +939,14 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
               buildLexicalQuery(probe, { expandSpiritual: true }),
               Math.max(60, data.summary.deepMaxRecords * 4),
               probe,
-              data.sourceType || 'all',
+              scope,
             );
-            return orderMatches(
-              rerankPassageMatches(semanticResult.rows, probe, data.summary.deepMaxRecords),
-              probe,
-            ).slice(0, data.summary.deepMaxRecords);
+            return rankProbeRows(semanticResult.rows, probe);
           },
           readAnswerUnits: (references) => db.getAnswerUnits(data.indexConnection, references),
         });
       }
-      res.json({
+      const payload = {
         ok: true,
         searchMode: data.searchMode,
         effectiveThreshold,
@@ -778,11 +954,35 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
         ...response,
         ...summaryResult,
         ...(deepSummaryJob ? { deepSummaryJob } : {}),
-      });
-    } catch (error) { routeError(res, error); }
+      };
+      if (!cacheKey || summaryResult.summary?.status === 'unavailable') return res.json(payload);
+      const body = JSON.stringify(payload);
+      if (Buffer.byteLength(body) <= 1024 * 1024) {
+        semanticResults.set(cacheKey, { body, expiresAt: Date.now() + SEMANTIC_RESULT_TTL_MS });
+      }
+      return res.type('json').send(body);
+    } catch (error) {
+      if (error.code === 'REBUILD_REQUIRED') return res.status(409).json({ ok: false, requiresRebuild: true, error: error.message });
+      routeError(res, error);
+    }
   });
 
   app.use(basePath, router);
+  const configuredIndex = publicIndexUrl || (localIndex && localIndexUrl);
+  if (configuredIndex) void prepareDistance({ connectionString: configuredIndex }).catch(() => {});
+  if (configuredIndex && !deps.ollama && !deps.database) {
+    void (async () => {
+      const connection = { connectionString: configuredIndex };
+      const status = await db.getSearchIndexStatus(connection);
+      const corpus = status.corpus;
+      if (!status.recordCount || !corpus?.embeddingModelDigest) return;
+      const baseUrl = publicIndexUrl ? publicOllamaUrl : (websiteSnapshot ? 'http://127.0.0.1:11434' : corpus.ollamaBaseUrl);
+      const identity = await embedding.getModelIdentity({ baseUrl, model: corpus.embeddingModel });
+      if (identity.digest !== corpus.embeddingModelDigest) return;
+      await embedding.embedTexts({ baseUrl, model: corpus.embeddingModel, texts: ['Spiritual teachings'],
+        timeoutMs: 60000, maxAttempts: 1, keepAlive: SEMANTIC_MODEL_KEEP_ALIVE });
+    })().catch(() => {});
+  }
   return { router, syncManager, deepSummaryManager };
 }
 

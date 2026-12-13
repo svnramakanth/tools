@@ -1,16 +1,45 @@
 const { requireToolDep } = require('../requireToolDep');
 const { createDistancePoolLease } = require('./distancePools');
+const { useLocalDistanceCorpusStorage } = require('./distanceCorpusCache');
 const { ensureEnglishBodyIndex } = require('./distanceEnglishBody');
+const { sourceTypePredicate, passageSourceTypePredicate } = require('./sourceScope');
+const { sha256 } = require('./corpusStructure');
 const {
   quoteIdentifier,
   assertIdentifier,
   toVectorLiteral,
   buildLexicalQuery,
+  explicitlyQuotedPhrases,
   embeddingFormatForModel,
   RETRIEVAL_SCHEMA_VERSION,
+  rankPassageRows,
 } = require('./core');
 
 const { Pool } = requireToolDep('pg');
+
+function semanticTsquery(parameter) {
+  return `CASE WHEN ${parameter} ~ '[&|<>]' THEN to_tsquery('simple'::regconfig, ${parameter})
+    ELSE websearch_to_tsquery('simple'::regconfig, ${parameter}) END`;
+}
+
+function normalizedSql(text) {
+  return `lower(btrim(regexp_replace(normalize(${text}, NFKC), '[[:space:]]+', ' ', 'g')))`;
+}
+
+function pairedQuestionKeySql(text) {
+  return `btrim(${normalizedSql(text)}, ' ?!.')`;
+}
+
+function passagePhraseIndexSql(concurrently = false) {
+  return `CREATE INDEX ${concurrently ? 'CONCURRENTLY ' : ''}IF NOT EXISTS semantic_qa_passages_normalized_text_gin
+    ON semantic_qa.passages USING gin ((${normalizedSql('passage_text')}) gin_trgm_ops)`;
+}
+
+function pairedQuestionIndexSql(concurrently = false) {
+  return `CREATE INDEX ${concurrently ? 'CONCURRENTLY ' : ''}IF NOT EXISTS semantic_qa_discovery_paired_question_hash
+    ON semantic_qa.discovery_passages (md5(${pairedQuestionKeySql('discovery_text')}))
+    WHERE discovery_kind = 'paired_question' AND answer_unit_id IS NOT NULL`;
+}
 
 function connectionToPoolConfig(connection = {}) {
   const common = {
@@ -73,9 +102,13 @@ async function withPool(connection, callback) {
   }
 }
 
-const leaseDistancePool = createDistancePoolLease(config => new Pool(config));
-function withDistancePool(connection, callback) {
-  return leaseDistancePool(connectionToPoolConfig(connection), callback);
+const leaseDistancePool = createDistancePoolLease(config => {
+  const pool = new Pool(config);
+  useLocalDistanceCorpusStorage(pool, config);
+  return pool;
+});
+function withDistancePool(connection, callback, options) {
+  return leaseDistancePool({ ...connectionToPoolConfig(connection), statement_timeout: 15000 }, callback, options);
 }
 
 async function testPostgresConnection(connection) {
@@ -424,6 +457,7 @@ async function createPassageIndexes(client) {
     CREATE INDEX IF NOT EXISTS semantic_qa_passages_text_trgm
       ON semantic_qa.passages USING gin (passage_text gin_trgm_ops)
   `);
+  await client.query(passagePhraseIndexSql());
 }
 
 async function createV5Indexes(client) {
@@ -449,10 +483,19 @@ async function createV5Indexes(client) {
     await client.query('CREATE INDEX IF NOT EXISTS semantic_qa_discovery_embedding_hnsw ON semantic_qa.discovery_passages USING hnsw (embedding vector_cosine_ops)');
     await client.query('CREATE INDEX IF NOT EXISTS semantic_qa_discovery_search_gin ON semantic_qa.discovery_passages USING gin (search_vector)');
     await client.query('CREATE INDEX IF NOT EXISTS semantic_qa_discovery_text_trgm ON semantic_qa.discovery_passages USING gin (discovery_text gin_trgm_ops)');
+    await client.query(pairedQuestionIndexSql());
   }
   if (await relationExists(client, 'source_aliases')) {
     await client.query('CREATE INDEX IF NOT EXISTS semantic_qa_source_aliases_source_id ON semantic_qa.source_aliases (source_id)');
   }
+}
+
+async function addSemanticLookupIndexes(connection) {
+  return withPool(connection, async (pool) => {
+    if (!(await passagesTableExists(pool))) throw new Error('This connection has no Semantic QA passage index.');
+    await pool.query(passagePhraseIndexSql(true));
+    if (await relationExists(pool, 'discovery_passages')) await pool.query(pairedQuestionIndexSql(true));
+  });
 }
 
 async function grantV5ReadAccess(client) {
@@ -527,10 +570,16 @@ async function getCorpus(client) {
   return { ...result.rows[0], recordCount: Number(result.rows[0].recordCount) };
 }
 
+async function tryIndexWriteLock(client) {
+  const { rows: [row] } = await client.query('SELECT pg_try_advisory_lock(495150, 1) AS acquired');
+  return row.acquired;
+}
+
 async function initializeIndex(connection, { model, modelDigest = null, dimension, ollamaBaseUrl }) {
   return withPool(connection, async (pool) => {
     const client = await pool.connect();
     try {
+      if (!await tryIndexWriteLock(client)) throw Object.assign(new Error('An index write is already running.'), { code: 'SYNC_ACTIVE' });
       await ensureCoreSchema(client);
       const existingCorpus = await getCorpus(client);
       const exists = await recordsTableExists(client);
@@ -631,6 +680,46 @@ async function getIndexStatus(connection) {
     } finally {
       client.release();
     }
+  });
+}
+
+async function getSearchIndexStatus(connection, { countPassages = false } = {}) {
+  return withDistancePool(connection, async (pool) => {
+    if (!(await relationExists(pool, 'corpus'))) return { initialized: false, corpus: null };
+    const corpus = await getCorpus(pool);
+    const initialized = Boolean(corpus && await recordsTableExists(pool));
+    if (!initialized || !(await passagesTableExists(pool))) return { initialized, corpus, recordCount: corpus?.recordCount || 0, passageCount: 0 };
+    const { rows: [status] } = await pool.query(countPassages
+      ? 'SELECT count(*) AS passage_count FROM semantic_qa.passages'
+      : 'SELECT EXISTS (SELECT 1 FROM semantic_qa.passages) AS passage_count');
+    return { initialized, corpus, recordCount: corpus.recordCount, passageCount: Number(status.passage_count) };
+  });
+}
+
+async function getLatestIndexRun(connection) {
+  return withDistancePool(connection, async (pool) => {
+    try {
+      const { rows: [run] } = await pool.query(`
+        SELECT status, processed, total, started_at AS "startedAt", finished_at AS "finishedAt"
+        FROM semantic_qa.sync_runs ORDER BY started_at DESC LIMIT 1
+      `);
+      return run ? { ...run, processed: Number(run.processed), total: Number(run.total) } : null;
+    } catch (error) {
+      if (['42P01', '42501'].includes(error.code)) return null;
+      throw error;
+    }
+  });
+}
+
+async function getIndexRun(connection, id) {
+  return withDistancePool(connection, async (pool) => {
+    if (!(await relationExists(pool, 'sync_runs'))) return null;
+    const { rows: [run] } = await pool.query(`
+      SELECT id, mode, status, processed, changed, total, error,
+             started_at AS "startedAt", finished_at AS "finishedAt"
+      FROM semantic_qa.sync_runs WHERE id = $1
+    `, [id]);
+    return run ? { ...run, processed: Number(run.processed), changed: Number(run.changed), total: Number(run.total) } : null;
   });
 }
 
@@ -789,12 +878,13 @@ async function insertStageDiscoveryPassages(client, tableName, rows) {
   const params = [];
   const tuples = rows.map((row) => {
     const start = params.length;
-    params.push(row.sourceId, row.discoveryIndex, row.text, toVectorLiteral(row.embedding));
-    return `($${start + 1}, $${start + 2}, $${start + 3}, $${start + 4}::vector)`;
+    params.push(row.sourceId, row.discoveryIndex, row.answerUnitId || null, row.kind || 'context', row.text,
+      toVectorLiteral(row.embedding));
+    return `($${start + 1}, $${start + 2}, $${start + 3}, $${start + 4}, $${start + 5}, $${start + 6}::vector)`;
   });
   await client.query(`
     INSERT INTO semantic_qa.${quoteIdentifier(tableName)}
-      (source_id, discovery_index, discovery_text, embedding)
+      (source_id, discovery_index, answer_unit_id, discovery_kind, discovery_text, embedding)
     VALUES ${tuples.join(',')}
   `, params);
 }
@@ -957,8 +1047,9 @@ async function commitIncremental(client, {
       FROM semantic_qa.${quoteIdentifier(names.answerUnits)}
     `);
     await client.query(`
-      INSERT INTO semantic_qa.discovery_passages (source_id, discovery_index, discovery_text, embedding)
-      SELECT source_id, discovery_index, discovery_text, embedding
+      INSERT INTO semantic_qa.discovery_passages
+        (source_id, discovery_index, answer_unit_id, discovery_kind, discovery_text, embedding)
+      SELECT source_id, discovery_index, answer_unit_id, discovery_kind, discovery_text, embedding
       FROM semantic_qa.${quoteIdentifier(names.discovery)}
     `);
     await client.query(`
@@ -989,6 +1080,13 @@ async function commitRebuild(client, {
 }) {
   await client.query('BEGIN');
   try {
+    const { rows: [counts] } = await client.query(`
+      SELECT (SELECT count(*) FROM semantic_qa.${quoteIdentifier(names.stage)}) AS staged,
+             (SELECT count(*) FROM semantic_qa.${quoteIdentifier(names.seen)}) AS seen
+    `);
+    if (Number(counts.staged) !== total || Number(counts.seen) !== total) {
+      throw new Error('The staged index does not contain every source record.');
+    }
     const previous = await client.query("SELECT retrieval_schema_version FROM semantic_qa.corpus WHERE id = 'default'");
     const preserveV4 = previous.rows[0]?.retrieval_schema_version === 'passage-v4';
     await preserveLegacyAliases(client, names, { includeV4Records: preserveV4 });
@@ -1004,6 +1102,7 @@ async function commitRebuild(client, {
       await client.query('ALTER INDEX IF EXISTS semantic_qa.semantic_qa_passages_search_gin RENAME TO semantic_qa_passages_search_gin_v4_rollback');
       await client.query('ALTER INDEX IF EXISTS semantic_qa.semantic_qa_passages_source_id RENAME TO semantic_qa_passages_source_id_v4_rollback');
       await client.query('ALTER INDEX IF EXISTS semantic_qa.semantic_qa_passages_text_trgm RENAME TO semantic_qa_passages_text_trgm_v4_rollback');
+      await client.query('ALTER INDEX IF EXISTS semantic_qa.semantic_qa_passages_normalized_text_gin RENAME TO semantic_qa_passages_normalized_text_gin_v4_rollback');
     } else {
       await client.query('DROP TABLE IF EXISTS semantic_qa.records');
       await client.query('DROP TABLE IF EXISTS semantic_qa.passages');
@@ -1347,43 +1446,50 @@ async function searchIndex(connection, vector, queryText, limit) {
   });
 }
 
-async function searchDiscoveryCandidates(client, vectorLiteral, queryText, limit, discoveryQuestion = queryText) {
+async function searchDiscoveryCandidates(client, vectorLiteral, queryText, limit, discoveryQuestion, sourceType) {
   if (!(await relationExists(client, 'discovery_passages'))) return [];
   const boundedLimit = Math.max(1, Math.min(200, Number(limit) || 60));
   const result = await client.query(`
-    WITH query AS MATERIALIZED (SELECT websearch_to_tsquery('simple'::regconfig, $2) AS terms),
+    WITH query AS MATERIALIZED (SELECT ${semanticTsquery('$2')} AS terms),
+    exact AS MATERIALIZED (
+      SELECT d.source_id, d.answer_unit_id,
+             1 - (d.embedding <=> $1::vector) AS discovery_similarity,
+             0::float AS discovery_lexical, true AS discovery_exact
+      FROM semantic_qa.discovery_passages d
+      WHERE d.discovery_kind = 'paired_question' AND d.answer_unit_id IS NOT NULL
+        AND md5(${pairedQuestionKeySql('d.discovery_text')}) = md5(${pairedQuestionKeySql('$4::text')})
+        AND ${pairedQuestionKeySql('d.discovery_text')} = ${pairedQuestionKeySql('$4::text')}
+        AND ${passageSourceTypePredicate('d', sourceType)}
+      ORDER BY discovery_similarity DESC, d.source_id, d.discovery_index
+      LIMIT $3
+    ),
     dense AS MATERIALIZED (
-      SELECT source_id, max(1 - (embedding <=> $1::vector)) AS discovery_similarity
-      FROM (
-        SELECT source_id, embedding FROM semantic_qa.discovery_passages
-        ORDER BY embedding <=> $1::vector LIMIT $3 * 4
-      ) ranked GROUP BY source_id
+      SELECT d.source_id, d.answer_unit_id, 1 - (d.embedding <=> $1::vector) AS discovery_similarity,
+             0::float AS discovery_lexical, false AS discovery_exact
+      FROM semantic_qa.discovery_passages d
+      WHERE ${passageSourceTypePredicate('d', sourceType)}
+      ORDER BY d.embedding <=> $1::vector LIMIT $3 * 4
     ),
     lexical AS MATERIALIZED (
-      SELECT d.source_id,
-             max(ts_rank_cd(d.search_vector, q.terms)) AS discovery_lexical,
-             bool_or(
-               lower(regexp_replace(trim(d.discovery_text), '\\s+', ' ', 'g')) =
-               lower(regexp_replace(trim($4), '\\s+', ' ', 'g'))
-             ) AS discovery_exact
+      SELECT d.source_id, d.answer_unit_id, 0::float AS discovery_similarity,
+             ts_rank_cd(d.search_vector, q.terms) AS discovery_lexical, false AS discovery_exact
       FROM semantic_qa.discovery_passages d CROSS JOIN query q
       WHERE q.terms::text <> '' AND d.search_vector @@ q.terms
-      GROUP BY d.source_id
-      ORDER BY discovery_exact DESC, discovery_lexical DESC
+        AND ${passageSourceTypePredicate('d', sourceType)}
+      ORDER BY discovery_lexical DESC, d.source_id, d.discovery_index
       LIMIT $3 * 4
     ),
     sources AS MATERIALIZED (
-      SELECT coalesce(d.source_id, l.source_id) AS source_id,
-             coalesce(d.discovery_similarity, 0) AS discovery_similarity,
-             coalesce(l.discovery_lexical, 0) AS discovery_lexical,
-             coalesce(l.discovery_exact, false) AS discovery_exact
-      FROM dense d FULL JOIN lexical l USING (source_id)
-      ORDER BY coalesce(l.discovery_exact, false) DESC,
-               greatest(coalesce(d.discovery_similarity, 0), 1 - exp(-6 * coalesce(l.discovery_lexical, 0))) DESC
+      SELECT source_id, answer_unit_id, max(discovery_similarity) AS discovery_similarity,
+             max(discovery_lexical) AS discovery_lexical, bool_or(discovery_exact) AS discovery_exact
+      FROM (SELECT * FROM exact UNION ALL SELECT * FROM dense UNION ALL SELECT * FROM lexical) hits
+      GROUP BY source_id, answer_unit_id
+      ORDER BY bool_or(discovery_exact) DESC,
+               greatest(max(discovery_similarity), 1 - exp(-6 * max(discovery_lexical))) DESC,
+               source_id, answer_unit_id
       LIMIT $3
     )
-    SELECT r.source_id AS "sourceId", r.question, r.answer, r.metadata,
-           r.source_group AS "sourceGroup", r.source_order AS "sourceOrder",
+    SELECT s.source_id AS "sourceId",
            p.passage_index AS "passageIndex", p.passage_text AS "passageText",
            p.start_offset AS "passageStart", p.end_offset AS "passageEnd",
            p.answer_unit_id AS "answerUnitId", p.author, p.unit_kind AS "unitKind",
@@ -1396,13 +1502,15 @@ async function searchDiscoveryCandidates(client, vectorLiteral, queryText, limit
            s.discovery_similarity AS "discoverySimilarity",
            s.discovery_lexical AS "discoveryLexicalScore",
            s.discovery_exact AS "discoveryExact",
+           CASE WHEN s.discovery_exact THEN s.answer_unit_id END AS "discoveryAnswerUnitId",
            ARRAY['discovery']::text[] AS "matchChannels"
     FROM sources s
-    JOIN semantic_qa.records r USING (source_id)
     JOIN LATERAL (
       SELECT * FROM semantic_qa.passages candidate
       WHERE candidate.source_id = s.source_id
-      ORDER BY candidate.embedding <=> $1::vector, candidate.passage_index
+        AND (s.answer_unit_id IS NULL OR candidate.answer_unit_id = s.answer_unit_id)
+      ORDER BY candidate.context_complete DESC, candidate.story_complete DESC,
+               candidate.embedding <=> $1::vector, candidate.passage_index
       LIMIT 3
     ) p ON true
     CROSS JOIN query q
@@ -1410,18 +1518,72 @@ async function searchDiscoveryCandidates(client, vectorLiteral, queryText, limit
   return result.rows;
 }
 
-async function searchPassages(client, corpus, vector, queryText, limit, discoveryQuestion = queryText) {
+function mergePassageCandidates(rows, discoveryRows) {
+  const merged = new Map(rows.map((row) => [`${row.sourceId}:${row.passageIndex}`, row]));
+  for (const row of discoveryRows) {
+    const key = `${row.sourceId}:${row.passageIndex}`;
+    const existing = merged.get(key);
+    merged.set(key, existing ? {
+      ...existing,
+      discoverySimilarity: Math.max(existing.discoverySimilarity || 0, row.discoverySimilarity || 0),
+      discoveryLexicalScore: Math.max(existing.discoveryLexicalScore || 0, row.discoveryLexicalScore || 0),
+      discoveryExact: Boolean(existing.discoveryExact || row.discoveryExact),
+      discoveryAnswerUnitId: existing.discoveryAnswerUnitId || row.discoveryAnswerUnitId,
+      matchChannels: [...new Set([...(existing.matchChannels || []), ...(row.matchChannels || [])])],
+    } : row);
+  }
+  return [...merged.values()];
+}
+
+async function searchDiscoveryInSnapshot(client, snapshot, efSearch, search) {
+  await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+  try {
+    if (!/^[\da-f]+-[\da-f]+-\d+$/iu.test(snapshot)) throw new Error('Invalid PostgreSQL snapshot identifier');
+    await client.query(`SET TRANSACTION SNAPSHOT '${snapshot}'`);
+    await client.query("SET LOCAL statement_timeout = '15s'");
+    await configureHnswSearch(client, efSearch);
+    const rows = await search(client);
+    await client.query('COMMIT');
+    return rows;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  }
+}
+
+async function searchPassages(client, corpus, vector, queryText, limit, discoveryQuestion = queryText, sourceType = 'all', discoveryClient = null) {
   const vectorLiteral = toVectorLiteral(vector);
   const limits = searchLimits(limit);
-  await client.query('BEGIN');
+  const phrases = explicitlyQuotedPhrases(discoveryQuestion);
+  const longestPhrase = phrases.reduce((longest, phrase) => phrase.length > longest.length ? phrase : longest, '');
+  const literalPattern = `%${longestPhrase.replace(/[\\%_]/g, '\\$&')}%`;
+  await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
   try {
+    await client.query("SET LOCAL statement_timeout = '15s'");
     await configureHnswSearch(client, limits.efSearch);
-    const result = await client.query(`
-      WITH query AS (SELECT websearch_to_tsquery('simple'::regconfig, $2) AS terms),
+    const discover = (connection) => searchDiscoveryCandidates(connection, vectorLiteral, queryText, limits.candidateLimit, discoveryQuestion, sourceType);
+    let discovery = null;
+    if (discoveryClient && corpus.retrievalSchemaVersion === RETRIEVAL_SCHEMA_VERSION) {
+      let snapshot;
+      try {
+        const { rows: [exported] } = await client.query('SELECT pg_export_snapshot() AS snapshot');
+        snapshot = exported?.snapshot;
+      } catch (error) {
+        if (!['0A000', '42501', '42883', '55000'].includes(error.code)) throw error;
+        await client.query('ROLLBACK');
+        return searchPassages(client, corpus, vector, queryText, limit, discoveryQuestion, sourceType);
+      }
+      // Keep both retrieval channels on exactly the same committed corpus.
+      discovery = searchDiscoveryInSnapshot(discoveryClient, snapshot, limits.efSearch, discover)
+        .catch(() => null);
+    }
+    const passages = client.query(`
+      WITH query AS (SELECT ${semanticTsquery('$2')} AS terms),
       dense_raw AS MATERIALIZED (
-        SELECT source_id, passage_index, embedding <=> $1::vector AS distance
-        FROM semantic_qa.passages
-        ORDER BY embedding <=> $1::vector
+        SELECT p.source_id, p.passage_index, p.embedding <=> $1::vector AS distance
+        FROM semantic_qa.passages p
+        WHERE ${passageSourceTypePredicate('p', sourceType)}
+        ORDER BY p.embedding <=> $1::vector
         LIMIT $4
       ),
       dense_ranked AS MATERIALIZED (
@@ -1441,6 +1603,7 @@ async function searchPassages(client, corpus, vector, queryText, limit, discover
                ts_rank_cd(p.search_vector, q.terms) AS lexical_score
         FROM semantic_qa.passages p CROSS JOIN query q
         WHERE q.terms::text <> '' AND p.search_vector @@ q.terms
+          AND ${passageSourceTypePredicate('p', sourceType)}
         ORDER BY ts_rank_cd(p.search_vector, q.terms) DESC, p.source_id, p.passage_index
         LIMIT $4
       ),
@@ -1458,158 +1621,134 @@ async function searchPassages(client, corpus, vector, queryText, limit, discover
         ORDER BY lexical_score DESC, source_id, passage_index
         LIMIT $3
       ),
+      literal AS MATERIALIZED (
+        SELECT p.source_id, p.passage_index
+        FROM semantic_qa.passages p
+        WHERE cardinality($5::text[]) > 0
+          AND ${passageSourceTypePredicate('p', sourceType)}
+          AND ${normalizedSql('p.passage_text')} LIKE $6
+          AND NOT EXISTS (
+            SELECT 1 FROM unnest($5::text[]) AS phrases(phrase)
+            WHERE strpos(${normalizedSql('p.passage_text')}, phrases.phrase) = 0
+          )
+        ORDER BY ${corpus.retrievalSchemaVersion === RETRIEVAL_SCHEMA_VERSION ? 'p.context_complete DESC, p.story_complete DESC,' : ''}
+                 p.embedding <=> $1::vector, p.source_id, p.passage_index
+        LIMIT $3
+      ),
       candidates AS (
         SELECT source_id, passage_index FROM dense
         UNION
         SELECT source_id, passage_index FROM lexical
+        UNION
+        SELECT source_id, passage_index FROM literal
       )
-      SELECT r.source_id AS "sourceId", r.question, r.answer, r.metadata,
-             r.source_group AS "sourceGroup", r.source_order AS "sourceOrder",
+      SELECT p.source_id AS "sourceId",
              p.passage_index AS "passageIndex", p.passage_text AS "passageText",
              p.start_offset AS "passageStart", p.end_offset AS "passageEnd",
              ${passageMetadataColumns(corpus, 'p')},
              1 - (p.embedding <=> $1::vector) AS similarity,
-             ts_rank_cd(p.search_vector, q.terms) AS "lexicalScore"
+             ts_rank_cd(p.search_vector, q.terms) AS "lexicalScore",
+             ARRAY_REMOVE(ARRAY[
+               CASE WHEN ROW(c.source_id, c.passage_index) IN (SELECT source_id, passage_index FROM dense) THEN 'dense' END,
+               CASE WHEN ROW(c.source_id, c.passage_index) IN (SELECT source_id, passage_index FROM lexical) THEN 'lexical' END,
+               CASE WHEN ROW(c.source_id, c.passage_index) IN (SELECT source_id, passage_index FROM literal) THEN 'exact passage' END
+             ], NULL) AS "matchChannels"
       FROM candidates c
       JOIN semantic_qa.passages p USING (source_id, passage_index)
-      JOIN semantic_qa.records r USING (source_id)
       CROSS JOIN query q
-    `, [vectorLiteral, queryText, limits.candidateLimit, limits.rawCandidateLimit]);
-    const discoveryRows = corpus.retrievalSchemaVersion === RETRIEVAL_SCHEMA_VERSION
-      ? await searchDiscoveryCandidates(client, vectorLiteral, queryText, limits.candidateLimit, discoveryQuestion)
-      : [];
-    await client.query('COMMIT');
-    const rows = new Map();
-    for (const row of [...result.rows, ...discoveryRows]) {
-      const key = `${row.sourceId}:${row.passageIndex}`;
-      const existing = rows.get(key);
-      rows.set(key, existing ? {
-        ...existing,
-        discoverySimilarity: row.discoverySimilarity ?? existing.discoverySimilarity,
-        discoveryLexicalScore: row.discoveryLexicalScore ?? existing.discoveryLexicalScore,
-        discoveryExact: row.discoveryExact ?? existing.discoveryExact,
-        matchChannels: [...new Set([...(existing.matchChannels || []), ...(row.matchChannels || [])])],
-      } : row);
+    `, [vectorLiteral, queryText, limits.candidateLimit, limits.rawCandidateLimit, phrases, literalPattern]);
+    const [answerResult, discoveryResult] = await Promise.allSettled([passages, discovery]);
+    if (answerResult.status === 'rejected') throw answerResult.reason;
+    const discoveryRows = discoveryResult.value ?? (corpus.retrievalSchemaVersion === RETRIEVAL_SCHEMA_VERSION
+      ? await discover(client) : []);
+    const result = answerResult.value;
+    const candidates = mergePassageCandidates(result.rows, discoveryRows);
+    let rows = [];
+    if (candidates.length) {
+      // Fetch source bodies once after fusing the passage channels. Reuse the
+      // same snapshot for passage offsets and their source text.
+      const sourceIds = [...new Set(candidates.map(row => row.sourceId))];
+      const sources = await client.query(`
+        SELECT r.source_id AS "sourceId", r.question, r.answer, r.metadata,
+               r.source_group AS "sourceGroup", r.source_order AS "sourceOrder"
+        FROM semantic_qa.records r WHERE r.source_id = ANY($1::text[])
+      `, [sourceIds]);
+      const byId = new Map(sources.rows.map(source => [source.sourceId, source]));
+      rows = candidates.filter(row => byId.has(row.sourceId)).map(row => ({ ...byId.get(row.sourceId), ...row }));
     }
-    return { corpus, rows: [...rows.values()], hybrid: true, unit: 'answer_passage' };
+    await client.query('COMMIT');
+    return { corpus, rows, hybrid: true, unit: 'answer_passage' };
   } catch (error) {
     await client.query('ROLLBACK').catch(() => undefined);
     throw error;
   }
 }
 
-async function searchPassageIndex(connection, vector, queryText, limit, discoveryQuestion = queryText) {
-  return withPool(connection, async (pool) => {
+async function searchPassageIndex(connection, vector, queryText, limit, discoveryQuestion = queryText, sourceType = 'all') {
+  return withDistancePool(connection, async (pool) => {
     const client = await pool.connect();
+    let discoveryClient;
     try {
-      await ensureCoreSchema(client);
       const corpus = await getCorpus(client);
       if (!corpus || !(await recordsTableExists(client)) || !(await passagesTableExists(client))) {
         return { corpus, rows: [], hybrid: true, unit: 'answer_passage' };
       }
-      return await searchPassages(client, corpus, vector, queryText, limit, discoveryQuestion);
+      // Avoid waiting for a second lease on a busy pool. The sequential path
+      // uses the same candidate queries and ranking with one connection.
+      if (corpus.retrievalSchemaVersion === RETRIEVAL_SCHEMA_VERSION && !pool.waitingCount
+        && (pool.idleCount > 0 || pool.totalCount < pool.options.max - 1)) {
+        discoveryClient = await pool.connect().catch(() => null);
+      }
+      return await searchPassages(client, corpus, vector, queryText, limit, discoveryQuestion, sourceType, discoveryClient);
     } finally {
+      discoveryClient?.release();
       client.release();
     }
   });
 }
 
-async function searchAllPassages(client, corpus, vector, queryText, minimumSimilarity = 0.25, maximumRows = 180) {
-  const vectorLiteral = toVectorLiteral(vector);
-  const similarityFloor = Math.max(-1, Math.min(1, Number(minimumSimilarity) || 0.25));
+async function searchAllPassages(
+  client, corpus, vector, queryText, minimumSimilarity = 0.25, maximumRows = 180,
+  discoveryQuestion = queryText, sourceType = 'all',
+) {
+  const floor = Math.max(-1, Math.min(1, Number(minimumSimilarity) || 0.25));
   const resultLimit = Math.max(1, Math.min(MAX_RAW_CANDIDATES, Math.trunc(Number(maximumRows)) || 180));
-  const result = await client.query(`
-    WITH query AS MATERIALIZED (
-      SELECT websearch_to_tsquery('simple'::regconfig, $2) AS terms
-    ),
-    corpus_stats AS MATERIALIZED (
-      SELECT count(*)::integer AS passage_count FROM semantic_qa.passages
-    ),
-    all_scored AS MATERIALIZED (
-      (
-        SELECT p.source_id, p.passage_index, p.passage_text, p.start_offset, p.end_offset,
-               1 - (p.embedding <=> $1::vector) AS similarity,
-               0.0::float8 AS lexical_score
-        FROM semantic_qa.passages p
-        ORDER BY p.embedding <=> $1::vector
-        LIMIT 300
-      )
-      UNION ALL
-      (
-        SELECT p.source_id, p.passage_index, p.passage_text, p.start_offset, p.end_offset,
-               1 - (p.embedding <=> $1::vector) AS similarity,
-               ts_rank_cd(p.search_vector, q.terms) AS lexical_score
-        FROM semantic_qa.passages p CROSS JOIN query q
-        WHERE q.terms::text <> '' AND p.search_vector @@ q.terms
-        ORDER BY ts_rank_cd(p.search_vector, q.terms) DESC
-        LIMIT 100
-      )
-    ),
-    eligible AS MATERIALIZED (
-      SELECT *, row_number() OVER (
-        PARTITION BY source_id
-        ORDER BY similarity DESC, lexical_score DESC, passage_index
-      ) AS source_rank
-      FROM all_scored
-      WHERE similarity >= $3 OR lexical_score > 0
-    )
-    SELECT r.source_id AS "sourceId", r.question, r.answer, r.metadata,
-           r.source_group AS "sourceGroup", r.source_order AS "sourceOrder",
-           e.passage_index AS "passageIndex", e.passage_text AS "passageText",
-           e.start_offset AS "passageStart", e.end_offset AS "passageEnd",
-           ${passageMetadataColumns(corpus, 'p')},
-           e.similarity, e.lexical_score AS "lexicalScore",
-           stats.passage_count AS "scannedPassages"
-    FROM eligible e
-    JOIN semantic_qa.passages p USING (source_id, passage_index)
-    JOIN semantic_qa.records r USING (source_id)
-    CROSS JOIN corpus_stats stats
-    WHERE e.source_rank <= 3
-    ORDER BY e.similarity DESC, e.lexical_score DESC, r.source_id, e.passage_index
-    LIMIT $4
-  `, [vectorLiteral, queryText, similarityFloor, resultLimit]);
-  const discoveryRows = corpus.retrievalSchemaVersion === RETRIEVAL_SCHEMA_VERSION
-    ? await searchDiscoveryCandidates(client, vectorLiteral, queryText, Math.min(resultLimit, 120))
-    : [];
-  const fusedRows = new Map();
-  for (const row of [...result.rows, ...discoveryRows]) {
-    const key = `${row.sourceId}:${row.passageIndex}`;
-    const existing = fusedRows.get(key);
-    fusedRows.set(key, existing ? {
-      ...existing,
-      discoverySimilarity: row.discoverySimilarity ?? existing.discoverySimilarity,
-      discoveryLexicalScore: row.discoveryLexicalScore ?? existing.discoveryLexicalScore,
-      matchChannels: [...new Set([...(existing.matchChannels || []), ...(row.matchChannels || [])])],
-    } : row);
-  }
-  const scannedPassages = Number(result.rows[0]?.scannedPassages || 0);
+  const result = await searchPassages(client, corpus, vector, queryText, resultLimit, discoveryQuestion, sourceType);
+  const eligible = result.rows.filter((row) => (
+    row.similarity >= floor || row.lexicalScore > 0 || row.discoveryExact ||
+    row.matchChannels?.includes('exact passage')
+  ));
+  const rows = rankPassageRows(eligible, discoveryQuestion, resultLimit, floor);
   return {
-    corpus,
-    rows: [...fusedRows.values()].slice(0, resultLimit).map(({ scannedPassages: _scannedPassages, ...row }) => row),
-    hybrid: true,
-    exhaustive: true,
-    scannedPassages,
-    unit: 'answer_passage',
+    ...result,
+    rows,
+    exhaustive: false,
+    scannedPassages: result.rows.length,
+    candidatePoolSize: result.rows.length,
+    candidatePassageKeys: result.rows.map((row) => JSON.stringify([row.sourceId, row.passageIndex])),
+    retainedCandidateCount: rows.length,
   };
 }
 
-async function searchAllPassageIndex(connection, vector, queryText, minimumSimilarity, maximumRows) {
-  return withPool(connection, async (pool) => {
+async function searchAllPassageIndex(
+  connection, vector, queryText, minimumSimilarity, maximumRows,
+  discoveryQuestion = queryText, sourceType = 'all',
+) {
+  return withDistancePool(connection, async (pool) => {
     const client = await pool.connect();
     try {
-      await ensureCoreSchema(client);
       const corpus = await getCorpus(client);
       if (!corpus || !(await recordsTableExists(client)) || !(await passagesTableExists(client))) {
-        return { corpus, rows: [], hybrid: true, exhaustive: true, scannedPassages: 0, unit: 'answer_passage' };
+        return { corpus, rows: [], hybrid: true, exhaustive: false, scannedPassages: 0, unit: 'answer_passage' };
       }
-      return await searchAllPassages(client, corpus, vector, queryText, minimumSimilarity, maximumRows);
+      return await searchAllPassages(client, corpus, vector, queryText, minimumSimilarity, maximumRows, discoveryQuestion, sourceType);
     } finally {
       client.release();
     }
   });
 }
 
-async function searchTextRecords(client, corpus, queryText, limit) {
+async function searchTextRecords(client, corpus, queryText, limit, sourceType = 'all') {
   const query = String(queryText || '').trim();
   if (!query) return { corpus, rows: [], hybrid: true, unit: 'text_passage' };
   const boundedLimit = Math.max(1, Math.min(100, Number(limit) || 20));
@@ -1626,6 +1765,7 @@ async function searchTextRecords(client, corpus, queryText, limit) {
         ) matched
         JOIN semantic_qa.passages p USING (source_id)
         WHERE matched.phrase_length IS NOT NULL
+          AND ${passageSourceTypePredicate('d', sourceType)}
         GROUP BY d.source_id
         ORDER BY max(matched.phrase_length) DESC, d.source_id
         LIMIT $2 * 4
@@ -1637,6 +1777,7 @@ async function searchTextRecords(client, corpus, queryText, limit) {
         FROM semantic_qa.discovery_passages d CROSS JOIN input q
         JOIN semantic_qa.passages p USING (source_id)
         WHERE q.terms::text <> '' AND d.search_vector @@ q.terms
+          AND ${passageSourceTypePredicate('d', sourceType)}
         GROUP BY d.source_id
         ORDER BY max(ts_rank_cd(d.search_vector, q.terms)) DESC, d.source_id
         LIMIT $2 * 5
@@ -1657,6 +1798,7 @@ async function searchTextRecords(client, corpus, queryText, limit) {
         FROM semantic_qa.discovery_passages d CROSS JOIN input q CROSS JOIN primary_source_count c
         JOIN semantic_qa.passages p USING (source_id)
         WHERE c.count < $2 AND q.text <% d.discovery_text
+          AND ${passageSourceTypePredicate('d', sourceType)}
         GROUP BY d.source_id
         ORDER BY max(word_similarity(q.text, d.discovery_text)) DESC, d.source_id
         LIMIT $2 * 4
@@ -1665,8 +1807,9 @@ async function searchTextRecords(client, corpus, queryText, limit) {
         SELECT NULL::text AS source_id, NULL::integer AS passage_index, NULL::bigint AS rank,
                NULL::text AS channel, NULL::float8 AS weight WHERE false
       ),`;
-  await client.query('BEGIN');
+  await client.query('BEGIN READ ONLY');
   try {
+    await client.query("SET LOCAL statement_timeout = '15s'");
     await client.query(`SET LOCAL pg_trgm.word_similarity_threshold = 0.22`);
     const result = await client.query(`
       WITH input AS MATERIALIZED (
@@ -1683,6 +1826,7 @@ async function searchTextRecords(client, corpus, queryText, limit) {
           WHERE position(lower(phrase) in lower(p.passage_text)) > 0
         ) matched
         WHERE matched.phrase_length IS NOT NULL
+          AND ${passageSourceTypePredicate('p', sourceType)}
         ORDER BY matched.phrase_length DESC, length(p.passage_text), p.source_id, p.passage_index
         LIMIT $2 * 4
       ),
@@ -1692,6 +1836,7 @@ async function searchTextRecords(client, corpus, queryText, limit) {
                'full text'::text AS channel, 2.2::float8 AS weight
         FROM semantic_qa.passages p CROSS JOIN input q
         WHERE q.terms::text <> '' AND p.search_vector @@ q.terms
+          AND ${passageSourceTypePredicate('p', sourceType)}
         ORDER BY ts_rank_cd(p.search_vector, q.terms) DESC, p.source_id, p.passage_index
         LIMIT $2 * 6
       ),
@@ -1708,6 +1853,7 @@ async function searchTextRecords(client, corpus, queryText, limit) {
         ) matched
         LEFT JOIN semantic_qa.passages p USING (source_id)
         WHERE matched.phrase_length IS NOT NULL
+          AND ${sourceTypePredicate('r', sourceType)}
         GROUP BY r.source_id, r.question
         ORDER BY max(matched.phrase_length) DESC, length(r.question), r.source_id
         LIMIT $2 * 4
@@ -1720,6 +1866,7 @@ async function searchTextRecords(client, corpus, queryText, limit) {
         CROSS JOIN input q
         LEFT JOIN semantic_qa.passages p USING (source_id)
         WHERE q.terms::text <> '' AND to_tsvector('simple'::regconfig, r.question) @@ q.terms
+          AND ${sourceTypePredicate('r', sourceType)}
         GROUP BY r.source_id, r.question, q.terms
         ORDER BY ts_rank_cd(to_tsvector('simple'::regconfig, r.question), q.terms) DESC, r.source_id
         LIMIT $2 * 5
@@ -1739,6 +1886,7 @@ async function searchTextRecords(client, corpus, queryText, limit) {
                'fuzzy passage'::text AS channel, 1.2::float8 AS weight
         FROM semantic_qa.passages p CROSS JOIN input q CROSS JOIN primary_source_count c
         WHERE c.count < $2 AND q.text <% p.passage_text
+          AND ${passageSourceTypePredicate('p', sourceType)}
         ORDER BY word_similarity(q.text, p.passage_text) DESC, p.source_id, p.passage_index
         LIMIT $2 * 4
       ),
@@ -1750,6 +1898,7 @@ async function searchTextRecords(client, corpus, queryText, limit) {
         CROSS JOIN input q CROSS JOIN primary_source_count c
         LEFT JOIN semantic_qa.passages p USING (source_id)
         WHERE c.count < $2 AND q.text <% r.question
+          AND ${sourceTypePredicate('r', sourceType)}
         GROUP BY r.source_id, r.question, q.text
         ORDER BY word_similarity(q.text, r.question) DESC, r.source_id
         LIMIT $2 * 4
@@ -1795,25 +1944,117 @@ async function searchTextRecords(client, corpus, queryText, limit) {
   }
 }
 
-async function searchTextIndex(connection, queryText, limit) {
-  return withPool(connection, async (pool) => {
+async function searchTextIndex(connection, queryText, limit, sourceType = 'all') {
+  return withDistancePool(connection, async (pool) => {
     const client = await pool.connect();
     try {
-      await ensureCoreSchema(client);
       const corpus = await getCorpus(client);
       if (!corpus || !(await recordsTableExists(client)) || !(await passagesTableExists(client))) {
         return { corpus, rows: [], hybrid: true, unit: 'text_passage' };
       }
-      return await searchTextRecords(client, corpus, queryText, limit);
+      return await searchTextRecords(client, corpus, queryText, limit, sourceType);
     } finally {
       client.release();
     }
   });
 }
 
-async function listDocuments(connection, { query = '', page = 1, pageSize = 50 } = {}) {
-  return withPool(connection, async (pool) => {
-    await ensureCoreSchema(pool);
+async function searchReferenceIndex(connection, question, vector, limit, sourceType = 'all') {
+  const query = String(question).normalize('NFKC').replace(/\s+/gu, ' ').trim();
+  const terms = buildLexicalQuery(query) || query;
+  const predicates = `${sourceTypePredicate('r', sourceType)} AND r.metadata->>'reference_only' = 'true'`;
+  return withDistancePool(connection, async (pool) => {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN READ ONLY');
+      if (vector) await client.query("SET LOCAL hnsw.iterative_scan = 'strict_order'");
+      const { rows } = await client.query(`
+        WITH input AS MATERIALIZED (SELECT ${semanticTsquery('$4::text')} AS terms),
+        lexical AS MATERIALIZED (
+          SELECT d.source_id, d.discovery_index
+          FROM semantic_qa.discovery_passages d JOIN semantic_qa.records r USING (source_id) CROSS JOIN input q
+          WHERE ${predicates} AND (d.search_vector @@ q.terms OR (d.discovery_kind = 'title' AND r.question % $1))
+          ORDER BY (${normalizedSql('r.question')} = ${normalizedSql('$1::text')}) DESC,
+                   ts_rank_cd(d.search_vector, q.terms) DESC, similarity(r.question, $1) DESC
+          LIMIT $3 * 8
+        ), dense AS MATERIALIZED (
+          SELECT d.source_id, d.discovery_index
+          FROM semantic_qa.discovery_passages d JOIN semantic_qa.records r USING (source_id)
+          WHERE $2::vector IS NOT NULL AND ${predicates}
+          ORDER BY d.embedding <=> $2::vector LIMIT $3 * 8
+        ), candidates AS (
+          SELECT * FROM lexical UNION SELECT * FROM dense
+        ), scored AS (
+          SELECT r.source_id AS "sourceId", r.question AS title, r.metadata->>'source_type' AS "sourceType",
+                 r.metadata->>'record_date' AS date, left(d.discovery_text, 500) AS snippet,
+                 ${normalizedSql('r.question')} = ${normalizedSql('$1::text')} AS "exactTitle",
+                 1 - (d.embedding <=> $2::vector) AS similarity,
+                 (CASE WHEN d.search_vector @@ q.terms THEN 0.28 + ts_rank_cd(d.search_vector, q.terms) ELSE 0 END)
+                   + similarity(r.question, $1) * 0.25
+                   + coalesce(1 - (d.embedding <=> $2::vector), 0) * 0.55 AS score
+          FROM candidates c JOIN semantic_qa.discovery_passages d USING (source_id, discovery_index)
+          JOIN semantic_qa.records r USING (source_id) CROSS JOIN input q
+          WHERE d.search_vector @@ q.terms OR similarity(r.question, $1) >= 0.3 OR 1 - (d.embedding <=> $2::vector) >= 0.49
+        ), best AS (
+          SELECT DISTINCT ON ("sourceId") * FROM scored
+          ORDER BY "sourceId", "exactTitle" DESC, score DESC, length(snippet)
+        )
+        SELECT * FROM best ORDER BY "exactTitle" DESC, score DESC, "sourceId" LIMIT $3
+      `, [query, vector ? toVectorLiteral(vector) : null, limit, terms]);
+      await client.query('COMMIT');
+      return rows.map((row) => ({ ...row, referenceOnly: true }));
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  });
+}
+
+async function listCorpusDocuments(connection, { query, page, pageSize, sourceType }) {
+  const text = String(query).normalize('NFKC').replace(/\s+/gu, ' ').trim();
+  const offset = (page - 1) * pageSize;
+  return withDistancePool(connection, async (pool) => {
+    const hasAliases = sourceType === 'discourse' && await relationExists(pool, 'source_aliases');
+    const migrated = hasAliases ? " OR EXISTS (SELECT 1 FROM semantic_qa.source_aliases a WHERE a.source_id = r.source_id AND a.alias_id LIKE 'discourse:%')" : '';
+    const { rows } = await pool.query(`
+        WITH input AS (
+          SELECT $1::text AS text, websearch_to_tsquery('simple'::regconfig, $1) AS terms
+        ), matches AS (
+          SELECT r.source_id, coalesce(r.source_group, r.source_id) AS source_group, r.question, r.metadata,
+                 CASE WHEN q.text = '' THEN 0 ELSE ts_rank_cd(r.search_vector, q.terms)
+                   + CASE WHEN strpos(lower(r.question), lower(q.text)) > 0 THEN 1 ELSE 0 END END AS score
+          FROM semantic_qa.records r CROSS JOIN input q
+          WHERE (${sourceTypePredicate('r', sourceType)}${migrated})
+            AND (q.text = '' OR r.search_vector @@ q.terms OR strpos(lower(r.question), lower(q.text)) > 0)
+        ), documents AS (
+          SELECT DISTINCT ON (source_group) * FROM matches
+          ORDER BY source_group, score DESC, source_id
+        ), page AS (
+          SELECT d.*, count(*) OVER ()::int AS total FROM documents d
+          ORDER BY score DESC, metadata->>'record_date' DESC NULLS LAST, question, source_group
+          LIMIT $2 OFFSET $3
+        )
+        SELECT d.source_group AS "sourceGroup", d.question AS title, d.source_id AS "firstSourceId",
+               d.metadata->>'source_type' AS "sourceType", d.metadata->>'language' AS language,
+               d.metadata->>'record_date' AS "recordDate", d.total,
+               CASE WHEN q.text <> '' AND r.search_vector @@ q.terms THEN
+                 ts_headline('simple'::regconfig, r.answer, q.terms,
+                   'MaxWords=48, MinWords=16, MaxFragments=1, StartSel="", StopSel=""')
+                 ELSE left(r.answer, 500) END AS "answerPreview"
+        FROM page d JOIN semantic_qa.records r USING (source_id) CROSS JOIN input q
+        ORDER BY d.score DESC, d.metadata->>'record_date' DESC NULLS LAST, d.question, d.source_group
+    `, [text, pageSize, offset]);
+    return { page, pageSize, total: rows[0]?.total || 0, documents: rows.map(({ total, ...row }) => row) };
+  });
+}
+
+async function listDocuments(connection, { query = '', page = 1, pageSize = 50, sourceType } = {}) {
+  if (sourceType) return listCorpusDocuments(connection, {
+    query, page: Math.max(1, Number(page) || 1), pageSize: Math.max(10, Math.min(100, Number(pageSize) || 50)), sourceType,
+  });
+  return withDistancePool(connection, async (pool) => {
     const normalizedQuery = String(query || '').normalize('NFKC').replace(/\s+/gu, ' ').trim();
     const boundedPage = Math.max(1, Number(page) || 1);
     const boundedSize = Math.max(10, Math.min(100, Number(pageSize) || 50));
@@ -1974,6 +2215,8 @@ async function listDocuments(connection, { query = '', page = 1, pageSize = 50 }
                   THEN p.start_offset + position(lower(q.text) in lower(p.passage_text)) - 1 END AS "highlightStart",
              CASE WHEN position(lower(q.text) in lower(p.passage_text)) > 0
                   THEN p.start_offset + position(lower(q.text) in lower(p.passage_text)) - 1 + length(q.text) END AS "highlightEnd",
+             CASE WHEN position(lower(q.text) in lower(p.passage_text)) > 0
+                  THEN substring(p.passage_text FROM position(lower(q.text) in lower(p.passage_text)) FOR length(q.text)) END AS "highlightText",
              count(*) OVER ()::integer AS total
       FROM documents d
       JOIN ranked_matches rm ON rm.document_group = d.document_group AND rm.match_rank = 1
@@ -1989,13 +2232,15 @@ async function listDocuments(connection, { query = '', page = 1, pageSize = 50 }
       page: boundedPage,
       pageSize: boundedSize,
       total: Number(result.rows[0]?.total || 0),
-      documents: result.rows.map(({ total: _total, ...row }) => row),
+      documents: result.rows.map(({ total: _total, ...row }) => ({
+        ...row, ...(row.highlightText ? { highlightHash: sha256(row.highlightText) } : {}),
+      })),
     };
   });
 }
 
 async function getDocumentRecords(connection, reference) {
-  return withPool(connection, async (pool) => {
+  return withDistancePool(connection, async (pool) => {
     const hasAliases = await relationExists(pool, 'source_aliases');
     const result = await pool.query(`
       WITH requested AS (
@@ -2052,6 +2297,7 @@ async function getAnswerUnits(connection, references) {
 }
 
 module.exports = {
+  countInvalidVerbatimPassages,
   connectionToPoolConfig,
   buildTextPhraseQueries,
   createPool,
@@ -2065,9 +2311,14 @@ module.exports = {
   recordsTableExists,
   passagesTableExists,
   initializeIndex,
+  addSemanticLookupIndexes,
   testIndexConnection,
   getIndexStatus,
+  getSearchIndexStatus,
+  getLatestIndexRun,
+  getIndexRun,
   getCorpus,
+  tryIndexWriteLock,
   createSyncStage,
   dropSyncStage,
   insertSeen,
@@ -2090,6 +2341,7 @@ module.exports = {
   searchAllPassageIndex,
   searchTextRecords,
   searchTextIndex,
+  searchReferenceIndex,
   listDocuments,
   getDocumentRecords,
   getAnswerUnits,

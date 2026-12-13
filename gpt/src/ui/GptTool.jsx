@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { followLink, navigateTo, toolSegments, toolUrl, useLocation } from '../../../src/ui/navigation.mjs';
 import { api, streamApi } from './api.js';
 import { exportAnswer, exportConversationPdf, questionForMessage } from './export.mjs';
 import { CHAT_MODELS, CONTEXT_OPTIONS, TEMPERATURE_PRESETS, DEFAULT_SETTINGS, mergeSettings, stripSecrets } from './settings.mjs';
@@ -357,12 +358,16 @@ function SourceDrawer({ source, runtime, onClose }) {
 }
 
 export default function GptTool({ runtime = STANDALONE_RUNTIME }) {
+  const { pathname } = useLocation();
+  const [section, conversationId, detail, messageId, citationIndex] = toolSegments(pathname, runtime.homePath);
+  const view = section === 'setup' ? 'setup' : 'chat';
+  const setupUrl = toolUrl(runtime.homePath, ['setup']);
+  const chatUrl = (id) => toolUrl(runtime.homePath, id ? ['chat', id] : ['chat']);
   const storageKey = `${runtime.storagePrefix || 'tools.gpt'}.settings`;
   const [settings, setSettings] = useState(() => {
     try { return mergeSettings(JSON.parse(localStorage.getItem(storageKey) || '{}')); } catch { return DEFAULT_SETTINGS; }
   });
   const [health, setHealth] = useState(null);
-  const [view, setView] = useState('chat');
   const [conversations, setConversations] = useState([]);
   const [conversation, setConversation] = useState(null);
   const [input, setInput] = useState('');
@@ -372,13 +377,13 @@ export default function GptTool({ runtime = STANDALONE_RUNTIME }) {
   const [busy, setBusy] = useState(false);
   const [runtimeSaving, setRuntimeSaving] = useState(false);
   const [activeTurnId, setActiveTurnId] = useState(null);
-  const [source, setSource] = useState(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const abortRef = useRef(null);
   const transcriptRef = useRef(null);
 
   const ready = Boolean(health?.ready);
   const messages = conversation?.messages || [];
+  const source = detail === 'sources' ? messages.find((message) => message.id === messageId)?.sources?.[Number(citationIndex)] : null;
   const latestAssistant = useMemo(() => [...(conversation?.messages || [])].reverse().find((message) => message.role === 'assistant'), [conversation]);
 
   async function refreshHealth() {
@@ -398,18 +403,33 @@ export default function GptTool({ runtime = STANDALONE_RUNTIME }) {
   }
   async function refreshConversations(selectId) {
     const payload = await api(runtime, '/conversations'); setConversations(payload.conversations);
-    const requestedId = selectId || conversation?.id;
-    const id = payload.conversations.some((item) => item.id === requestedId) ? requestedId : payload.conversations[0]?.id;
-    if (id) await openConversation(id); else setConversation(null);
-  }
-  async function openConversation(id) {
-    const payload = await api(runtime, `/conversations/${id}/messages`); setConversation(payload.conversation); setSource(null); setSidebarOpen(false);
+    if (selectId && selectId === toolSegments(window.location.pathname, runtime.homePath)[1]) {
+      const { conversation: refreshed } = await api(runtime, `/conversations/${encodeURIComponent(selectId)}/messages`);
+      if (selectId === toolSegments(window.location.pathname, runtime.homePath)[1]) setConversation(refreshed);
+    }
+    return payload.conversations;
   }
 
   useEffect(() => {
     Promise.all([refreshHealth(), refreshServerSettings()]).catch((reason) => setError(reason.message));
   }, []);
   useEffect(() => { if (ready) refreshConversations().catch((reason) => setError(reason.message)); }, [ready]);
+  useEffect(() => {
+    if (!ready || view !== 'chat') return;
+    if (!conversationId) {
+      if (conversations[0]) navigateTo(chatUrl(conversations[0].id), { replace: true });
+      else setConversation(null);
+      return;
+    }
+    if (conversationId === conversation?.id) return;
+    let active = true;
+    setConversation(null);
+    setError('');
+    api(runtime, `/conversations/${encodeURIComponent(conversationId)}/messages`)
+      .then((payload) => { if (active) setConversation(payload.conversation); })
+      .catch((reason) => { if (active) setError(reason.message); });
+    return () => { active = false; };
+  }, [ready, view, conversationId, conversations]);
   useEffect(() => {
     const transcript = transcriptRef.current;
     if (transcript) transcript.scrollTo({ top: transcript.scrollHeight, behavior: 'smooth' });
@@ -427,7 +447,7 @@ export default function GptTool({ runtime = STANDALONE_RUNTIME }) {
       await api(runtime, '/settings', { method: 'PUT', body: JSON.stringify(settings) });
       localStorage.setItem(storageKey, JSON.stringify(stripSecrets(settings)));
       const next = await refreshHealth();
-      if (next.ready) { setView('chat'); await refreshConversations(); }
+      if (next.ready) { navigateTo(chatUrl(conversation?.id)); await refreshConversations(); }
       else setError('Connections were saved, but one or more local dependencies are not ready. Review the status above.');
     } catch (reason) { setError(reason.message); } finally { setBusy(false); }
   }
@@ -447,7 +467,9 @@ export default function GptTool({ runtime = STANDALONE_RUNTIME }) {
 
   async function newConversation() {
     const payload = await api(runtime, '/conversations', { method: 'POST', body: JSON.stringify({ title: 'New conversation' }) });
-    await refreshConversations(payload.conversation.id);
+    navigateTo(chatUrl(payload.conversation.id));
+    setSidebarOpen(false);
+    await refreshConversations();
   }
 
   async function renameConversation(item) {
@@ -460,8 +482,8 @@ export default function GptTool({ runtime = STANDALONE_RUNTIME }) {
   async function deleteConversation(item) {
     if (!window.confirm(`Delete “${item.title}” and its local evidence history?`)) return;
     await api(runtime, `/conversations/${item.id}`, { method: 'DELETE' });
-    if (conversation?.id === item.id) setConversation(null);
-    await refreshConversations();
+    const remaining = await refreshConversations();
+    if (conversationId === item.id) navigateTo(chatUrl(remaining[0]?.id), { replace: true });
   }
 
   async function sendMessage(forcedQuestion = null, regenerateTurnId = null) {
@@ -474,6 +496,7 @@ export default function GptTool({ runtime = STANDALONE_RUNTIME }) {
       if (!activeConversation) {
         const created = await api(runtime, '/conversations', { method: 'POST', body: JSON.stringify({ title: question }) });
         activeConversation = { ...created.conversation, messages: [] }; setConversation(activeConversation);
+        navigateTo(chatUrl(activeConversation.id));
       }
       if (!regenerateTurnId) {
         setConversation((current) => ({ ...activeConversation, ...(current || {}), messages: [...(current?.messages || []), { id: `local-${Date.now()}`, role: 'user', content: question, sources: [] }] }));
@@ -483,7 +506,8 @@ export default function GptTool({ runtime = STANDALONE_RUNTIME }) {
       await streamApi(runtime, path, regenerateTurnId ? {} : { content: question }, { signal: controller.signal, onEvent: (event) => {
         if (event.turnId) setActiveTurnId(event.turnId);
         if (event.type === 'status') setStatus({ stage: event.stage, message: event.message });
-        if (event.type === 'answer') setConversation((current) => ({ ...current, messages: [...(current?.messages || []), event.message] }));
+        if (event.type === 'answer') setConversation((current) => current?.id === activeConversation.id
+          ? { ...current, messages: [...(current.messages || []), event.message] } : current);
         if (event.type === 'error') throw new Error(event.error);
       } });
       setStatus(null); setActiveTurnId(null);
@@ -500,24 +524,24 @@ export default function GptTool({ runtime = STANDALONE_RUNTIME }) {
   }
 
   const standaloneClass = runtime.apiBasePath === '/api' ? ' standalone' : '';
-  if (view === 'setup' || !ready) return <div className={`gpt-tool${standaloneClass}`}><div className="gpt-tool-nav"><button type="button" className="btn" onClick={() => ready && setView('chat')} disabled={!ready}>Chat</button><button type="button" className="btn primary">Setup</button></div><Setup runtime={runtime} settings={settings} setSettings={setSettings} health={health} busy={busy} error={error} onSave={saveSettings} onRefreshHealth={refreshHealth} /></div>;
+  if (view === 'setup' || !ready) return <div className={`gpt-tool${standaloneClass}`}><div className="gpt-tool-nav"><button type="button" className="btn" onClick={() => navigateTo(chatUrl(conversation?.id))} disabled={!ready}>Chat</button><a href={setupUrl} className="btn primary" onClick={(event) => followLink(event, setupUrl)}>Setup</a></div><Setup runtime={runtime} settings={settings} setSettings={setSettings} health={health} busy={busy} error={error} onSave={saveSettings} onRefreshHealth={refreshHealth} /></div>;
 
   return <div className={`gpt-tool${standaloneClass} chat-mode`}>
     <div className="gpt-shell">
       <aside className={`gpt-sidebar ${sidebarOpen ? 'open' : ''}`}>
         <div className="gpt-sidebar-head"><button type="button" className="gpt-new-chat" onClick={newConversation}>＋ New chat</button></div>
         <div className="gpt-conversation-list">{conversations.map((item) => <div key={item.id} className={`gpt-conversation ${conversation?.id === item.id ? 'active' : ''}`}>
-          <button type="button" className="gpt-conversation-open" onClick={() => openConversation(item.id)}><span>{item.title}</span><small>{item.messageCount || 0} messages</small></button>
+          <a href={chatUrl(item.id)} className="gpt-conversation-open" onClick={(event) => { followLink(event, chatUrl(item.id)); setSidebarOpen(false); }}><span>{item.title}</span><small>{item.messageCount || 0} messages</small></a>
           <div className="gpt-conversation-actions"><button type="button" onClick={() => renameConversation(item)}>✎</button><button type="button" onClick={() => deleteConversation(item)}>×</button></div>
         </div>)}</div>
-        <button type="button" className="gpt-settings-link" onClick={() => setView('setup')}>⚙ Setup & models</button>
+        <a href={setupUrl} className="gpt-settings-link" onClick={(event) => followLink(event, setupUrl)}>⚙ Setup & models</a>
       </aside>
       {sidebarOpen ? <button type="button" className="gpt-mobile-scrim" aria-label="Close chats" onClick={() => setSidebarOpen(false)} /> : null}
       <main className="gpt-chat">
         <header className="gpt-chat-head"><button type="button" className="gpt-mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="Open chats">☰</button><div className="gpt-chat-title"><span className="gpt-eyebrow">Corpus-only researcher</span><h2>{conversation?.title || 'New conversation'}</h2></div><div className="gpt-chat-head-actions"><button type="button" className="gpt-export-chat" disabled={!messages.length || busy} onClick={() => exportConversationPdf({ title: conversation?.title, messages })}>Export chat PDF</button><span className="gpt-accuracy">Accuracy first · {settings.chatModel.replace('qwen3:14b-', '')}</span></div></header>
         <div className="gpt-transcript" ref={transcriptRef}>
           {!conversation?.messages?.length ? <div className="gpt-welcome"><div className="gpt-welcome-mark">G</div><h2>Research the spiritual corpus</h2><p>Ask a question, compare teachings, trace a relationship, or examine an apparent contradiction. GPT will search, check, and cite only the local corpus.</p><div className="gpt-suggestions">{['Compare two teachings about the nature of the world', 'Explain an apparent contradiction across discourses', 'What does the corpus say about unanswered prayer?'].map((text) => <button type="button" key={text} onClick={() => setInput(text)}>{text}</button>)}</div></div> : null}
-          {messages.map((message, messageIndex) => <Message key={message.id} message={message} question={message.role === 'assistant' ? questionForMessage(messages, messageIndex) : ''} onSource={setSource} onRegenerate={(turnId) => sendMessage('', turnId)} isLatestAssistant={message.id === latestAssistant?.id} />)}
+          {messages.map((message, messageIndex) => <Message key={message.id} message={message} question={message.role === 'assistant' ? questionForMessage(messages, messageIndex) : ''} onSource={(citation) => navigateTo(toolUrl(runtime.homePath, ['chat', conversation.id, 'sources', message.id, message.sources.indexOf(citation)]))} onRegenerate={(turnId) => sendMessage('', turnId)} isLatestAssistant={message.id === latestAssistant?.id} />)}
           {busy ? <div className="gpt-research-status"><span className="gpt-pulse" /><div><strong>{status?.message || 'Working locally'}</strong><small>{researchStatusDetail(status?.stage, elapsed)}</small></div></div> : null}
           {error ? <div className="alert error gpt-chat-error">{error}</div> : null}
         </div>
@@ -529,7 +553,7 @@ export default function GptTool({ runtime = STANDALONE_RUNTIME }) {
           {busy ? <button type="button" className="gpt-send stop" onClick={stop} aria-label="Stop">■</button> : <button type="button" className="gpt-send" disabled={!input.trim()} onClick={() => sendMessage()} aria-label="Send">↑</button>}
         </div><div className="gpt-composer-note">Local Qwen · EmbeddingGemma · {settings.unloadAfterTurn ? 'Qwen is unloaded after each answer; keeping it warm in Setup makes follow-ups faster.' : 'Qwen stays warm for faster follow-up questions.'}</div></div>
       </main>
-      <SourceDrawer source={source} runtime={runtime} onClose={() => setSource(null)} />
+      <SourceDrawer source={source} runtime={runtime} onClose={() => navigateTo(chatUrl(conversationId), { replace: true })} />
     </div>
   </div>;
 }

@@ -1,3 +1,5 @@
+const { sourceTypePredicate } = require('./sourceScope');
+
 // A bounded additive channel: existing answer candidates keep every slot.
 // Title rows must already have passed the single-answer-unit provenance query.
 function addSingleUnitTitles(baseline, titleRows, {queryWords, idfMap, normalizeTitle, isGeneric, maxExtra=12}) {
@@ -24,7 +26,7 @@ function addSingleUnitTitles(baseline, titleRows, {queryWords, idfMap, normalize
   for(const {row} of additions){if(existing.has(key(row)))continue;existing.add(key(row));result.push(row);if(result.length>=baseline.length+maxExtra)break;}
   return result;
 }
-async function retrieveSingleUnitTitles(pool, query) {
+async function retrieveSingleUnitTitles(pool, query, sourceType) {
   if(!String(query||'').trim())return [];
   // Query the literal surface as well as the existing canonical channels. A
   // rare name must not disappear just because it maps to a common concept.
@@ -37,6 +39,7 @@ async function retrieveSingleUnitTitles(pool, query) {
       true AS single_unit_title_candidate
     FROM semantic_qa.records r JOIN semantic_qa.answer_units u USING(source_id)
     WHERE r.question % $1
+      AND ${sourceTypePredicate('r', sourceType)}
       AND coalesce(lower(r.metadata->>'ambiguous'),'false')<>'true'
       AND CASE WHEN coalesce(r.metadata->>'answer_unit_count','') ~ '^[0-9]+$'
         THEN (r.metadata->>'answer_unit_count')::numeric>0 ELSE true END

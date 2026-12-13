@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { navigateTo, toolUrl } from '../../../../src/ui/navigation.mjs';
+import { useBackupJob } from '../../../../src/ui/useBackupJob.mjs';
 
 import { api, withAuthQuery } from '../lib/http.js';
 import { openJobEventSource } from '../lib/sse.js';
@@ -23,9 +25,8 @@ const REMOTE_DEFAULTS = {
   sslmode: 'require',
 };
 
-function nowISO() {
-  return new Date().toISOString();
-}
+const readBackupJob = (id) => api(`/jobs/${encodeURIComponent(id)}`);
+const backupDownloadUrl = (id) => withAuthQuery(resolveApiUrl(`/jobs/${encodeURIComponent(id)}/download`));
 
 function formatBytes(n) {
   const num = Number(n || 0);
@@ -197,29 +198,20 @@ export default function RunScreen() {
   });
 
   const [testStatus, setTestStatus] = useState('—');
-  const [jobId, setJobId] = useState('—');
-  const [runStatus, setRunStatus] = useState('Idle');
-  const [progress, setProgress] = useState({ percent: 0, phase: '—', bytes: 0 });
-  const [logs, setLogs] = useState('');
-  const [error, setError] = useState('');
-  const [downloadUrl, setDownloadUrl] = useState('');
-  const [running, setRunning] = useState(false);
+  const home = getPgBackupRuntime().homePath;
+  const [starting, setStarting] = useState(false);
+  const [actionError, setError] = useState('');
+  const monitor = useBackupJob(home, readBackupJob, openJobEventSource, backupDownloadUrl);
+  const { progress, logs, downloadUrl } = monitor;
+  const jobId = monitor.jobId || '—';
+  const running = monitor.running || starting;
+  const runStatus = starting ? 'Starting…' : monitor.status;
+  const error = actionError || monitor.error;
 
   const effectiveConnString = useMemo(() => {
     return connectionMode === 'connectionString' ? connectionString.trim() : buildPoolerConnectionString(pooler);
   }, [connectionMode, connectionString, pooler]);
 
-  const [ev, setEv] = useState(null);
-
-  useEffect(() => {
-    return () => {
-      try {
-        ev?.close();
-      } catch {
-        // ignore
-      }
-    };
-  }, [ev]);
 
   function applyProfile(p) {
     if (!p) return;
@@ -350,11 +342,7 @@ export default function RunScreen() {
 
   async function runBackup() {
     setError('');
-    setLogs('');
-    setDownloadUrl('');
-    setRunStatus('Starting…');
-    setProgress({ percent: 0, phase: 'starting', bytes: 0 });
-    setRunning(true);
+    setStarting(true);
 
     try {
       const body = {
@@ -366,41 +354,11 @@ export default function RunScreen() {
       };
 
       const resp = await api('/backup', { method: 'POST', body, timeoutMs: 60_000 });
-      setJobId(resp.jobId);
-
-      const nextEv = openJobEventSource(resp.jobId, {
-        onLog: (line) => setLogs((s) => (s ? `${s}\n${line}` : String(line))),
-        onProgress: (p) => {
-          setProgress({ percent: p.percent || 0, phase: p.phase || 'running', bytes: p.bytes || 0 });
-          setRunStatus(typeof p.percent === 'number' ? `${Math.max(0, Math.min(100, p.percent))}%` : 'Running…');
-        },
-        onStatus: (s) => {
-          try {
-            nextEv.close();
-          } catch {
-            // ignore
-          }
-          setRunning(false);
-
-          if (s.status === 'done') {
-            setRunStatus('Done');
-            setProgress((p) => ({ ...p, percent: 100, phase: 'done' }));
-            setDownloadUrl(withAuthQuery(resolveApiUrl(`/jobs/${encodeURIComponent(resp.jobId)}/download`)));
-          } else if (s.status === 'cancelled') {
-            setRunStatus('Cancelled');
-          } else {
-            setRunStatus('Error');
-          }
-        },
-      });
-
-      setEv(nextEv);
-
-      setLogs((s) => (s ? `${s}\n[${nowISO()}] Job created: ${resp.jobId}` : `[${nowISO()}] Job created: ${resp.jobId}`));
+      navigateTo(toolUrl(home, ['run', 'jobs', resp.jobId]));
     } catch (e) {
-      setRunning(false);
-      setRunStatus('Error');
       setError(e?.message || String(e));
+    } finally {
+      setStarting(false);
     }
   }
 

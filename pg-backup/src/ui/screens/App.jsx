@@ -1,10 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React from 'react';
+import { followLink, toolSegments, toolUrl, useLocation } from '../../../../src/ui/navigation.mjs';
 import RunScreen from './RunScreen.jsx';
 import { SchemaScreenWithProvider as SchemaScreen } from './SchemaScreen.jsx';
 import HistoryScreen from './HistoryScreen.jsx';
 import SettingsScreen from './SettingsScreen.jsx';
 import LogViewerScreen from './LogViewerScreen.jsx';
-import { getStorageKey, isLogsPath } from '../lib/runtime.js';
+import { getHomeUrl, isLogsPath } from '../lib/runtime.js';
 
 const TABS = [
   { id: 'run', label: 'Run' },
@@ -14,17 +15,11 @@ const TABS = [
 ];
 
 export default function App() {
-  const isLogs = typeof window !== 'undefined' && isLogsPath(window.location.pathname);
-  if (isLogs) return <LogViewerScreen />;
-
-  const tabKey = getStorageKey('tab');
-  const [tab, setTab] = useState(() => localStorage.getItem(tabKey) || 'run');
-  const active = useMemo(() => (TABS.some((t) => t.id === tab) ? tab : 'run'), [tab]);
-
-  function setActive(next) {
-    setTab(next);
-    localStorage.setItem(tabKey, next);
-  }
+  const { pathname } = useLocation();
+  const home = getHomeUrl();
+  const [tab] = toolSegments(pathname, home);
+  if (isLogsPath(pathname)) return <LogViewerScreen />;
+  const active = TABS.some((t) => t.id === tab) ? tab : 'run';
 
   return (
     <div className="container">
@@ -42,19 +37,12 @@ export default function App() {
 
       <div className="panel">
         <div className="panel-header">
-          <div className="tabs" role="tablist" aria-label="Sections">
-            {TABS.map((t) => (
-              <button
-                key={t.id}
-                className="tab"
-                role="tab"
-                aria-selected={active === t.id}
-                onClick={() => setActive(t.id)}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
+          <nav className="tabs" aria-label="Sections">
+            {TABS.map((t) => {
+              const href = toolUrl(home, [t.id]);
+              return <a key={t.id} className="tab" href={href} aria-selected={active === t.id} aria-current={active === t.id ? 'page' : undefined} onClick={(event) => followLink(event, href)}>{t.label}</a>;
+            })}
+          </nav>
           <div className="toolbar">
             <span className="badge">UI (React)</span>
           </div>

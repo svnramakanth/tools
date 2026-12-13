@@ -7,6 +7,7 @@ const database = require('../src/database');
 const apiBase = String(process.env.SEMANTIC_QA_EVAL_API || 'http://127.0.0.1:8790/api').replace(/\/+$/, '');
 const topK = Math.max(1, Math.min(20, Number(process.env.SEMANTIC_QA_EVAL_TOP_K || 5)));
 const threshold = Number(process.env.SEMANTIC_QA_EVAL_THRESHOLD || 0.49);
+const authToken = process.env.TOOLS_AUTH_TOKEN || process.env.TOOL_AUTH_TOKEN;
 
 const indexConnection = {
   connectionString: '',
@@ -21,7 +22,7 @@ const indexConnection = {
 async function search(question) {
   const response = await fetch(`${apiBase}/search`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}) },
     body: JSON.stringify({
       indexConnection,
       ollamaBaseUrl: process.env.SEMANTIC_QA_EVAL_OLLAMA || 'http://127.0.0.1:11434',
@@ -68,13 +69,14 @@ async function run() {
   const benchmarkSha256 = crypto.createHash('sha256').update(fileBytes).digest('hex');
   let indexStatus = null;
   try {
-    indexStatus = await database.getIndexStatus(indexConnection);
+    indexStatus = await database.getSearchIndexStatus(indexConnection);
   } catch (e) {
     // ignore
   }
 
   const benchmarkData = JSON.parse(fileBytes.toString('utf8'));
   const cases = benchmarkData.queries || [];
+  if (!cases.length) throw new Error(`Benchmark split ${splitArg} contains no queries.`);
 
   const results = [];
   const categoryStats = {};
@@ -87,12 +89,15 @@ async function run() {
     const isPositive = !entry.shouldAbstain;
     let rank = null;
     let pass = false;
+    let correctAdmission = false;
 
     if (isPositive) {
       const relevant = entry.relevantSourceGroups || (entry.expectedSourceId ? [entry.expectedSourceId] : []);
       const matchIndex = topGroups.findIndex((g) => relevant.includes(g));
       if (matchIndex >= 0) rank = matchIndex + 1;
-      pass = rank !== null && rank <= topK && payload.strongMatch === true;
+      const accepted = payload.acceptedMatch;
+      correctAdmission = payload.strongMatch === true && Boolean(accepted && relevant.includes(accepted.sourceGroup || accepted.sourceId));
+      pass = rank !== null && rank <= topK && correctAdmission;
     } else {
       pass = payload.strongMatch === false;
     }
@@ -115,6 +120,7 @@ async function run() {
       expectedSourceId: entry.expectedSourceId,
       strongMatch: payload.strongMatch,
       acceptedSourceId: payload.acceptedMatch?.sourceId || null,
+      correctAdmission,
       rank,
       pass,
       topSourceIds,
@@ -125,7 +131,7 @@ async function run() {
   const negativeCases = results.filter((r) => r.shouldAbstain);
 
   const positiveAdmissionRate = positiveCases.length
-    ? positiveCases.filter((r) => r.pass).length / positiveCases.length
+    ? positiveCases.filter((r) => r.correctAdmission).length / positiveCases.length
     : 1;
   const negativeRejectionRate = negativeCases.length
     ? negativeCases.filter((r) => r.pass).length / negativeCases.length
@@ -187,28 +193,28 @@ async function run() {
       top1Gte90: positiveTop1Accuracy >= 0.90,
       falseAcceptLte02: falseAcceptRate <= 0.02,
     },
-    releaseVerdict: (
+    regressionVerdict: (
       positiveAdmissionRate >= 0.95 &&
       positiveRecallAt5 >= 0.95 &&
       positiveTop1Accuracy >= 0.90 &&
       falseAcceptRate <= 0.02
-    ) ? 'APPROVED' : 'REJECTED',
+    ) ? 'PASSED' : 'FAILED',
   };
 
-  const reportPath = path.join(__dirname, '..', 'benchmark', 'results', `held_out_150_${splitArg}_results.json`);
+  const reportPath = path.join(__dirname, '..', 'benchmark', 'results', `held_out_150_${splitArg}_replay_results.json`);
   fs.mkdirSync(path.dirname(reportPath), { recursive: true });
   fs.writeFileSync(reportPath, `${JSON.stringify({ summary, results }, null, 2)}\n`);
 
   if (['test_sealed', 'holdout', 'regression'].includes(splitArg)) {
-    const verdictFilename = splitArg === 'regression' ? 'STANDARD_SEARCH_REGRESSION_REPORT.md' : 'STANDARD_SEARCH_SEALED_VERDICT.md';
+    const verdictFilename = `STANDARD_SEARCH_${splitArg.toUpperCase()}_REPLAY.md`;
     const verdictPath = path.join(__dirname, '..', 'benchmark', verdictFilename);
     const failures = results.filter((r) => !r.pass);
     const splitDesc = splitArg === 'holdout'
-      ? '`holdout` (Fresh Unseen Holdout: 30 reviewed cases: 10 positive paraphrases, 20 negative controls)'
+      ? '`holdout` (30 reviewed cases drawn from the earlier tuning split)'
       : splitArg === 'regression'
       ? '`regression` (Regression Suite: 30 reviewed cases: 10 positive paraphrases, 20 negative controls)'
       : '`test_sealed` (30 reviewed cases: 10 positive paraphrases, 20 negative controls)';
-    const title = splitArg === 'regression' ? '# Standard Search Regression Suite Report' : '# Standard Search Sealed Release Verdict';
+    const title = '# Standard Search Regression Replay';
     const md = `${title}
 
 **Execution Date:** ${summary.finishedAt}  
@@ -223,23 +229,22 @@ async function run() {
 
 ---
 
-## 1. Release Gates Scorecard (Sealed Holdout)
+## 1. Regression Scorecard
 
 | Gate | Target Requirement | Measured Value | Result |
 | :--- | :--- | :--- | :--- |
-| **1. Positive Admission Rate** | $\\ge 0.95$ ($\\ge 95\\%$ strong-match pass) | **${(summary.positiveAdmissionRate * 100).toFixed(1)}%** (${positiveCases.filter((r) => r.pass).length}/${positiveCases.length}) | ${summary.gatesPassed.positiveAdmissionGte95 ? 'PASSED' : '**FAILED**'} |
+| **1. Positive Admission Rate** | $\\ge 0.95$ ($\\ge 95\\%$ accepted relevant source) | **${(summary.positiveAdmissionRate * 100).toFixed(1)}%** (${positiveCases.filter((r) => r.correctAdmission).length}/${positiveCases.length}) | ${summary.gatesPassed.positiveAdmissionGte95 ? 'PASSED' : '**FAILED**'} |
 | **2. Positive Recall@5** | $\\ge 0.95$ ($\\ge 95\\%$ in top-5) | **${(summary.positiveRecallAt5 * 100).toFixed(1)}%** (${positiveCases.filter((r) => r.rank && r.rank <= 5).length}/${positiveCases.length}) | ${summary.gatesPassed.recallAt5Gte95 ? 'PASSED' : '**FAILED**'} |
 | **3. Positive Top-1 Accuracy** | $\\ge 0.90$ ($\\ge 90\\%$ rank 1) | **${(summary.positiveTop1Accuracy * 100).toFixed(1)}%** (${positiveCases.filter((r) => r.rank === 1).length}/${positiveCases.length}) | ${summary.gatesPassed.top1Gte90 ? 'PASSED' : '**FAILED**'} |
 | **4. Negative False-Accept Rate** | $\\le 0.02$ ($\\le 2\\%$ false accepts) | **${(summary.falseAcceptRate * 100).toFixed(1)}%** (${negativeCases.filter((r) => r.strongMatch).length}/${negativeCases.length}) | ${summary.gatesPassed.falseAcceptLte02 ? 'PASSED' : '**FAILED**'} |
 
 ---
 
-## 2. Verdict & Recommendation
+## 2. Regression Verdict
 
-**Verdict:** **${summary.releaseVerdict}**  
-${summary.releaseVerdict === 'APPROVED'
-  ? 'Standard Search satisfies all four release gates on the sealed test set. The model cleanly admits answerable spiritual paraphrases while strictly abstaining from physical tasks, out-of-domain knowledge, and lexical traps.'
-  : 'Standard Search did not meet one or more release gates on the sealed test set. Production promotion must be withheld until all four gates pass.'}
+**Verdict:** **${summary.regressionVerdict}**
+
+Production sign-off requires fresh, independently reviewed queries evaluated on the deployment build and index.
 
 ---
 
@@ -253,7 +258,7 @@ ${Object.entries(categoryStats).map(([cat, s]) => `| \`${cat}\` | ${s.total} | $
 
 ## 4. Failure Ledger
 
-${failures.length === 0 ? 'No failures on the sealed test set (100% pass rate).' : failures.map((f, i) => `### Failure ${i + 1}: \`${f.id}\`
+${failures.length === 0 ? 'All replay cases passed.' : failures.map((f, i) => `### Failure ${i + 1}: \`${f.id}\`
 * **Question:** "${f.question}"
 * **Category:** \`${f.category}\` (shouldAbstain: ${f.shouldAbstain})
 * **Expected:** ${f.shouldAbstain ? 'Abstain (`strongMatch = false`)' : `Strong Match for \`${f.expectedSourceId}\``}
@@ -261,13 +266,13 @@ ${failures.length === 0 ? 'No failures on the sealed test set (100% pass rate).'
 `).join('\n')}
 `;
     fs.writeFileSync(verdictPath, md, 'utf8');
-    console.log(`Generated sealed verdict report: ${verdictPath}`);
+    console.log(`Generated regression replay report: ${verdictPath}`);
   }
 
   process.stdout.write(`${JSON.stringify({ summary, reportPath }, null, 2)}\n`);
 
   if (!summary.gatesPassed.positiveAdmissionGte95 || !summary.gatesPassed.recallAt5Gte95 || !summary.gatesPassed.top1Gte90 || !summary.gatesPassed.falseAcceptLte02) {
-    console.error('Work Package 4 Acceptance Gates NOT met on split:', splitArg);
+    console.error(`Regression targets failed on split ${splitArg}.`);
     process.exitCode = 1;
   }
 }

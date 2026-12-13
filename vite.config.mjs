@@ -1,11 +1,14 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const toolRequire = createRequire(path.resolve(__dirname, 'pg-backup/package.json'));
+const searchApiPrefix = '/api/tools/semantic-qa';
+const localSearchConfigured = existsSync(path.resolve(__dirname, 'semantic-qa/scratch/universal-search.env'));
 
 export default defineConfig({
   plugins: [react()],
@@ -50,6 +53,12 @@ export default defineConfig({
       ],
     },
     proxy: {
+      ...(localSearchConfigured ? {
+        [searchApiPrefix]: {
+          target: 'http://127.0.0.1:8790',
+          rewrite: (requestPath) => `/api${requestPath.slice(searchApiPrefix.length)}`,
+        },
+      } : {}),
       '/api': 'http://127.0.0.1:8787',
     },
   },

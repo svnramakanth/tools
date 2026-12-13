@@ -135,7 +135,7 @@ In 13 cases, the primary unit was successfully retrieved in the candidate pool (
 
 ## 6. Standard Search Release Verification Checkpoint
 
-While Deep Search remains gated, standard semantic search satisfies all production quality criteria:
+The earlier standard semantic search runs recorded these regression results. Production sign-off requires independent passage-level review and latency measurements on the deployment index.
 * **Node 22 Test Suite:** Full passing test suite.
 * **Curated Relevance Benchmark:** 23/23 passing (100% Top-1, 100% Recall@5, 1.0 MRR).
 * **Corpus Q&A Benchmark:** 100/100 passing (100% Recall@1).

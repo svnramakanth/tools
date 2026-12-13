@@ -21,8 +21,10 @@ function applyLocalApiAuth(app, { apiPrefixes = ['/api'], host = '127.0.0.1', to
   }
   if (!token) return { enabled: false };
 
+  const prefixes = apiPrefixes.map((prefix) => prefix.toLowerCase());
   app.use((req, res, next) => {
-    const protectedPath = apiPrefixes.some((prefix) => req.path === prefix || req.path.startsWith(`${prefix}/`));
+    const path = req.path.toLowerCase();
+    const protectedPath = prefixes.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
     if (!protectedPath || req.method === 'OPTIONS') return next();
     if (extractRequestToken(req) === token) return next();
     return res.status(401).json({ ok: false, error: 'Missing or invalid tools auth token' });

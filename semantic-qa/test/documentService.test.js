@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { sha256 } = require('../src/corpusStructure');
 const {
   longestSuffixPrefixOverlap,
   mapDocumentHighlights,
@@ -15,6 +16,18 @@ test('reconstructs an ordered discourse without repeating importer overlap', () 
   assert.equal(longestSuffixPrefixOverlap(document.text.slice(0, 80), overlap), 0);
   assert.equal(document.text, `Opening section. ${overlap} Final section.`);
   assert.equal(document.chunks[1].overlap, overlap.length);
+});
+
+test('verifies offsets and relocates exact source text only when it occurs once', () => {
+  const expectedText = 'Original teaching.';
+  const textHash = sha256(expectedText);
+  const link = { sourceId: 'a', start: 0, end: expectedText.length, textHash };
+  const edited = reconstructDocument([{ sourceId: 'a', answer: `A new opening. ${expectedText}` }]);
+  assert.deepEqual(mapDocumentHighlights(edited, [link]), []);
+  const [highlight] = mapDocumentHighlights(edited, [{ ...link, expectedText }]);
+  assert.equal(edited.text.slice(highlight.start, highlight.end), expectedText);
+  const repeated = reconstructDocument([{ sourceId: 'a', answer: `A new opening. ${expectedText} ${expectedText}` }]);
+  assert.deepEqual(mapDocumentHighlights(repeated, [{ ...link, expectedText }]), []);
 });
 
 test('maps chunk-relative evidence offsets into the reconstructed discourse', () => {

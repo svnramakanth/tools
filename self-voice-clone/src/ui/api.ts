@@ -418,23 +418,23 @@ export async function submitSynthesis(payload: {
 }
 
 export async function getSynthesisPreview(jobId: string) {
-  const response = await apiFetch(`${API_BASE}/synthesis/${jobId}/preview`, { cache: "no-store" });
+  const response = await apiFetch(`${API_BASE}/synthesis/${encodeURIComponent(jobId)}/preview`, { cache: "no-store" });
   return readJson(response);
 }
 
 export async function cancelSynthesis(jobId: string): Promise<SynthesisJobResponse> {
-  const response = await apiFetch(`${API_BASE}/synthesis/${jobId}/cancel`, {
+  const response = await apiFetch(`${API_BASE}/synthesis/${encodeURIComponent(jobId)}/cancel`, {
     method: "POST",
   });
   return readJson<SynthesisJobResponse>(response);
 }
 
 export async function getSynthesisDownloadUrl(jobId: string): Promise<SynthesisDownloadResponse> {
-  const response = await apiFetch(`${API_BASE}/synthesis/${jobId}/download-url`, {
+  const response = await apiFetch(`${API_BASE}/synthesis/${encodeURIComponent(jobId)}/download-url`, {
     method: "POST",
   });
   const payload = await readJson<SynthesisDownloadResponse>(response);
-  payload.url = assetUrl(`/v1/synthesis/${jobId}/file`) as string;
+  payload.url = assetUrl(`/v1/synthesis/${encodeURIComponent(jobId)}/file`) as string;
   return payload;
 }
 
@@ -453,7 +453,7 @@ export async function startSmokeTest(payload: {
 }
 
 export async function getSmokeTestStatus(jobId: string): Promise<SmokeTestStatusResponse> {
-  const response = await apiFetch(`${API_BASE}/synthesis/smoke-test/${jobId}`, { cache: "no-store" });
+  const response = await apiFetch(`${API_BASE}/synthesis/smoke-test/${encodeURIComponent(jobId)}`, { cache: "no-store" });
   const payload = await readJson<SmokeTestStatusResponse>(response);
   payload.results = (payload.results || []).map((item) => {
     const audioUrl = typeof item.audio_url === "string" ? item.audio_url : null;
@@ -466,7 +466,7 @@ export async function getSmokeTestStatus(jobId: string): Promise<SmokeTestStatus
 }
 
 export async function cancelSmokeTest(jobId: string): Promise<SmokeTestStatusResponse> {
-  const response = await apiFetch(`${API_BASE}/synthesis/smoke-test/${jobId}/cancel`, { method: "POST" });
+  const response = await apiFetch(`${API_BASE}/synthesis/smoke-test/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
   return readJson<SmokeTestStatusResponse>(response);
 }
 

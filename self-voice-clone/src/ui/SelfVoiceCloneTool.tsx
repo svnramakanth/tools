@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { navigateTo, toolSegments, useLocation } from "../../../src/ui/navigation.mjs";
 import { configureVoiceCloneRuntime, getVoiceCloneHealth } from "./api";
 import { VoiceCloneNavigationContext } from "./navigation";
 import { Nav } from "./Nav";
@@ -26,15 +27,9 @@ const DEFAULT_RUNTIME: Runtime = {
 
 export default function SelfVoiceCloneTool({ runtime: runtimeProp }: { runtime?: Runtime }) {
   const runtime = useMemo(() => ({ ...DEFAULT_RUNTIME, ...(runtimeProp || {}) }), [runtimeProp]);
-  const [pathname, setPathname] = useState(() => window.location.pathname);
+  const { pathname } = useLocation();
   const [health, setHealth] = useState<"checking" | "ready" | "unavailable">("checking");
   configureVoiceCloneRuntime(runtime);
-
-  useEffect(() => {
-    const onPopState = () => setPathname(window.location.pathname);
-    window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
-  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -44,12 +39,8 @@ export default function SelfVoiceCloneTool({ runtime: runtimeProp }: { runtime?:
     return () => { cancelled = true; };
   }, [runtime]);
 
-  const navigate = (to: string) => {
-    if (window.location.pathname !== to) window.history.pushState({}, "", to);
-    setPathname(to);
-  };
   const homePath = String(runtime.homePath || DEFAULT_RUNTIME.homePath).replace(/\/+$/, "");
-  const section = pathname.slice(homePath.length).replace(/^\/+|\/+$/g, "").split("/")[0];
+  const [section] = toolSegments(pathname, homePath);
   const Page = section === "enrollment"
     ? EnrollmentPage
     : section === "voices"
@@ -59,7 +50,7 @@ export default function SelfVoiceCloneTool({ runtime: runtimeProp }: { runtime?:
         : StartPage;
 
   return (
-    <VoiceCloneNavigationContext.Provider value={{ homePath, navigate }}>
+    <VoiceCloneNavigationContext.Provider value={{ homePath, navigate: navigateTo }}>
       <div className="self-voice-clone-tool">
         <Nav health={health} />
         {health === "unavailable" ? (

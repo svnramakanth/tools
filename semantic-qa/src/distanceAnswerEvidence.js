@@ -1,4 +1,5 @@
 const { lexicalTerms } = require('./distanceEnglishPassages');
+const { isDiscourseSource, matchesSourceType, sourceTypeOf } = require('./sourceScope');
 const { buildLexicalAssociations } = require('./distanceLexicalAssociations');
 const { buildPhraseLinks } = require('./distancePhraseLinks');
 const { orderedPairs } = require('./distanceAliasCatalogue');
@@ -79,13 +80,14 @@ function createEvidenceCorpus(rows, { associations = true, links = true, domainP
     for (const term of new Set([...answer.keys(), ...question.keys(), ...title.keys()])) {
       frequencies.set(term, (frequencies.get(term) || 0) + 1);
     }
+    const sourceType = sourceTypeOf(row.source_id, { source_type: row.source_type });
     documents.set(row.answer_unit_id, {
       sourceId: row.source_id || row.answer_unit_id,
+      sourceType, fromDiscourse: isDiscourseSource(sourceType, row.legacy_aliases),
       sourceGroup: row.source_group || row.source_id || row.answer_unit_id,
       unitKind: row.unit_kind,
       id: row.answer_unit_id, hash: row.answer_hash,
       answer, question, title, questionText: row.question_text, answerText: normalizeEnglish(row.answer_text),
-      sourceText: row.answer_text || '',
       domainAnswer: domainPhrases ? domainConcepts(row.answer_text) : null,
       domainQuestion: domainPhrases ? domainConcepts(row.question_text) : null,
       opening: null,
@@ -102,6 +104,7 @@ function createEvidenceCorpus(rows, { associations = true, links = true, domainP
 async function loadEvidenceCorpus(pool, options) {
   const { rows } = await pool.query(`
     SELECT u.answer_unit_id, u.source_id, r.source_group, u.unit_kind, u.content_hash AS answer_hash,
+           r.metadata->>'source_type' AS source_type, r.metadata->'legacy_aliases' AS legacy_aliases,
            u.unit_text AS answer_text, u.associated_question AS question_text,
            ${vectorSql('u.unit_text')} AS answer_vector,
            ${vectorSql('u.associated_question')} AS question_vector,
@@ -329,11 +332,12 @@ function linkedQuestionEvidence(neighbors, query) {
   return [coverage, window];
 }
 
-function retrieveAnswerEvidence(corpus, queries) {
+function retrieveAnswerEvidence(corpus, queries, sourceType = 'all') {
   const answers = [];
   const questions = [];
   const hits = new Map();
   for (const [id, document] of corpus.documents) {
+    if (!matchesSourceType(sourceType, document)) continue;
     let bestAnswer = 0;
     let bestQuestion = 0;
     for (const [variant, query] of queries.entries()) {

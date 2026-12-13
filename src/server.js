@@ -69,6 +69,7 @@ registerSemanticQaRoutes(app, { basePath: semanticQaManifest.apiBasePath });
 registerGptRoutes(app, { basePath: gptManifest.apiBasePath });
 registerTranscriberRoutes(app, { basePath: transcriberManifest.apiBasePath });
 registerSelfVoiceCloneProxy(app, { basePath: selfVoiceCloneManifest.apiBasePath });
+app.use('/api', (_req, res) => res.status(404).json({ ok: false, error: 'API endpoint not found.' }));
 
 app.use(express.static(PUBLIC_DIR));
 

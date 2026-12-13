@@ -11,6 +11,11 @@ let initialized = false;
 const termToCanonicalMap = new Map();
 const canonicalToVariantsMap = new Map();
 
+function foldDiacritics(str) {
+  if (!str || typeof str !== 'string') return '';
+  return str.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
 // Core spiritual canonical roots and known spelling variations (including IAST diacritics)
 const CORE_CANONICAL_CLUSTERS = [
   { canonical: 'gayatri', variants: ['gayatri', 'gayathri', 'gayathry', 'gayatriva', 'gayatree', 'gāyatrī', 'gāyatri'] },
@@ -250,6 +255,7 @@ function findMultiWordSpiritualTerms(text) {
 }
 
 module.exports = {
+  foldDiacritics,
   cleanToken,
   initSpiritualEquivalents,
   getCanonicalSpiritualTerm,

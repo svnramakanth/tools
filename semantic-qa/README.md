@@ -42,33 +42,31 @@ Verbatim Selection returns exact accepted source spans. Deep Search can discard 
 
 ### Retrieval contract upgrade
 
-The current retrieval contract is `answer-unit-v7`. Passage boundaries, Unicode tokenization, and typed discovery pairing changed, so existing v5/v6 indexes require a **full rebuild** from their original source. Incremental sync refuses these older contracts. Use the configured source and index connections in the UI's full rebuild action; the previous index stays active until staging is promoted atomically. GPT can continue reading the older contracts during this upgrade.
+The current retrieval contract is `answer-unit-v8`. Q&A with explicit speaker markers uses the role parser, and only a verified question-to-reply pairing can certify an exact answer. Both search engines require a **full rebuild** from the original source when upgrading a populated older index. Start the rebuild with the configured source and index connections. PostgreSQL checks the staging counts before replacing the live tables in one transaction.
 
 Titles and general context remain discovery signals. Only an exact `paired_question` discovery attached to the retrieved passage's answer unit can receive exact-answer priority. Deep Search reports the distinct answer passages collected by its bounded candidate queries, including discovery, separately from the candidates retained for ranking. This count is not the number of internal HNSW nodes visited and does not imply that every passage was read or verified by a model.
 
 For the local Universal database preset, run `npm run preflight:universal:v5` before `npm run rebuild:universal:v5`. These legacy script names build the current contract. Verify the connections in `scripts/universalV5Config.js` before using this preset. After rebuilding, run the corpus evaluation scripts against the same active index.
 
-### Production Release Verification & Benchmark Gates
+### Release verification
 
-The retrieval engine has passed strict release gating on an isolated evaluation index (`universal_qa_v3_candidate`):
+The historical Standard Search run recorded 10 of 10 positive queries at rank one and zero false accepts on 20 negative queries. The 30-case `holdout` reuses the earlier tuning queries. Run it as regression coverage. Production sign-off needs fresh reviewed queries and latency measurements against the deployment build and index.
 
-| Release Gate | Measured Result | Production Target | Status |
-| :--- | :---: | :---: | :---: |
-| **Positive Admission Rate** | **100.0%** (10/10) | $\ge 95\%$ | **PASSED** |
-| **Positive Recall@5** | **100.0%** (10/10) | $\ge 95\%$ | **PASSED** |
-| **Positive Top-1 Accuracy** | **100.0%** (10/10) | $\ge 90\%$ | **PASSED** |
-| **Negative False-Accept Rate** | **0.0%** (0/20) | $\le 2\%$ | **PASSED** |
-| **Mean Reciprocal Rank (MRR)** | **1.000** | — | **PASSED** |
-| **Corpus Q&A Replay (419 cases)** | **100% Recall@5, 99.52% Recall@1** | $\ge 95\%$ | **PASSED** |
-| **Unit & Integration Suite** | **260 passed, 0 failed, 1 skipped** | 100% passing | **PASSED** |
-| **Standard Search Release Verdict** | **APPROVED / PRODUCTION-READY** | All 4 gates | **PASSED** |
-| **Deep Search Release Verdict** | **BLOCKED FOR GA (Gated Preview Only)** | Truthful reporting | **GATED** |
+- [Historical Standard Search results](./benchmark/STANDARD_SEARCH_SEALED_VERDICT.md)
+- [Review audit ledger](./benchmark/HELD_OUT_REVIEW_AUDIT_LEDGER.md)
+- [Deep Search quality report](./benchmark/DEEP_SEARCH_QUALITY_RUN_REPORT.md)
 
-Detailed reports and review audit ledgers:
-- **Sealed Release Verdict:** [STANDARD_SEARCH_SEALED_VERDICT.md](./benchmark/STANDARD_SEARCH_SEALED_VERDICT.md)
-- **Reviewer Audit Ledger:** [HELD_OUT_REVIEW_AUDIT_LEDGER.md](./benchmark/HELD_OUT_REVIEW_AUDIT_LEDGER.md)
-- **Deep Search Quality Report:** [DEEP_SEARCH_QUALITY_RUN_REPORT.md](./benchmark/DEEP_SEARCH_QUALITY_RUN_REPORT.md)
-- **Team Handoff Guide:** [SEMANTIC_SEARCH_TEAM_HANDOFF.md](./SEMANTIC_SEARCH_TEAM_HANDOFF.md)
+Run `node semantic-qa/benchmark/evaluatePassageSearch.js` against the restored website index for a separate passage-level smoke test. It checks labelled English, Malayalam, and Telugu passages, verifies reader highlights, and records latency and results for three negative controls. Set `SEMANTIC_QA_PASSAGE_API` if the API is served at a different base URL.
+
+### Public search deployment
+
+1. Use the standalone Search Engine process behind your HTTPS reverse proxy. Set `SEMANTIC_QA_PUBLIC_INDEX_URL` to the promoted PostgreSQL index using a read-only role and verified TLS for remote connections. Keep the credential in server-side configuration.
+2. Set `NODE_ENV=production`. The server supplies index and Ollama connections. Public mode exposes search and source reading and disables setup, sync, and Deep Search. The optional `SEMANTIC_QA_PUBLIC_OLLAMA_URL` defaults to the local Ollama service.
+3. Build with `npm run build:semantic-qa` and start with `npm run start:semantic-qa`. Verify `GET /api/capabilities` returns `serverIndex: true` and `deepSearchEnabled: false`. Confirm `POST /api/sync` returns HTTP 404.
+4. Smoke-test both search modes against the deployment index with an exact paired question, an exact quotation, a Q&A-only request, a discourse-only request, and a no-answer question. Open the cited source and check the highlight.
+5. Run the historical semantic regression with `node semantic-qa/scripts/evaluateHeldOutBenchmark.js` and the Distance Search title smoke test with `node semantic-qa/benchmark/evaluateDistanceSearch.js`. Set `SEMANTIC_QA_EVAL_PG_*` and `SEMANTIC_QA_EVAL_API` for the intended index and API. The Distance Search benchmark uses the shipped profile by default and reports fallbacks. Set `SEMANTIC_QA_DISTANCE_PROFILE=classic` to measure classic retrieval.
+
+Trusted local operation retains the Setup, Index, and Settings screens. Deep Search is disabled by default in production. Set `SEMANTIC_QA_DEEP_SEARCH_ENABLED=1` in a private preview instance where the public index setting is absent.
 
 ## Prerequisites
 
@@ -284,6 +282,12 @@ npm --prefix ./semantic-qa run rebuild:universal:v5
 ```
 
 After v5 is active, Incremental sync rebuilds every answer unit, citable passage, discovery passage, and alias for a changed document while retaining embeddings for unchanged documents. Historical citation aliases are carried forward, including aliases produced by older chunk boundaries. No document has a passage-count cutoff; long discourses are indexed completely.
+
+### Local restored website snapshot
+
+For the local December 3 restore on port 5434, run `node semantic-qa/scripts/prepareRestoredCorpus.js` from the tools root after refreshing the restored content. It prepares `semantic_source.corpus_documents` and the dedicated local connections. The projection includes searchable drafts, retains legacy citation aliases for matching records, and uses the restored publication flags as metadata.
+
+The local launcher uses the generated snapshot configuration. Open the [Index tab](http://127.0.0.1:8790/?tab=index) to see current and completed runs. Use **Full rebuild** for the initial snapshot and **Incremental sync** after a later projection refresh. During the initial rebuild the launcher can serve the previous local index until the new one commits.
 
 ## Run the Tool
 

@@ -1,5 +1,6 @@
 const { getCanonicalSpiritualTerm } = require('./spiritualEquivalents');
 const { createDistanceCorpusCache } = require('./distanceCorpusCache');
+const { isDiscourseSource, matchesSourceType, sourceTypeOf, sourceTypePredicate } = require('./sourceScope');
 
 const FRAME = new Set(`accord act also anchor answer ask author base belief can
   case caus chang claim come compar concept condit consider contrast correct could
@@ -55,7 +56,7 @@ const wordVectorSql = column => `to_tsvector('english'::regconfig,
   regexp_replace(regexp_replace(normalize(${column}, NFKD), U&'[\\0300-\\036F]', '', 'g'), '[^a-zA-Z0-9''-]+', ' ', 'g'))::text`;
 
 const legacyIndex = createDistanceCorpusCache(pool => buildIndex(pool, false));
-const groundedIndex = createDistanceCorpusCache(pool => buildIndex(pool, true));
+const groundedIndex = createDistanceCorpusCache(pool => buildIndex(pool, true), { name: 'passages' });
 
 function fold(term) {
   return term.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
@@ -89,7 +90,9 @@ async function buildIndex(pool, grounded) {
     ? "regexp_replace(u.unit_text, '([.!?]+)[[:space:]]+', '\\1 distsentenceboundaryx ', 'g')"
     : 'u.unit_text';
   const { rows } = await pool.query(`
-    SELECT u.answer_unit_id, u.content_hash, r.content_hash AS record_hash,
+    SELECT u.answer_unit_id, u.source_id, r.metadata->>'source_type' AS source_type,
+           r.metadata->'legacy_aliases' AS legacy_aliases,
+           u.content_hash, r.content_hash AS record_hash,
            length(u.unit_text) AS document_length,
            ${wordVectorSql(passageText)} AS passage_terms,
            ${wordVectorSql('u.associated_question')} AS question_terms
@@ -115,7 +118,9 @@ async function buildIndex(pool, grounded) {
       const context = question.get(term) || [];
       postings.get(term).push(document, body.length, context.length, ...body, ...context);
     }
+    const sourceType = sourceTypeOf(row.source_id, { source_type: row.source_type });
     return { id: row.answer_unit_id, hash: row.content_hash, recordHash: row.record_hash, sentenceBoundaries,
+      sourceType, fromDiscourse: isDiscourseSource(sourceType, row.legacy_aliases),
       lengthFactor: 0.65 + 0.55 * Math.sqrt(row.document_length / average) };
   });
   for (const [term, entries] of postings) {
@@ -190,7 +195,7 @@ function nearWeight(hits, possible, width = 32, boundaries = []) {
   return best / possible;
 }
 
-function retrieve(index, queryTerms, natural, limit, relation, grounded) {
+function retrieve(index, queryTerms, natural, limit, relation, grounded, sourceType) {
   const { documents, postings } = index;
   const terms = [...queryTerms.keys()].flatMap(term => {
     const hits = postings.get(term);
@@ -208,6 +213,10 @@ function retrieve(index, queryTerms, natural, limit, relation, grounded) {
       const id = entries[offset++];
       const bodyLength = entries[offset++];
       const questionLength = entries[offset++];
+      if (!matchesSourceType(sourceType, documents[id])) {
+        offset += bodyLength + questionLength;
+        continue;
+      }
       let candidate = candidates.get(id);
       if (!candidate) candidates.set(id, candidate = { id, weight: 0, hits: 0, passage: [], question: [], bm25: 0, roleA: 0, roleB: 0 });
       candidate.hits++;
@@ -310,13 +319,13 @@ async function prepareEnglishPassageSearch(pool, original, repaired, { grounded 
     natural: grounded || isAnchoredPassageQuestion(original), grounded };
 }
 
-async function retrieveEnglishPassageCandidates(pool, original, repaired, limit = 90, prepared) {
+async function retrieveEnglishPassageCandidates(pool, original, repaired, limit = 90, prepared, sourceType = 'all') {
   const search = prepared || await prepareEnglishPassageSearch(pool, original, repaired);
   if (!search) return [];
   const { index, variants, relation, natural, grounded } = search;
   const matches = new Map();
   for (const [indexInQuery, row] of variants.entries()) {
-    for (const hit of retrieve(index, lexicalTerms(row.vector), natural, limit, relation, grounded)) {
+    for (const hit of retrieve(index, lexicalTerms(row.vector), natural, limit, relation, grounded, sourceType)) {
       if (indexInQuery > 0) hit.strength *= 0.90;
       if (hit.strength > (matches.get(hit.id)?.strength || 0)) matches.set(hit.id, hit);
     }
@@ -331,6 +340,7 @@ async function retrieveEnglishPassageCandidates(pool, original, repaired, limit 
            u.content_hash AS matched_answer_unit_hash
     FROM semantic_qa.answer_units u JOIN semantic_qa.records r USING(source_id)
     WHERE u.answer_unit_id=ANY($1::text[]) AND u.language='ENG' AND u.context_complete
+      AND ${sourceTypePredicate('r', sourceType)}
       AND coalesce(lower(r.metadata->>'ambiguous'),'false')<>'true'
       AND CASE WHEN coalesce(r.metadata->>'answer_unit_count','') ~ '^[0-9]+$'
         THEN (r.metadata->>'answer_unit_count')::numeric>0 ELSE true END
@@ -367,4 +377,5 @@ function addEnglishPassageCandidates(baseline, passages, weight) {
 }
 
 module.exports = { retrieveEnglishPassageCandidates, addEnglishPassageCandidates, prepareEnglishPassageSearch,
+  prepareGroundedPassageIndex: groundedIndex.get,
   clearEnglishPassageCache, isAnchoredPassageQuestion, lexicalTerms, nearWeight, relationParts, cleanQuery };

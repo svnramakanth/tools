@@ -201,3 +201,12 @@ test('evidence pooling uses distinct sources only', () => {
   ], 15);
   assert.deepEqual(selected.map((item) => item.sourceId), ['a', 'b']);
 });
+
+test('the accepted source leads the summary when it has verified evidence', () => {
+  const related = { sourceId: 'related', text: 'A related discussion.', semanticSimilarity: 0.8, passageRelevance: 0.9 };
+  const accepted = { sourceId: 'accepted', text: 'The reply to the question.', semanticSimilarity: 0.65, passageRelevance: 0.7 };
+  assert.equal(selectGroundedEvidence([related, accepted], 2, 'What can I do?', 'accepted')[0].sourceId, 'accepted');
+  const incomplete = { ...accepted, contextComplete: false };
+  assert.equal(selectGroundedEvidence([related, incomplete], 2, 'What can I do?', 'accepted')[0].sourceId, 'related');
+  assert.equal(selectGroundedEvidence([related, accepted], 2, 'Find "related discussion"', 'accepted')[0].sourceId, 'related');
+});

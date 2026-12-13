@@ -9,7 +9,7 @@
 
 ## 1. Executive Summary & Review Rationale
 
-Following the architect's review of the release candidate packet, this audit ledger records individual passage reviews, ranking calibrations, and ground truth alignments across development, regression, and unseen holdout splits.
+This ledger records reviews of source passages, ranking calibration, and expected results for the development and regression splits.
 
 ### Architectural Invariants Preserved
 1. **Zero Negative False Accepts:** Across all 91 negative controls (including 25 lexical traps, 25 physical tasks/recipes, 20 general knowledge out-of-domain queries, 15 unanswered questions, and 6 transliterated negatives), the false accept rate remains strictly **0.0%**.
@@ -78,7 +78,7 @@ During the prior stabilization pass, cases `pos-42`, `pos-44`, `pos-46`, `pos-47
 
 ## 3. Review of Holdout Split Cases (`held_out_150_v2_holdout.json`)
 
-To provide an unseen evaluation set for final sign-off, the 30 cases in `tune` (10 positive paraphrases `pos-31` to `pos-40`, and 20 negative controls) were independently audited against the candidate corpus:
+The 30 cases in `tune` (10 positive paraphrases `pos-31` to `pos-40`, and 20 negative controls) were reviewed against the candidate corpus. The `holdout` file reuses these prompts for regression coverage.
 
 | Case ID | Query Subject | Draft Label (v1) | Defect in Draft Label | Authoritative Corpus Match | Verification Excerpt |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -93,5 +93,5 @@ To provide an unseen evaluation set for final sign-off, the 30 cases in `tune` (
 
 * `held_out_150_v2_queries.json`: Complete 150-case benchmark with reviewed target groups and audit notes.
 * `held_out_150_v2_regression.json`: Dedicated 30-case regression suite preserving previously exposed cases.
-* `held_out_150_v2_holdout.json`: Clean 30-case unseen holdout suite (10 positive paraphrases, 20 negative controls) used for formal sign-off.
+* `held_out_150_v2_holdout.json` replays 30 earlier tuning cases (10 positive paraphrases and 20 negative controls).
 * `held_out_150_v2_train.json`: 90-case training split (39 positive, 51 negative).

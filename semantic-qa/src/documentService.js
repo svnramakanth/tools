@@ -1,3 +1,5 @@
+const { sha256 } = require('./corpusStructure');
+
 function sourceOrderValue(record) {
   const metadataOrder = Number(record?.metadata?.chunk_index);
   if (Number.isFinite(metadataOrder)) return metadataOrder;
@@ -52,9 +54,19 @@ function mapDocumentHighlights(document, highlights) {
   const chunks = new Map(document.chunks.map((chunk) => [String(chunk.sourceId), chunk]));
   return (Array.isArray(highlights) ? highlights : []).flatMap((highlight, index) => {
     const chunk = chunks.get(String(highlight.sourceId));
-    const start = Number(highlight.start);
-    const end = Number(highlight.end);
-    if (!chunk || !Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > chunk.answerLength) return [];
+    let start = Number(highlight.start);
+    let end = Number(highlight.end);
+    if (!chunk || !Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start) return [];
+    const sourceText = document.text.slice(chunk.start, chunk.end);
+    const expectedText = String(highlight.expectedText || '');
+    const expectedHash = highlight.textHash || (expectedText && sha256(expectedText));
+    if (expectedHash && (end > sourceText.length || sha256(sourceText.slice(start, end)) !== expectedHash)) {
+      if (!expectedText || sha256(expectedText) !== expectedHash) return [];
+      start = sourceText.indexOf(expectedText);
+      if (start < 0 || sourceText.indexOf(expectedText, start + 1) >= 0) return [];
+      end = start + expectedText.length;
+    }
+    if (end > sourceText.length) return [];
     return [{
       start: chunk.start + start,
       end: chunk.start + end,

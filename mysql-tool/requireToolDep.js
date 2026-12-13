@@ -12,4 +12,12 @@ function requireToolDep(name) {
   }
 }
 
-module.exports = { requireToolDep };
+function resolveToolDep(name) {
+  try {
+    return localRequire.resolve(name);
+  } catch {
+    return sharedRequire.resolve(name);
+  }
+}
+
+module.exports = { requireToolDep, resolveToolDep };

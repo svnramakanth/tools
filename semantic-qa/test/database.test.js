@@ -1,10 +1,22 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { buildTextPhraseQueries, commitIncremental, connectionToPoolConfig, preserveLegacyAliases, searchAllPassages, searchPassages, searchRecords, searchTextRecords } = require('../src/database');
+const { buildTextPhraseQueries, commitIncremental, commitRebuild, connectionToPoolConfig, insertStageDiscoveryPassages, preserveLegacyAliases, searchAllPassages, searchPassages, searchRecords, searchTextRecords } = require('../src/database');
 
 function compactSql(sql) {
   return String(sql).replace(/\s+/g, ' ').trim();
 }
+
+test('rebuild promotion rolls back before replacing the active tables if staging is incomplete', async () => {
+  const statements = [];
+  const client = { async query(sql) {
+    statements.push(compactSql(sql));
+    return { rows: [{ staged: '0', seen: '5' }] };
+  } };
+  await assert.rejects(commitRebuild(client, { names: { stage: 'records_stage', seen: 'records_seen' }, total: 5 }), /staged index/u);
+  assert.equal(statements[0], 'BEGIN');
+  assert.equal(statements.at(-1), 'ROLLBACK');
+  assert.equal(statements.length, 3);
+});
 
 test('prefer SSL does not force TLS for loopback PostgreSQL', () => {
   assert.equal(connectionToPoolConfig({ host: '127.0.0.1', user: 'postgres', database: 'postgres', sslMode: 'prefer' }).ssl, false);
@@ -37,7 +49,24 @@ test('incremental commit reconciles deleted source IDs inside one transaction', 
   assert.equal(statements[0], 'BEGIN');
   assert.ok(statements.some((sql) => sql.includes('DELETE FROM semantic_qa.records') && sql.includes('NOT EXISTS')));
   assert.ok(statements.some((sql) => sql.includes('embedding_model_digest')));
+  assert.ok(statements.some((sql) => sql.includes('INSERT INTO semantic_qa.discovery_passages (source_id, discovery_index, answer_unit_id, discovery_kind, discovery_text, embedding) SELECT source_id, discovery_index, answer_unit_id, discovery_kind, discovery_text, embedding')));
   assert.equal(statements.at(-1), 'COMMIT');
+});
+
+test('staging discovery vectors retains exact answer-unit links and separates titles from paired questions', async () => {
+  const client = {
+    async query(sql, params) {
+      assert.match(compactSql(sql), /\(source_id, discovery_index, answer_unit_id, discovery_kind, discovery_text, embedding\)/);
+      assert.deepEqual(params, [
+        'qa:1', 0, null, 'title', 'Transmigration', '[1,0]',
+        'qa:1', 1, 'qa:1:answer:1', 'paired_question', 'What is transmigration?', '[0,1]',
+      ]);
+    },
+  };
+  await insertStageDiscoveryPassages(client, 'discovery_stage_rebuild', [
+    { sourceId: 'qa:1', discoveryIndex: 0, kind: 'title', text: 'Transmigration', embedding: [1, 0] },
+    { sourceId: 'qa:1', discoveryIndex: 1, answerUnitId: 'qa:1:answer:1', kind: 'paired_question', text: 'What is transmigration?', embedding: [0, 1] },
+  ]);
 });
 
 test('full rebuild carries forward prior v5 aliases and orphaned v4 chunk locators', async () => {
@@ -202,6 +231,7 @@ test('passage search compares the query against answer passages and joins source
       if (statement.includes('JOIN semantic_qa.passages p')) {
         return { rows: [{ sourceId: 'answer:1', passageIndex: 2, passageText: 'Relevant answer.', similarity: 0.73 }] };
       }
+      if (statement.includes('r.source_id = ANY')) return { rows: [{ sourceId: 'answer:1', answer: 'The complete source.' }] };
       return { rows: [] };
     },
   };
@@ -209,31 +239,126 @@ test('passage search compares the query against answer passages and joins source
   const searchCall = calls.find((call) => call.statement.includes('JOIN semantic_qa.passages p'));
   assert.match(searchCall.statement, /FROM semantic_qa\.passages/);
   assert.match(searchCall.statement, /PARTITION BY source_id/);
-  assert.match(searchCall.statement, /JOIN semantic_qa\.records r/);
-  assert.deepEqual(searchCall.params, ['[0.2,0.8]', 'meaning OR light', 60, 240]);
+  assert.doesNotMatch(searchCall.statement, /r\.answer/);
+  assert.deepEqual(calls.find(call => call.statement.includes('r.source_id = ANY')).params, [['answer:1']]);
+  assert.deepEqual(searchCall.params, ['[0.2,0.8]', 'meaning OR light', 60, 240, [], '%%']);
   assert.equal(result.unit, 'answer_passage');
   assert.equal(result.rows[0].sourceId, 'answer:1');
   assert.equal(calls.at(-1).statement, 'COMMIT');
 });
 
-test('deep semantic retrieval scores the complete passage corpus but bounds returned rows', async () => {
+test('passage search can use a normalized text index without treating quoted wildcard characters as patterns', async () => {
+  const client = { async query(sql, params = []) {
+    if (sql.includes('literal AS MATERIALIZED')) {
+      assert.match(sql, /LIKE \$6/);
+      assert.match(sql, /strpos\(/);
+      assert.deepEqual(params.slice(-2), [['light_100%', 'in me'], '%light\\_100\\%%']);
+    }
+    return { rows: [] };
+  } };
+  await searchPassages(client, {}, [1, 0], 'light', 35, 'Find "light_100%" and "in me"');
+});
+
+test('deep semantic retrieval reports bounded unique candidates and applies source scope before limits', async () => {
   const calls = [];
   const client = {
     async query(sql, params = []) {
       const statement = compactSql(sql);
       calls.push({ statement, params });
-      return { rows: [{ sourceId: 'answer:1', passageText: 'Mula Maya is the original cause.', scannedPassages: 19777 }] };
+      if (statement.includes('SELECT extversion FROM pg_extension')) return { rows: [{ extversion: '0.8.0' }] };
+      if (statement.includes('r.source_id = ANY')) return { rows: [{ sourceId: 'answer:1' }, { sourceId: 'answer:2' }] };
+      if (!statement.includes('dense_raw AS MATERIALIZED')) return { rows: [] };
+      return { rows: [
+        { sourceId: 'answer:1', passageIndex: 0, passageText: 'Mula Maya is the original cause.', similarity: 0.72 },
+        { sourceId: 'answer:2', passageIndex: 0, passageText: 'An unrelated alternative.', similarity: 0.1 },
+      ] };
     },
   };
-  const result = await searchAllPassages(client, { id: 'default' }, [0.2, 0.8], 'mula OR maya', 0.31, 180);
-  const search = calls[0];
-  assert.match(search.statement, /all_scored AS MATERIALIZED/);
-  assert.match(search.statement, /FROM semantic_qa\.passages/);
-  assert.match(search.statement, /LIMIT \$4/);
-  assert.deepEqual(search.params, ['[0.2,0.8]', 'mula OR maya', 0.31, 180]);
-  assert.equal(result.exhaustive, true);
-  assert.equal(result.scannedPassages, 19777);
-  assert.equal(result.rows[0].scannedPassages, undefined);
+  const result = await searchAllPassages(client, { id: 'default' }, [0.2, 0.8], "'mula' & 'maya'", 0.31, 180, 'Mula Maya', 'qa');
+  const search = calls.find((call) => call.statement.includes('dense_raw AS MATERIALIZED'));
+  assert.match(search.statement, /THEN to_tsquery\('simple'::regconfig, \$2\)/);
+  assert.match(search.statement, /scope_record\.source_id = p\.source_id.*= 'qa'.*LIMIT \$4/);
+  assert.deepEqual(search.params, ['[0.2,0.8]', "'mula' & 'maya'", 180, 720, [], '%%']);
+  assert.equal(result.exhaustive, false);
+  assert.equal(result.scannedPassages, 2);
+  assert.equal(result.retainedCandidateCount, 1);
+  assert.deepEqual(result.rows.map((row) => row.sourceId), ['answer:1']);
+});
+
+test('discovery retains the exact paired unit when non-paired hits nominate the same passage', async () => {
+  const client = { async query(sql) {
+    if (sql.includes('SELECT extversion FROM pg_extension')) return { rows: [{ extversion: '0.8.0' }] };
+    if (sql.includes('to_regclass')) return { rows: [{ exists: true }] };
+    if (sql.includes('r.source_id = ANY')) return { rows: [{ sourceId: 'q' }] };
+    if (sql.includes('d.discovery_kind')) {
+      assert.match(sql, /d\.discovery_kind = 'paired_question'/);
+      assert.match(sql, /AND md5\(/);
+      assert.match(sql, /AND btrim\(lower\(btrim\(regexp_replace\(normalize\(d\.discovery_text/);
+      assert.match(sql, /candidate\.answer_unit_id = s\.answer_unit_id/);
+      assert.match(sql, /AS "discoveryAnswerUnitId"/);
+      return { rows: [
+        { sourceId: 'q', passageIndex: 0, discoveryExact: true, discoveryAnswerUnitId: 'paired', discoverySimilarity: 0.88 },
+        { sourceId: 'q', passageIndex: 0, discoveryExact: false, discoverySimilarity: 0.91 },
+      ] };
+    }
+    return { rows: sql.includes('dense_raw AS MATERIALIZED') ? [{ sourceId: 'q', passageIndex: 0, answerUnitId: 'paired' }] : [] };
+  } };
+  const result = await searchPassages(client, { retrievalSchemaVersion: 'answer-unit-v8' }, [1, 0], 'devotion', 5);
+  assert.equal(result.rows.length, 1);
+  assert.equal(result.rows[0].discoveryExact, true);
+  assert.equal(result.rows[0].discoveryAnswerUnitId, 'paired');
+});
+
+test('parallel discovery imports the answer search snapshot before reading candidates', { timeout: 1000 }, async () => {
+  const satelliteCalls = [];
+  let finishAnswer;
+  const answerReady = new Promise(resolve => { finishAnswer = resolve; });
+  const answer = { async query(sql) {
+    if (sql.includes('pg_export_snapshot')) return { rows: [{ snapshot: '00000004-0000001B-1' }] };
+    if (sql.includes('dense_raw AS MATERIALIZED')) {
+      await answerReady;
+      return { rows: [{ sourceId: 'q', passageIndex: 0, answerUnitId: 'paired' }] };
+    }
+    if (sql.includes('r.source_id = ANY')) return { rows: [{ sourceId: 'q', answer: 'Exact stored reply.' }] };
+    if (sql.includes('d.discovery_kind')) assert.fail('Expected the discovery channel to use the parallel client');
+    return { rows: [] };
+  } };
+  const satellite = { async query(sql) {
+    satelliteCalls.push(compactSql(sql));
+    if (sql.includes('to_regclass')) return { rows: [{ exists: true }] };
+    if (sql.includes('d.discovery_kind')) {
+      finishAnswer();
+      return { rows: [{ sourceId: 'q', passageIndex: 0, discoveryExact: true, discoveryAnswerUnitId: 'paired' }] };
+    }
+    return { rows: [] };
+  } };
+  const result = await searchPassages(answer, { retrievalSchemaVersion: 'answer-unit-v8' },
+    [1, 0], 'devotion', 5, 'devotion', 'all', satellite);
+  assert.deepEqual(satelliteCalls.slice(0, 2), [
+    'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY', "SET TRANSACTION SNAPSHOT '00000004-0000001B-1'",
+  ]);
+  assert.equal(satelliteCalls.at(-1), 'COMMIT');
+  assert.equal(result.rows[0].discoveryAnswerUnitId, 'paired');
+  assert.equal(result.rows[0].answer, 'Exact stored reply.');
+});
+
+test('failed parallel snapshot import falls back to discovery on the answer connection', async () => {
+  const calls = [];
+  const answer = { async query(sql) {
+    if (sql.includes('pg_export_snapshot')) return { rows: [{ snapshot: '00000004-0000001B-1' }] };
+    if (sql.includes('to_regclass')) return { rows: [{ exists: true }] };
+    if (sql.includes('dense_raw AS MATERIALIZED')) calls.push('answer');
+    if (sql.includes('d.discovery_kind')) calls.push('discovery');
+    if (sql === 'COMMIT') calls.push('commit');
+    return { rows: [] };
+  } };
+  const satellite = { async query(sql) {
+    if (sql.startsWith('SET TRANSACTION SNAPSHOT')) throw new Error('Cannot import snapshot');
+    if (sql === 'ROLLBACK') calls.push('parallel rollback');
+    return { rows: [] };
+  } };
+  await searchPassages(answer, { retrievalSchemaVersion: 'answer-unit-v8' }, [1, 0], 'devotion', 5, 'devotion', 'all', satellite);
+  assert.deepEqual(calls, ['answer', 'parallel rollback', 'discovery', 'commit']);
 });
 
 test('conventional text search fuses exact, full-text, and trigram passage channels', async () => {

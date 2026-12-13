@@ -1,8 +1,9 @@
 // English lexical retrieval only: PostgreSQL stemming and corpus frequencies.
 // No embeddings, language model, external service or MySQL connection.
 const { createDistanceCorpusCache } = require('./distanceCorpusCache');
+const { isDiscourseSource, matchesSourceType, sourceTypeOf, sourceTypePredicate } = require('./sourceScope');
 let lexicon=null,lexiconPromise=null,expiresAt=0;
-const corpusIndex = createDistanceCorpusCache(buildCorpusIndex);
+const corpusIndex = createDistanceCorpusCache(buildCorpusIndex, { name: 'bodies' });
 const STOP=new Set('according address addresses argument arguments ask asks asked based clarification clarify compare compared describe describes description distinguish distinguishes explain explains explanation explanations give gives given how meaning meanings please point points question questions say says said show shows shown spiritual spirituality swami swamiji teaching teachings tell tells this what whether which why'.split(' '));
 for(const word of 'also account accounts clarify clarified comparing comparison contrast contrasts contrasted contrasting correlate correlates correlation defend defends despite differ differs difference differences distinguish distinguished distinguishing emphasize emphasizes emphasizing english instead interpret interpretation interpretations interpretative prioritize prioritizes priority rather reason reasons reconcile reconciles reconciled reconciling reconciliation recommend recommends recommendation recommendations regarding relate related relates relation relationship understand understanding understood whereas'.split(' '))STOP.add(word);
 async function ensureEnglishBodyIndex(client){
@@ -77,7 +78,7 @@ function matchesQuestionReference(reference, candidateTitle, normalize) {
   return Boolean(title && title.kind === reference.kind && title.number === reference.number
     && normalize(title.name) === normalize(reference.name));
 }
-async function retrieveEnglishBodyCandidatesSql(pool,query,{limit=60}={}){
+async function retrieveEnglishBodyCandidatesSql(pool,query,{limit=60,sourceType='all'}={}){
   const inventory=await getLexicon(pool);
   const substantive=String(query||'').match(/[\p{L}\p{M}\p{N}]+/gu)?.filter(w=>!STOP.has(w.toLowerCase())).join(' ')||'';
   const parsed=await pool.query(`SELECT tsvector_to_array(to_tsvector('english'::regconfig,$1)) AS terms`,[substantive]);
@@ -105,6 +106,7 @@ async function retrieveEnglishBodyCandidatesSql(pool,query,{limit=60}={}){
       FROM hits h JOIN semantic_qa.answer_units u USING(answer_unit_id)
       JOIN semantic_qa.records r USING(source_id)
       WHERE u.language='ENG' AND u.context_complete=true
+        AND ${sourceTypePredicate('r', sourceType)}
         AND coalesce(lower(r.metadata->>'ambiguous'),'false')<>'true'
         AND CASE WHEN coalesce(r.metadata->>'answer_unit_count','') ~ '^[0-9]+$'
           THEN (r.metadata->>'answer_unit_count')::numeric>0 ELSE true END
@@ -149,7 +151,9 @@ function loadCorpusTerms(pool, stored) {
   const titleTerms = stored ? 'r.distance_english_title_frequencies'
     : frequencySql("to_tsvector('english'::regconfig,r.question)");
   return pool.query(`
-    SELECT u.answer_unit_id, u.content_hash, r.content_hash AS record_hash, length(u.unit_text) AS document_length,
+    SELECT u.answer_unit_id, u.source_id, r.metadata->>'source_type' AS source_type,
+           r.metadata->'legacy_aliases' AS legacy_aliases,
+           u.content_hash, r.content_hash AS record_hash, length(u.unit_text) AS document_length,
            ${bodyTerms} AS terms,
            CASE WHEN NOT EXISTS (
              SELECT 1 FROM semantic_qa.answer_units v
@@ -186,7 +190,9 @@ async function buildCorpusIndex(pool) {
       posting.documents++;
       if (row.eligible) posting.entries.push(index, count);
     }
-    return { id: row.answer_unit_id, hash: row.content_hash, recordHash: row.record_hash };
+    const sourceType = sourceTypeOf(row.source_id, { source_type: row.source_type });
+    return { id: row.answer_unit_id, hash: row.content_hash, recordHash: row.record_hash,
+      sourceType, fromDiscourse: isDiscourseSource(sourceType, row.legacy_aliases) };
   });
   const frequencies = new Map();
   for (const [term, posting] of postings) {
@@ -196,8 +202,8 @@ async function buildCorpusIndex(pool) {
   return { documents: rows.length, identities: documents, frequencies, postings, lengths, stored };
 }
 
-async function retrieveEnglishBodyCandidates(pool, query, { limit = 60, reference = false } = {}) {
-  if (reference) return retrieveEnglishBodyCandidatesSql(pool, query, { limit });
+async function retrieveEnglishBodyCandidates(pool, query, { limit = 60, reference = false, sourceType = 'all' } = {}) {
+  if (reference) return retrieveEnglishBodyCandidatesSql(pool, query, { limit, sourceType });
   const substantive = String(query || '').match(/[\p{L}\p{M}\p{N}]+/gu)
     ?.filter(word => !STOP.has(word.toLowerCase())).join(' ') || '';
   const [index, parsed] = await Promise.all([
@@ -221,7 +227,8 @@ async function retrieveEnglishBodyCandidates(pool, query, { limit = 60, referenc
     }
   }
   const ranked = [...accumulators.values()]
-    .filter(match => match.matched.length >= 2 && match.weight / totalWeight >= 0.25)
+    .filter(match => match.matched.length >= 2 && match.weight / totalWeight >= 0.25
+      && matchesSourceType(sourceType, index.identities[match.document]))
     .sort((a, b) => b.score - a.score || a.document - b.document)
     .slice(0, Math.max(1, Math.min(200, limit)));
   if (!ranked.length) return { rows: [], terms };
@@ -237,6 +244,7 @@ async function retrieveEnglishBodyCandidates(pool, query, { limit = 60, referenc
                  WHERE ${contextVector} @@ to_tsquery('simple',term)) AS question_terms
     FROM semantic_qa.answer_units u JOIN semantic_qa.records r USING(source_id)
     WHERE u.answer_unit_id=ANY($1::text[]) AND u.language='ENG' AND u.context_complete=true
+      AND ${sourceTypePredicate('r', sourceType)}
       AND coalesce(lower(r.metadata->>'ambiguous'),'false')<>'true'
       AND CASE WHEN coalesce(r.metadata->>'answer_unit_count','') ~ '^[0-9]+$'
         THEN (r.metadata->>'answer_unit_count')::numeric>0 ELSE true END
@@ -288,4 +296,4 @@ function englishBodyBoost(row){
   // evidence than the same number of scattered terms in the answer alone.
   return (Number(row.english_body_weight)||0) * (body + 0.65 * contextCoverage * contextCoverage);
 }
-module.exports={ensureEnglishBodyIndex,clearEnglishBodyCache,selectBodyTerms,retrieveEnglishBodyCandidates,addEnglishBodyCandidates,englishBodyBoost,numberedTitleReference,isNumberedReferenceLookup,questionReference,matchesQuestionReference};
+module.exports={ensureEnglishBodyIndex,clearEnglishBodyCache,prepareEnglishBodyIndex: corpusIndex.get,selectBodyTerms,retrieveEnglishBodyCandidates,addEnglishBodyCandidates,englishBodyBoost,numberedTitleReference,isNumberedReferenceLookup,questionReference,matchesQuestionReference};

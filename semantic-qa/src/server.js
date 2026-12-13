@@ -2,17 +2,22 @@ const path = require('node:path');
 const fsp = require('node:fs/promises');
 const { requireToolDep } = require('../requireToolDep');
 const { registerSemanticQaRoutes } = require('./registerRoutes');
-const { applyLocalApiAuth } = require('../../src/localAuth');
+const { applyLocalApiAuth, isLoopbackHost } = require('../../src/localAuth');
 
 const express = requireToolDep('express');
 const app = express();
 const port = Number(process.env.PORT || 8790);
 const host = process.env.HOST || '127.0.0.1';
-const publicDir = path.join(__dirname, '..', 'public');
+const websiteSnapshot = process.env.SEMANTIC_QA_LOCAL_WEBSITE_SNAPSHOT === '1';
+if (websiteSnapshot && !isLoopbackHost(host)) throw new Error('The restored corpus can only run on a loopback host.');
+const publicDir = websiteSnapshot && process.env.SEMANTIC_QA_LOCAL_STATIC_DIR
+  ? path.resolve(process.env.SEMANTIC_QA_LOCAL_STATIC_DIR)
+  : path.join(__dirname, '..', 'public');
 const indexPath = path.join(publicDir, 'index.html');
 
 applyLocalApiAuth(app, { apiPrefixes: ['/api'], host, toolName: 'semantic-qa' });
 registerSemanticQaRoutes(app, { basePath: '/api' });
+app.use('/api', (_req, res) => res.status(404).json({ ok: false, error: 'API endpoint not found.' }));
 app.use(express.static(publicDir));
 app.get(/.*/, async (_req, res) => {
   try {

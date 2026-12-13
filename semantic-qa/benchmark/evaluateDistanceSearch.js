@@ -5,14 +5,18 @@
  */
 
 const { Pool } = require('pg');
-const { searchDistanceCorpus, clearIdfCache } = require('../src/distanceSearch');
+const { clearIdfCache } = require('../src/distanceSearch');
+const { createDistanceSearchService } = require('../src/distanceSearchService');
+
+const useEnglish = process.env.SEMANTIC_QA_DISTANCE_PROFILE !== 'classic';
 
 const pool = new Pool({
-  host: '127.0.0.1',
-  port: 5433,
-  user: 'postgres',
-  database: 'universal_qa_v2',
-  max: 10,
+  host: process.env.SEMANTIC_QA_EVAL_PG_HOST || '127.0.0.1',
+  port: Number(process.env.SEMANTIC_QA_EVAL_PG_PORT || 5433),
+  user: process.env.SEMANTIC_QA_EVAL_PG_USER || 'postgres',
+  password: process.env.SEMANTIC_QA_EVAL_PG_PASSWORD || undefined,
+  database: process.env.SEMANTIC_QA_EVAL_PG_DATABASE || 'universal_qa_v2',
+  max: 4,
 });
 
 const EVAL_QUERIES = [
@@ -88,12 +92,18 @@ function percentile(arr, p) {
 async function runBenchmark() {
   console.log('='.repeat(75));
   console.log('DISTANCE-BASED SEARCH ENGINE: AUTOMATED EVALUATION BENCHMARK');
-  console.log('Corpus: universal_qa_v2 (6,010 documents) | PostgreSQL GIN + Tiered Ranker');
+  console.log(`Requested profile: ${useEnglish ? 'english' : 'classic'} | PostgreSQL GIN + Tiered Ranker`);
   console.log('Protocol: 1 Cold Pass + 2 Warm Passes per query to isolate distributions');
   console.log('='.repeat(75));
 
   // 1. Cold Pass: Cache is explicitly cleared before EACH cold query
   const coldLatencies = [];
+  const rankingFallbacks = new Map();
+  const runSearch = async (service, query) => {
+    const result = await service.searchDistanceCorpus(pool, { query, limit: 35 });
+    if (result.rankingFallback) rankingFallbacks.set(result.rankingFallback, (rankingFallbacks.get(result.rankingFallback) || 0) + 1);
+    return result;
+  };
   let reciprocalRankSum = 0;
   let top1HitCount = 0;
   let targetMatchAt5Sum = 0;
@@ -105,7 +115,7 @@ async function runBenchmark() {
     clearIdfCache();
     const qObj = EVAL_QUERIES[i];
     const t0 = performance.now();
-    const result = await searchDistanceCorpus(pool, { query: qObj.query, limit: 35 });
+    const result = await runSearch(createDistanceSearchService({ useEnglish }), qObj.query);
     const t1 = performance.now();
     const elapsedMs = t1 - t0;
     coldLatencies.push(elapsedMs);
@@ -143,11 +153,12 @@ async function runBenchmark() {
   // 2. Warm Passes: Repeated executions with cached IDF and PostgreSQL buffer cache
   console.log('\n--- PASSES 2 & 3: WARM LATENCY SAMPLING (20 iterations) ---');
   const warmLatencies = [];
+  const warmService = createDistanceSearchService({ useEnglish });
   for (let pass = 2; pass <= 3; pass++) {
     for (let i = 0; i < totalQueries; i++) {
       const qObj = EVAL_QUERIES[i];
       const t0 = performance.now();
-      await searchDistanceCorpus(pool, { query: qObj.query, limit: 35 });
+      await runSearch(warmService, qObj.query);
       const t1 = performance.now();
       warmLatencies.push(t1 - t0);
     }
@@ -165,7 +176,8 @@ async function runBenchmark() {
 
   console.log('\n' + '='.repeat(75));
   console.log('SUMMARY EVALUATION METRICS (Automated Regression Suite on 10 High-Value Queries):');
-  console.log('  [Note: Evaluates curated title-pattern target matches; not multi-annotator human relevance]');
+  console.log('  These cases measure title-pattern matches. Review passage relevance separately.');
+  console.log(`  Ranking fallbacks: ${JSON.stringify(Object.fromEntries(rankingFallbacks))}`);
   console.log(`  * Mean Reciprocal Rank (MRR):                 ${mrr.toFixed(3)}  (Target: > 0.850)`);
   console.log(`  * Top-1 Title-Pattern Target Match:          ${top1Accuracy.toFixed(1)}% (${top1HitCount}/${totalQueries} queries ranked #1)`);
   console.log(`  * Title-Pattern Target Match @ 5:            ${avgTargetMatchAt5.toFixed(1)}%`);

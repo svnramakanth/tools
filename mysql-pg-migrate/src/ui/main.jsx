@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { followLink, navigateTo, toolSegments, toolUrl, useLocation } from '../../../src/ui/navigation.mjs';
 import '../../../pg-backup/src/ui/styles/global.css';
 
 const DEFAULT_RUNTIME = {
@@ -866,12 +867,17 @@ function buildDryRunSqlText(preview = {}) {
 const AppContext = createContext(null);
 
 function AppProvider({ children }) {
-  const [tab, setTab] = useState(() => localStorage.getItem(getStorageKey('tab')) || 'workspace');
+  const location = useLocation();
+  const [section] = toolSegments(location.pathname, runtime.homePath);
+  const tab = TABS.some(({ id }) => id === section) ? section : 'workspace';
+  const projectFromUrl = location.searchParams.get('project') || '';
+  const runFromUrl = location.searchParams.get('run') || '';
+  const projectModeRoute = location.searchParams.get('mode');
   const [workspace, setWorkspace] = useState(() => normalizeWorkspaceState(loadLocal('workspace', defaultContextState())));
   const [projects, setProjects] = useState([]);
   const [runs, setRuns] = useState([]);
-  const [selectedProjectId, setSelectedProjectId] = useState(() => localStorage.getItem(getStorageKey('selected_project_id')) || '');
-  const [selectedRunId, setSelectedRunId] = useState(() => localStorage.getItem(getStorageKey('selected_run_id')) || '');
+  const [selectedProjectId, setSelectedProjectId] = useState(() => projectFromUrl || localStorage.getItem(getStorageKey('selected_project_id')) || '');
+  const [selectedRunId, setSelectedRunId] = useState(() => runFromUrl || (!projectFromUrl && localStorage.getItem(getStorageKey('selected_run_id'))) || '');
   const [currentProject, setCurrentProject] = useState(null);
   const [currentRun, setCurrentRun] = useState(null);
   const [preflightReport, setPreflightReport] = useState(null);
@@ -890,6 +896,10 @@ function AppProvider({ children }) {
   const [transformCatalog, setTransformCatalog] = useState([]);
   const eventSourceRef = useRef(null);
   const alertRef = useRef(null);
+  const tabUrl = (next, { project = selectedProjectId, run = '', mode = '' } = {}) => toolUrl(runtime.homePath, [next], {
+    project: ['workspace', 'mapping', 'transform', 'validate-run'].includes(next) ? project : '', run, mode,
+  });
+  const setTab = (next, context) => navigateTo(tabUrl(next, context));
 
   function clearProjectDerivedState({ keepIntrospection = false, keepMessage = false } = {}) {
     setCurrentProject(null);
@@ -909,7 +919,6 @@ function AppProvider({ children }) {
   }
 
   useEffect(() => saveLocal('workspace', workspace), [workspace]);
-  useEffect(() => localStorage.setItem(getStorageKey('tab'), tab), [tab]);
   useEffect(() => localStorage.setItem(getStorageKey('selected_project_id'), selectedProjectId), [selectedProjectId]);
   useEffect(() => localStorage.setItem(getStorageKey('selected_run_id'), selectedRunId), [selectedRunId]);
 
@@ -1025,12 +1034,20 @@ function AppProvider({ children }) {
   }, []);
 
   useEffect(() => {
-    if (selectedProjectId && !currentProject) void loadProject(selectedProjectId);
-  }, [selectedProjectId, currentProject]);
+    if (projectFromUrl && projectFromUrl !== currentProject?.id) {
+      void loadProject(projectFromUrl, { loadIntoWorkspace: tab === 'workspace' }).catch((reason) => setError(reason.message));
+    } else if (projectModeRoute !== 'new' && selectedProjectId && !currentProject) {
+      void loadProject(selectedProjectId).catch((reason) => setError(reason.message));
+    }
+  }, [projectFromUrl, projectModeRoute]);
+
+  useEffect(() => {
+    if (runFromUrl && (!projectFromUrl || currentProject?.id === projectFromUrl)) setSelectedRunId(runFromUrl);
+  }, [runFromUrl, projectFromUrl, currentProject?.id]);
 
   useEffect(() => {
     if (selectedRunId) {
-      void loadRun(selectedRunId);
+      void loadRun(selectedRunId).catch((reason) => setError(reason.message));
       void loadRunReport(selectedRunId).catch(() => null);
     }
   }, [selectedRunId]);
@@ -1045,7 +1062,7 @@ function AppProvider({ children }) {
   }, [message, error]);
 
   const value = useMemo(() => ({
-    tab, setTab,
+    tab, setTab, tabUrl, projectModeRoute,
     workspace, setWorkspace,
     projects, runs,
     selectedProjectId, setSelectedProjectId,
@@ -1069,7 +1086,7 @@ function AppProvider({ children }) {
     transformCatalog,
     clearProjectDerivedState,
     refreshProjects, refreshRuns, loadProject, loadRun, loadRunReport, streamRun,
-  }), [tab, workspace, projects, runs, selectedProjectId, selectedRunId, currentProject, currentRun, preflightReport, transformPreview, dryRunPreview, runReport, cutoverReport, introspection, sourceSchemas, targetSchemas, mappingDirty, busy, message, error, logs, transformCatalog]);
+  }), [tab, projectModeRoute, workspace, projects, runs, selectedProjectId, selectedRunId, currentProject, currentRun, preflightReport, transformPreview, dryRunPreview, runReport, cutoverReport, introspection, sourceSchemas, targetSchemas, mappingDirty, busy, message, error, logs, transformCatalog]);
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
 }
@@ -1237,8 +1254,8 @@ function ConnectionFields() {
 }
 
 function WorkspaceScreen() {
-  const { workspace, setWorkspace, projects, introspection, setIntrospection, currentProject, setCurrentProject, selectedProjectId, setSelectedProjectId, refreshProjects, loadProject, withBusy, busy, setMessage, setTab, setMappingDirty, clearProjectDerivedState } = useApp();
-  const [projectMode, setProjectMode] = useState(() => selectedProjectId ? 'existing' : 'new');
+  const { workspace, setWorkspace, projects, introspection, setIntrospection, currentProject, setCurrentProject, selectedProjectId, setSelectedProjectId, refreshProjects, loadProject, withBusy, busy, setMessage, setTab, projectModeRoute, setMappingDirty, clearProjectDerivedState } = useApp();
+  const projectMode = projectModeRoute === 'new' || projectModeRoute === 'existing' ? projectModeRoute : selectedProjectId ? 'existing' : 'new';
   const workspaceIsSavedProject = workspaceMatchesProject(workspace, currentProject);
   const projectStateLabel = workspaceIsSavedProject && currentProject?.id
     ? `Editing saved project ${currentProject.id}`
@@ -1299,7 +1316,7 @@ function WorkspaceScreen() {
       setMappingDirty(false);
       await refreshProjects();
       setMessage(`${startFresh ? 'Saved new manual migration project' : 'Saved inspected schemas'} for ${project?.name || ''}`.trim());
-      if (openMapping) setTab('mapping');
+      setTab(openMapping ? 'mapping' : 'workspace', { project: project?.id });
     });
   }
 
@@ -1308,21 +1325,19 @@ function WorkspaceScreen() {
     await withBusy(openMapping ? 'open-existing-mapping' : 'load-existing-project', async () => {
       if (!id) throw new Error('Select an existing migration project first.');
       const project = await loadProject(id, { loadIntoWorkspace: true });
-      setProjectMode('existing');
       setMessage(`Loaded saved migration ${project?.name || id} (${project?.id || id})`.trim());
-      if (openMapping) setTab('mapping');
+      setTab(openMapping ? 'mapping' : 'workspace', { project: project?.id || id, mode: openMapping ? '' : 'existing' });
     });
   }
 
   function startNewProject() {
-    setProjectMode('new');
     clearProjectDerivedState();
     setWorkspace((curr) => normalizeWorkspaceState({
       ...curr,
       name: `migration-${new Date().toISOString().slice(0, 10)}`,
     }));
     setMessage('Started a fresh migration workspace. Enter a new project name and introspect again.');
-    setTab('workspace');
+    setTab('workspace', { project: '', mode: 'new' });
   }
 
   function clearLocalCredentials() {
@@ -1343,7 +1358,7 @@ function WorkspaceScreen() {
         <div className="toolbar" style={{ marginBottom: 14, alignItems: 'flex-start' }}>
           <div className="tabs" role="tablist" aria-label="Migration mode">
             <button className="tab" type="button" role="tab" aria-selected={projectMode === 'new'} onClick={startNewProject}>New migration</button>
-            <button className="tab" type="button" role="tab" aria-selected={projectMode === 'existing'} onClick={() => { setProjectMode('existing'); void refreshProjects(); }}>Existing migration</button>
+            <button className="tab" type="button" role="tab" aria-selected={projectMode === 'existing'} onClick={() => { setTab('workspace', { mode: 'existing' }); void refreshProjects(); }}>Existing migration</button>
           </div>
           {projectMode === 'existing' ? (
             <div className="toolbar" style={{ flex: 1, minWidth: 280 }}>
@@ -1823,7 +1838,7 @@ function MappingScreen() {
       <div className="card">
         <SectionTitle title="Manual mappings" hint="Define source → target table mappings, source → target column intent, and load/write options before transformation." action={<span className="badge">Step 2</span>} />
         <div className="toolbar" style={{ marginBottom: 14 }}>
-          <select value={selectedProjectId} onChange={(e) => { setSelectedProjectId(e.target.value); void loadProject(e.target.value); }}>
+          <select value={selectedProjectId} onChange={(e) => { setSelectedProjectId(e.target.value); setTab('mapping', { project: e.target.value }); }}>
             <option value="">— Select project —</option>
             {projects.map((project) => <option key={project.id} value={project.id}>{project.name} ({project.id})</option>)}
           </select>
@@ -2425,7 +2440,7 @@ function TransformScreen() {
 }
 
 function ValidateRunScreen() {
-  const { workspace, currentProject, setCurrentProject, currentRun, preflightReport, setPreflightReport, transformPreview, setTransformPreview, dryRunPreview, setDryRunPreview, runReport, setRunReport, cutoverReport, setCutoverReport, selectedProjectId, selectedRunId, setSelectedRunId, runs, loadRun, loadRunReport, refreshProjects, refreshRuns, streamRun, logs, setLogs, withBusy, busy, setMessage, setError, mappingDirty, setMappingDirty } = useApp();
+  const { workspace, currentProject, setCurrentProject, currentRun, preflightReport, setPreflightReport, transformPreview, setTransformPreview, dryRunPreview, setDryRunPreview, runReport, setRunReport, cutoverReport, setCutoverReport, selectedProjectId, selectedRunId, setSelectedRunId, runs, loadRun, loadRunReport, refreshProjects, refreshRuns, streamRun, logs, setLogs, withBusy, busy, setMessage, setError, mappingDirty, setMappingDirty, setTab } = useApp();
   const [runErrors, setRunErrors] = useState([]);
   const [replayPlan, setReplayPlan] = useState(null);
   const [replayImportJson, setReplayImportJson] = useState('');
@@ -3093,6 +3108,7 @@ function ValidateRunScreen() {
         timeoutMs: 120000,
       });
       setSelectedRunId(resp.runId || '');
+      setTab('validate-run', { run: resp.runId });
       await refreshRuns();
       await loadRun(resp.runId);
       streamRun(resp.runId);
@@ -3122,6 +3138,7 @@ function ValidateRunScreen() {
         timeoutMs: 120000,
       });
       setSelectedRunId(resp.runId || '');
+      setTab('validate-run', { run: resp.runId });
       await refreshRuns();
       await loadRun(resp.runId);
       streamRun(resp.runId);
@@ -3143,6 +3160,7 @@ function ValidateRunScreen() {
   }
 
   async function openRun(runId) {
+    setTab('validate-run', { run: runId });
     setSelectedRunId(runId);
     await loadRun(runId);
     await loadRunReport(runId).catch(() => null);
@@ -3597,8 +3615,8 @@ function HistoryScreen() {
                     <td style={{ padding: 8, borderTop: '1px solid rgba(255,255,255,0.08)' }}>{project.updatedAt || project.createdAt || '—'}</td>
                     <td style={{ padding: 8, borderTop: '1px solid rgba(255,255,255,0.08)' }}>
                       <div className="toolbar">
-                        <button className="btn" type="button" onClick={() => { setSelectedProjectId(project.id); void loadProject(project.id).then(() => setTab('mapping')); }}>Open mappings</button>
-                        <button className="btn" type="button" onClick={() => { setSelectedProjectId(project.id); void loadProject(project.id, { loadIntoWorkspace: true }).then(() => setTab('workspace')); }}>Load workspace</button>
+                        <button className="btn" type="button" onClick={() => setTab('mapping', { project: project.id })}>Open mappings</button>
+                        <button className="btn" type="button" onClick={() => { void loadProject(project.id, { loadIntoWorkspace: true }).then(() => setTab('workspace', { project: project.id })); }}>Load workspace</button>
                         <button className="btn" type="button" onClick={() => void exportProject(project.id)} disabled={busy['export-project']}>Export</button>
                       </div>
                     </td>
@@ -3632,7 +3650,7 @@ function HistoryScreen() {
               <tbody>
                 {runs.map((run) => (
                   <tr key={run.id}>
-                    <td style={{ padding: 8, borderTop: '1px solid rgba(255,255,255,0.08)' }}><button className="btn" type="button" onClick={() => { setSelectedRunId(run.id); void loadRun(run.id); }}>{run.id}</button></td>
+                    <td style={{ padding: 8, borderTop: '1px solid rgba(255,255,255,0.08)' }}><button className="btn" type="button" onClick={() => setTab('history', { run: run.id })}>{run.id}</button></td>
                     <td style={{ padding: 8, borderTop: '1px solid rgba(255,255,255,0.08)' }}>{run.status}</td>
                     <td style={{ padding: 8, borderTop: '1px solid rgba(255,255,255,0.08)' }}>{run.createdAt || '—'}</td>
                   </tr>
@@ -3689,7 +3707,7 @@ const TABS = [
 ];
 
 function App() {
-  const { tab, setTab, message, error, alertRef } = useApp();
+  const { tab, tabUrl, message, error, alertRef } = useApp();
 
   return (
     <div className="container">
@@ -3705,13 +3723,12 @@ function App() {
 
       <div className="panel">
         <div className="panel-header">
-          <div className="tabs" role="tablist" aria-label="Sections">
-            {TABS.map((item) => (
-              <button key={item.id} className="tab" role="tab" aria-selected={tab === item.id} onClick={() => setTab(item.id)}>
-                {item.label}
-              </button>
-            ))}
-          </div>
+          <nav className="tabs" aria-label="Sections">
+            {TABS.map((item) => {
+              const href = tabUrl(item.id);
+              return <a key={item.id} className="tab" href={href} aria-selected={tab === item.id} aria-current={tab === item.id ? 'page' : undefined} onClick={(event) => followLink(event, href)}>{item.label}</a>;
+            })}
+          </nav>
           <div className="toolbar">
             <ProjectStatusBadge />
             <span className="badge">API: /api</span>

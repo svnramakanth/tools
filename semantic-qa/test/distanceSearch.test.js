@@ -425,6 +425,8 @@ test('scoreDiscourse rewards an intent-aligned paired question and causal answer
     matched_answer_unit_text: 'God permits suffering because karma produces the fruit of deeds.',
     matched_answer_unit_id: 'aligned:1',
     matched_discovery_text: 'Why does God permit suffering?',
+    matched_passage_start: 0,
+    matched_passage_text: 'God permits suffering because karma produces the fruit of deeds.',
   }, query, queryWords, contentWords, weightedPhrases, idfMap, subjects, intents);
   const topical = distanceSearch.scoreDiscourse({
     ...base,
@@ -437,6 +439,7 @@ test('scoreDiscourse rewards an intent-aligned paired question and causal answer
   assert.ok(aligned.totalScore > topical.totalScore);
   assert.ok(aligned.intentScore > topical.intentScore);
   assert.ok(aligned.minimalSpanScore > 0);
+  assert.equal(aligned.matchedPassage.text, aligned.answerUnitText);
 });
 
 test('scoreDiscourse enforces title authority tiers and does not return rawDoc', () => {
@@ -498,6 +501,85 @@ test('scoreDiscourse enforces title authority tiers and does not return rawDoc',
   assert.equal(scoredB.rawDoc, undefined, 'rawDoc must be deleted to keep JSON payload lightweight');
 });
 
+test('a named definition requires the subject in the answer or an exact paired question', () => {
+  const query = 'what is the real meaning of gayatri mantra';
+  const subjects = ['gayatri', 'mantra'];
+  const score = row => distanceSearch.scoreDiscourse(row, query, query.split(' '),
+    ['real', 'meaning', ...subjects], [], {}, subjects, ['meaning']);
+  const titleOnly = {
+    source_id: 'discourse:title-only', question: 'Notes on the Gayatri mantra',
+    matched_answer_unit_id: 'unrelated-unit', matched_discovery_text: 'Why do we perform this ritual?',
+    matched_answer_unit_text: 'This discourse explains another subject altogether.',
+  };
+  assert.equal(score(titleOnly), null);
+  assert.ok(score({ ...titleOnly, matched_discovery_text: query }));
+  assert.ok(score({
+    source_id: 'discourse:body-only', question: 'A morning discourse',
+    answer: 'The Gāyatrī mantra is a divine song. This is the meaning of Gayathri mantra.',
+  }));
+});
+
+test('distance references need passage evidence and mark the matched transliteration', () => {
+  const references = [
+    { sourceId: 'miracle:unrelated', snippet: 'This is the real meaning of the event.' },
+    { sourceId: 'discourse:body', snippet: 'The Gāyatrī mantra is explained here.' },
+    { sourceId: 'reference:exact', exactTitle: true, snippet: 'An exact source title lookup.' },
+  ];
+  const matches = distanceSearch.rankDistanceReferences(references, 'what is the real meaning of Gayatri mantra?');
+  assert.deepEqual(matches.map(row => row.sourceId), ['discourse:body', 'reference:exact']);
+  assert.match(matches[0].highlightedSnippet, /<mark[^>]*>Gāyatrī mantra<\/mark>/u);
+});
+
+test('a purchase or physical task needs more than an overlapping topic', () => {
+  const query = 'Should I use an oil lamp to heat my house?';
+  const subjectWords = ['oil', 'lamp', 'heat', 'house'];
+  const score = answer => distanceSearch.scoreDiscourse({
+    source_id: 'test:lamp', question: 'Practical uses of an oil lamp', answer,
+  }, query, query.toLowerCase().split(' '), subjectWords, [], {}, subjectWords);
+  assert.equal(score('An oil lamp can be offered in the temple for worship.'), null);
+  assert.ok(score('An oil lamp cannot safely heat a house.'));
+});
+
+test('a quotation search requires the requested text and highlights its full span', () => {
+  const query = 'Find the exact quote "The light is in me"';
+  const score = answer => distanceSearch.scoreDiscourse({
+    source_id: 'test:quote', question: 'Jesus and light', answer,
+  }, query, query.toLowerCase().split(' '), ['light'], [], {}, ['light']);
+  assert.equal(score('Jesus said that His yoke is easy and His burden is light.'), null);
+  const answer = 'Jesus said, “The light is in me.” The discourse goes on to explain the phrase.';
+  assert.ok(score(answer));
+  const result = distanceSearch.extractMultiSentenceSnippet(answer, ['light'], [], answer, [], ['the light is in me']);
+  assert.match(distanceSearch.highlightSnippet(result.snippetText, query), /<mark[^>]*>The light is in me<\/mark>/u);
+  assert.equal(answer.slice(result.passageOffset.start, result.passageOffset.end), result.targetPassage);
+});
+
+test('a paired question with the same intent and alternate wording outranks incidental keywords', () => {
+  const query = 'Why do my prayers go unanswered?';
+  const terms = ['prayers', 'unanswered'];
+  const score = (question, answer) => distanceSearch.scoreDiscourse({ source_id: question, question,
+    matched_answer_unit_id: question, matched_discovery_text: question, matched_answer_unit_text: answer,
+  }, query, query.toLowerCase().split(' '), terms, [], {}, terms, ['why']);
+  const direct = score('Why do our prayers not yield any fruit?', 'The prayers alone do not yield fruit without action.');
+  const incidental = score('Why are doubts in philosophy unanswered?', 'One unanswered doubt was about whether prayers require rituals.');
+  assert.ok(direct.totalScore > incidental.totalScore);
+});
+
+test('identity questions give a biography with body evidence priority over mentions', () => {
+  const score = (title, answer) => distanceSearch.scoreDiscourse({ source_id: title, question: title, answer },
+    'who is datta swami', ['who', 'is', 'datta', 'swami'], ['datta', 'swami'], [], {}, ['datta', 'swami']);
+  const biography = score('A Brief Biography of Shri Datta Swami', 'Swami was born in Andhra Pradesh. Devotees describe Him as an incarnation of Lord Datta.');
+  const testimony = score('Divine Experiences with Shri Datta Swami', 'I met Shri Datta Swami and offered my gratitude.');
+  assert.ok(biography.totalScore > testimony.totalScore);
+});
+
+test('named-topic snippets select the matching answer text and preserve line-break offsets', () => {
+  const answer = 'This is the real meaning of another ritual.\r\n\r\nThe Gāyatrī mantra is a song directed to God.\r\nwhich is sung with devotion.';
+  const result = distanceSearch.extractMultiSentenceSnippet(answer, ['real', 'meaning', 'gayatri', 'mantra'], [], answer,
+    ['gayatri', 'mantra']);
+  assert.match(result.targetPassage, /Gāyatrī mantra/u);
+  assert.equal(answer.slice(result.passageOffset.start, result.passageOffset.end), result.targetPassage);
+});
+
 test('spiritualEquivalents includes IAST accented variants in getSpiritualVariants', () => {
   const variants = spiritualEquivalents.getSpiritualVariants('gayatri');
   assert.ok(Array.isArray(variants), 'Variants must be an array');
@@ -547,4 +629,28 @@ test('preserves Malayalam and Telugu query text instead of deleting native scrip
     distanceSearch.normalizeSearchQuery('ദൈവത്തെ എങ്ങനെ അറിയാം?').normalizedQuery,
     'ദൈവത്തെ എങ്ങനെ അറിയാം'
   );
+});
+test('whole-record fallback returns the Swami reply and its exact reader offsets', async () => {
+  const answer = '[A devotee asked: What is the meaning of devotion and why do people practice devotion?]\n\nSwami replied:- Attend to your duties faithfully.';
+  const record = {
+    source_id: 'discourse:fixture', question: 'Questions on devotion', answer, content_hash: 'fixture',
+    metadata: { source_type: 'discourse', answer_unit_count: 1 },
+  };
+  const pool = { async query(sql) {
+    if (sql.includes('count(*) as count')) return { rows: [{ count: '1' }] };
+    if (sql.includes('LIMIT 200') && sql.includes('SELECT r.source_id, r.question, r.answer')) {
+      assert.match(sql, /source_type/);
+      assert.match(sql, /= 'discourse'/);
+      return { rows: [record] };
+    }
+    return { rows: [] };
+  } };
+  const { matches } = await distanceSearch.searchDistanceCorpus(pool, {
+    query: 'What is the meaning of devotion?', limit: 1, sourceType: 'discourse',
+  });
+  assert.equal(matches.length, 1);
+  const [match] = matches;
+  assert.equal(match.answerUnitId, 'discourse:fixture:reply:1');
+  assert.equal(match.targetPassage, 'Attend to your duties faithfully.');
+  assert.equal(answer.slice(match.passageOffset.start, match.passageOffset.end), match.targetPassage);
 });

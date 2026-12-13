@@ -77,6 +77,23 @@ function managerFor(classification = 'governing_principle', overrides = {}) {
   });
 }
 
+test('fast Deep Search adjudicates an exact paired Swami reply without generating broader probes', async () => {
+  const question = 'What is the purpose of worship?';
+  const teaching = 'Worship is meant to please God.';
+  const exact = match('qa:1', teaching);
+  exact.rankingSignals = { exactQaDiscovery: true };
+  exact.matchedPassages[0].isExact = true;
+  const manager = managerFor('governing_principle', { planProbes: async () => assert.fail('The question is already paired') });
+  const job = manager.start({ question, model: 'qwen2.5:7b', baseUrl: 'http://127.0.0.1:11434', deliberation: 'fast',
+    matches: [exact, match('qa:2', 'An unrelated teaching.')],
+    readAnswerUnits: async (ids) => { assert.deepEqual(ids, ['qa:1']); return [unit('qa:1', teaching, question)]; } });
+  const completed = await waitForTerminal(manager, job.id);
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.result.audit.probes, 1);
+  assert.equal(completed.result.answerStatus, 'direct');
+  assert.equal(completed.result.evidence[0].text, teaching);
+});
+
 test('candidate collection carries exact citation spans and role metadata', () => {
   const teaching = 'Do your duty without attachment.';
   const collected = collectCandidateEvidence([match('discourse:1', teaching)], { maxRecords: 60 });

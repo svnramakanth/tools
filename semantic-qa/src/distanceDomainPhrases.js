@@ -28,9 +28,12 @@ const groups = [
   ['sacrifice of the fruit of work', 'sacrifice of the fruit of action', 'karma phala tyaga', 'karmaphala tyaga'],
   ['fascination for beauty', 'fascination with beauty', 'rupabhranti', 'roopa bhranti'],
   ['salvation', 'liberation', 'moksha', 'mukti', 'mukthi'],
-  ['sacred thread', 'upanayanam', 'upanayana'],
+  ['sacred thread', 'holy thread', 'holy cross belt', 'upanayanam', 'upanayana'],
   ['holy company', 'spiritual company', 'satsanga', 'satsang'],
   ['holy spirit', 'holy ghost'],
+  ['unanswered prayers', 'unanswered prayer', 'prayers go unanswered', 'prayer goes unanswered',
+    'prayers not yield any fruit', 'prayer not yield any fruit', 'prayers are not answered', 'prayer is not answered',
+    'prayers do not yield any fruit', 'prayer does not yield any fruit'],
 ];
 
 // First match the longest phrase at a position. "Great causal body" is an
@@ -47,7 +50,9 @@ for (const [id, variants] of groups.entries()) {
 for (const choices of byStart.values()) choices.sort((a, b) => b.phrase.length - a.phrase.length);
 
 function domainConcepts(text) {
-  const words = cleanToken(text).split(' ');
+  const words = cleanToken(text)
+    .replace(/\b(?:my|your|our|their|his|her) (prayers?)\b/gu, '$1')
+    .split(' ');
   const found = new Map();
   for (let position = 0; position < words.length; position++) {
     const relevant = byStart.get(words[position]);
@@ -87,4 +92,8 @@ function domainEvidence(concepts, positions) {
   return [matches / concepts.size, near / concepts.size];
 }
 
-module.exports = { domainConcepts, domainEvidence };
+function domainQueryPhrases(concepts) {
+  return [...concepts.keys()].flatMap(id => groups[id].filter(variant => variant.includes(' '))).slice(0, 10);
+}
+
+module.exports = { domainConcepts, domainEvidence, domainQueryPhrases };
