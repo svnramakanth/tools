@@ -94,3 +94,29 @@ test('complete-chat PDF document keeps every answer with its own exact citations
   assert.match(html, /Exact second supporting excerpt\./u);
   assert.doesNotMatch(html, /DO NOT EXPORT/u);
 });
+
+test('HTML export renders Markdown tables with escaped pipes, code blocks, italics, and preserves inline code brackets', async () => {
+  const { answerExportHtml } = await import('../src/ui/export.mjs');
+  const html = answerExportHtml({
+    title: 'Rich markdown test',
+    message: {
+      content: [
+        'Use *pure devotion* and check `items[0]` [1].',
+        '',
+        '| Rank | Topic | Count |',
+        '|---:|---|---:|',
+        '| 1 | Bhakti \\| Devotion [1] | 42 |',
+        '',
+        '```text',
+        'line[0] **not bold**',
+        '```',
+      ].join('\n'),
+      sources: [{ citationNumber: 1, title: 'Source 1', sourceId: 's1', excerpt: 'Exact excerpt.' }],
+    },
+  });
+  assert.match(html, /<em>pure devotion<\/em>/u);
+  assert.match(html, /<code>items\[0\]<\/code>/u);
+  assert.match(html, /<table><thead><tr><th>Rank<\/th><th>Topic<\/th><th>Count<\/th><\/tr><\/thead>/u);
+  assert.match(html, /<td>Bhakti \| Devotion <sup class="citation">\[1\]<\/sup><\/td>/u);
+  assert.match(html, /<pre><code>line\[0\] \*\*not bold\*\*<\/code><\/pre>/u);
+});

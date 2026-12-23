@@ -1,6 +1,44 @@
 const { performance } = require('node:perf_hooks');
 const ollama = require('./ollama');
-const { sameFingerprint } = require('./corpus');
+const gemini = require('./gemini');
+
+function activeChatModelTag(settings = {}) {
+  return settings.provider === 'gemini' ? settings.cloudModel : settings.chatModel;
+}
+
+function chatProvider(settings = {}) {
+  if (settings?.provider !== 'gemini') return ollama;
+  const onUsage = typeof settings?.onCloudUsage === 'function' ? settings.onCloudUsage : null;
+  return {
+    modelIdentity: ({ signal }) => gemini.modelIdentity({
+      apiKey: settings.geminiApiKey,
+      model: settings.cloudModel,
+      signal,
+    }),
+    chat: ({ baseUrl: _baseUrl, ...args }) => gemini.chat({
+      ...args,
+      baseUrl: settings.geminiBaseUrl,
+      apiKey: settings.geminiApiKey,
+      model: settings.cloudModel,
+      onUsage: args.onUsage || onUsage,
+    }),
+    chatStream: ({ baseUrl: _baseUrl, ...args }) => gemini.chatStream({
+      ...args,
+      baseUrl: settings.geminiBaseUrl,
+      apiKey: settings.geminiApiKey,
+      model: settings.cloudModel,
+      onUsage: args.onUsage || onUsage,
+    }),
+    chatJson: ({ baseUrl: _baseUrl, ...args }) => gemini.chatJson({
+      ...args,
+      baseUrl: settings.geminiBaseUrl,
+      apiKey: settings.geminiApiKey,
+      model: settings.cloudModel,
+      onUsage: args.onUsage || onUsage,
+    }),
+  };
+}
+const { sameFingerprint, foldDiacritics } = require('./corpus');
 const { clusterTopics, requestedTopicCount, isFrequentTopicsRequest } = require('./topicAnalysis');
 
 const ABSTENTION = 'I could not find enough directly supporting evidence in the local corpus to answer this accurately.';
@@ -219,23 +257,33 @@ function responseStyleInstruction(value) {
 }
 function evidenceBudgetForContext(value) {
   const context = Number(value);
+  if (context >= 32768) return {
+    candidates: 240, reviewed: 128, reviewBatchSize: 64, questionExpansions: 56,
+    followupReviewed: 24,
+    accepted: 56, selections: 24, verificationCandidates: 32,
+    channelLimit: 120, resultLimit: 260, fuseLimit: 320, completeAnswerBatches: 4,
+    conversationalSources: 10, historyCharBudget: 16000, maxExcerptChars: 3200,
+  };
   if (context >= 16384) return {
     candidates: 240, reviewed: 128, reviewBatchSize: 64, questionExpansions: 56,
     followupReviewed: 24,
     accepted: 56, selections: 24, verificationCandidates: 32,
     channelLimit: 120, resultLimit: 260, fuseLimit: 320, completeAnswerBatches: 4,
+    conversationalSources: 8, historyCharBudget: 10000, maxExcerptChars: 2800,
   };
   if (context >= 12288) return {
     candidates: 180, reviewed: 96, reviewBatchSize: 48, questionExpansions: 40,
     followupReviewed: 24,
     accepted: 40, selections: 20, verificationCandidates: 24,
     channelLimit: 80, resultLimit: 140, fuseLimit: 260, completeAnswerBatches: 3,
+    conversationalSources: 7, historyCharBudget: 8000, maxExcerptChars: 1900,
   };
   return {
     candidates: 120, reviewed: 48, reviewBatchSize: 48, questionExpansions: 24,
     followupReviewed: 16,
     accepted: 24, selections: 12, verificationCandidates: 16,
     channelLimit: 60, resultLimit: 100, fuseLimit: 180, completeAnswerBatches: 2,
+    conversationalSources: 5, historyCharBudget: 5000, maxExcerptChars: 1600,
   };
 }
 function answerStartIndex(value) {
@@ -471,6 +519,22 @@ function eligibleCompleteAnswerUnits(units, objective) {
   return eligible;
 }
 
+function trimSegmentToBudget(segment, maxChars) {
+  const excerpt = String(segment?.excerpt || '');
+  if (excerpt.length <= maxChars) return segment;
+  const limit = Math.max(400, maxChars);
+  let cut = excerpt.lastIndexOf('\n\n', limit);
+  if (cut < Math.floor(limit * 0.4)) cut = Math.max(excerpt.lastIndexOf('. ', limit), excerpt.lastIndexOf('\n', limit));
+  const endOffset = cut >= Math.floor(limit * 0.4) ? cut + 1 : limit;
+  const sliced = excerpt.slice(0, endOffset).trimEnd();
+  if (!sliced) return segment;
+  return {
+    ...segment,
+    excerpt: sliced,
+    end: Number(segment.start || 0) + sliced.length,
+  };
+}
+
 function packCompleteAnswerEvidenceBatches(units, objective, contextTokens, maxBatches = 1) {
   const eligible = eligibleCompleteAnswerUnits(units, objective);
   const budget = answerEvidenceCharacterBudget(contextTokens);
@@ -487,11 +551,17 @@ function packCompleteAnswerEvidenceBatches(units, objective, contextTokens, maxB
     usedCharacters = 0;
   };
   for (const unit of eligible) {
-    const characters = unit.segments.reduce((total, segment) => total + String(segment.excerpt || '').length + 160, 0);
-    if (characters > budget) continue;
+    let candidateUnit = unit;
+    let characters = candidateUnit.segments.reduce((total, segment) => total + String(segment.excerpt || '').length + 160, 0);
+    if (characters > budget) {
+      const perSegmentBudget = Math.max(400, Math.floor((budget - 160 * candidateUnit.segments.length) / Math.max(1, candidateUnit.segments.length)));
+      const trimmedSegments = candidateUnit.segments.map((segment) => trimSegmentToBudget(segment, perSegmentBudget));
+      candidateUnit = { ...candidateUnit, segments: trimmedSegments };
+      characters = trimmedSegments.reduce((total, segment) => total + String(segment.excerpt || '').length + 160, 0);
+    }
     if (usedCharacters + characters > budget) flush();
     if (batches.length >= maxBatches) break;
-    batchUnits.push(unit);
+    batchUnits.push(candidateUnit);
     usedCharacters += characters;
   }
   flush();
@@ -536,9 +606,28 @@ function renderExtractiveAnswer(evidence) {
 function conversationText(context) {
   return (context.messages || []).map((message) => `${message.role.toUpperCase()}: ${compact(message.content, 1800)}`).join('\n\n');
 }
+function isSimpleGreeting(question) {
+  const text = String(question || '').normalize('NFKC').trim().toLocaleLowerCase();
+  return /^(?:hi|hello|hey|namaste|namaskaram|good (?:morning|afternoon|evening)|ok|okay|thanks|thank you)[!.,?\s]*$/iu.test(text);
+}
+
+function quickGreetingReply(question) {
+  const text = String(question || '').normalize('NFKC').trim().toLocaleLowerCase();
+  if (/^(?:thanks|thank you)/iu.test(text)) {
+    return "You're welcome! Let me know whenever you'd like to explore Shri Datta Swami's teachings further.";
+  }
+  if (/^(?:ok|okay)/iu.test(text)) {
+    return "Got it \u2014 feel free to ask your next question whenever you're ready.";
+  }
+  const opener = /^namaste|^namaskaram/iu.test(text) ? 'Namaste!' : /^good /iu.test(text) ? `${text.replace(/[!.,?\s]+$/u, '').replace(/^./u, (c) => c.toUpperCase())}!` : 'Hello!';
+  return `${opener} I'm **Datta Swami GPT**.
+
+Ask me anything about Shri Datta Swami's discourses, Q&A, miracles, songs, or spiritual philosophy \u2014 or hold a follow-up discussion.`;
+}
+
 function isCasual(question) {
   const text = String(question || '').normalize('NFKC').trim().toLocaleLowerCase();
-  return /^(hi|hello|hey|thanks|thank you|good (morning|afternoon|evening)|who are you|what can you do)[.!?\s]*$/u.test(text);
+  return isSimpleGreeting(text) || /^(?:(?:hi|hello|hey|namaste)[!.,\s]*)?(?:who are you|what are you|what can you do)(?:\s+and\s+how\s+can\s+you\s+help(?:\s+me)?)?[.!?\s]*$/iu.test(text);
 }
 
 function fallbackObjective(question, memory = {}) {
@@ -551,9 +640,9 @@ function fallbackObjective(question, memory = {}) {
   const citationBreadth = questionRequestsCitationBreadth(exactQuestion);
   const probes = advice ? [
     { text: exactQuestion, purpose: 'primary' },
-    { text: `Governing spiritual principle that determines the answer to: ${exactQuestion}`, purpose: 'relationship' },
-    { text: `Conditions, qualifications, and exceptions relevant to: ${exactQuestion}`, purpose: 'relationship' },
-    { text: `Counterevidence, warnings, or apparent alternatives concerning: ${exactQuestion}`, purpose: 'counterevidence' },
+    { text: `${exactQuestion} \u2014 Governing spiritual principle`, purpose: 'relationship' },
+    { text: `${exactQuestion} \u2014 Conditions, qualifications, and exceptions`, purpose: 'relationship' },
+    { text: `${exactQuestion} \u2014 Counterevidence, warnings, or alternatives`, purpose: 'counterevidence' },
   ] : questionFacets.length > 1 ? [
     { text: exactQuestion, purpose: quotation ? 'quotation' : 'primary' },
     ...questionFacets.map((facet) => ({ text: facet, purpose: 'primary' })),
@@ -602,8 +691,9 @@ function normalizeObjective(value, question, previousMemory) {
 }
 
 function embeddingText(query, format) {
-  if (String(format).startsWith('embeddinggemma-asymmetric-')) return `task: question answering | query: ${query}`;
-  return query;
+  const clean = foldDiacritics(String(query || '').trim());
+  if (String(format).startsWith('embeddinggemma-asymmetric-')) return `task: question answering | query: ${clean}`;
+  return clean;
 }
 function sourceQuestionEmbeddingText(value, format) {
   const text = String(value || '');
@@ -866,10 +956,15 @@ function renderAnswer(draft, evidence, relevantEvidence = evidence) {
 }
 
 class ResearchEngine {
-  constructor({ corpus, onCheckpoint = async () => {} }) {
+  constructor({ corpus, onCheckpoint = async () => {}, onCloudUsage = null }) {
     this.corpus = corpus;
     this.onCheckpoint = onCheckpoint;
+    this.onCloudUsage = onCloudUsage;
     this.topicCache = new Map();
+  }
+  withUsage(settings, turnId = null) {
+    if (!this.onCloudUsage || settings?.provider !== 'gemini') return settings;
+    return { ...settings, onCloudUsage: (ev) => Promise.resolve(this.onCloudUsage({ turnId, ...ev })).catch(() => undefined) };
   }
 
   async labelTopicClusters(clusters, settings, signal) {
@@ -880,8 +975,8 @@ class ResearchEngine {
       `[cluster ${cluster.clusterIndex}; documents=${cluster.count}]`,
       ...cluster.representatives.map((item) => `- ${compact(item.title, 240)}`),
     ].join('\n')).join('\n\n');
-    const response = await ollama.chatJson({
-      baseUrl: settings.ollamaBaseUrl, model: settings.chatModel, schema: topicLabelSchema(clusters.length),
+    const response = await chatProvider(settings).chatJson({
+      baseUrl: settings.ollamaBaseUrl, model: activeChatModelTag(settings), schema: topicLabelSchema(clusters.length),
       think: false, hardwarePreference: settings.hardwarePreference, signal,
       messages: [
         { role: 'system', content: 'Name each semantic corpus cluster with one concise topic. Use only the supplied corpus titles. Do not add doctrine, explanation, or outside knowledge. Return one label for every cluster_index.' },
@@ -903,7 +998,7 @@ class ResearchEngine {
     emit('status', { stage: 'searching', message: 'Reading the complete corpus topic index' });
     const [inspected, chatIdentity] = await Promise.all([
       this.corpus.inspect(settings.indexConnection),
-      ollama.modelIdentity({ baseUrl: settings.ollamaBaseUrl, model: settings.chatModel, signal }),
+      chatProvider(settings).modelIdentity({ baseUrl: settings.ollamaBaseUrl, model: activeChatModelTag(settings), signal }),
     ]);
     const contract = inspected.contract;
     const cacheKey = JSON.stringify(contract);
@@ -945,17 +1040,20 @@ class ResearchEngine {
     await this.corpus.validateEvidence(sources);
     const endContract = await this.corpus.currentContract();
     if (!sameFingerprint(contract, endContract)) throw new Error('The corpus changed during topic analysis; please retry.');
+    const modelTag = activeChatModelTag(settings);
     const stats = {
+      provider: settings.provider || 'ollama',
+      modelTag,
       durationMs: Math.round(performance.now() - started), answerMode: Number(settings.responseTemperature) === 0.1 ? 'verbatim-topic-analysis' : 'topic-analysis',
       corpusDocuments: clusters.reduce((sum, cluster) => sum + cluster.count, 0), topicCount: clusters.length,
       relevantCitations: sources.length, cacheHit,
     };
     const memory = { topic: 'corpus-wide recurring topics', entities: [...labels.values()].slice(0, 16), unresolved: [], preferences: [] };
     const objective = { standalone_question: question, intent: 'corpus_analysis', language: 'same as user', entities: [], facets: ['topic frequency'], probes: [], memory };
-    await this.onCheckpoint(turnId, { stats, objective, probes: [], modelTag: settings.chatModel, modelDigest: chatIdentity.digest,
-      modelOptions: { responseTemperature: settings.responseTemperature }, corpusFingerprint: contract });
+    await this.onCheckpoint(turnId, { stats, objective, probes: [], modelTag, modelDigest: chatIdentity.digest,
+      modelOptions: { provider: settings.provider || 'ollama', responseTemperature: settings.responseTemperature }, corpusFingerprint: contract });
     return { answer: lines.join('\n'), sources, memory, objective, probes: [], stats,
-      modelTag: settings.chatModel, modelDigest: chatIdentity.digest, corpusFingerprint: contract };
+      modelTag, modelDigest: chatIdentity.digest, corpusFingerprint: contract };
   }
 
   async plan(question, context, settings, signal) {
@@ -978,8 +1076,8 @@ class ResearchEngine {
       'Preserve exact quoted phrases. Keep the rolling memory concise and factual about the conversation, not about the corpus.',
     ].join(' ');
     try {
-      const response = await ollama.chatJson({
-        baseUrl: settings.ollamaBaseUrl, model: settings.chatModel, schema: plannerSchema, think: false,
+      const response = await chatProvider(settings).chatJson({
+        baseUrl: settings.ollamaBaseUrl, model: activeChatModelTag(settings), schema: plannerSchema, think: false,
         hardwarePreference: settings.hardwarePreference, signal,
         messages: [{ role: 'system', content: system }, { role: 'user', content: `Previous memory:\n${JSON.stringify(context.memory || {})}\n\nRecent dialogue:\n${conversationText(context)}\n\nLatest user message:\n${question}` }],
         options: { num_ctx: settings.contextTokens, num_predict: 700, ...(settings.benchmarkSeed != null ? { seed: settings.benchmarkSeed } : {}) },
@@ -1003,7 +1101,13 @@ class ResearchEngine {
 
   async retrieve(probes, contract, settings, signal, { channelLimit = 40, resultLimit = 60, fuseLimit = 60 } = {}) {
     const inputs = probes.map((probe) => embeddingText(probe.text, contract.embeddingFormatVersion));
-    const embedded = await ollama.embed({ baseUrl: settings.ollamaBaseUrl, model: settings.embeddingModel, texts: inputs, signal });
+    const embedded = await ollama.embed({
+      baseUrl: settings.ollamaBaseUrl,
+      model: settings.embeddingModel,
+      texts: inputs,
+      hardwarePreference: settings.hardwarePreference,
+      signal,
+    });
     for (const vector of embedded.embeddings) {
       if (vector.length !== Number(contract.embeddingDimension)) throw new Error(`Embedding dimension ${vector.length} does not match corpus dimension ${contract.embeddingDimension}`);
     }
@@ -1039,8 +1143,8 @@ class ResearchEngine {
       'Mark ambiguity honestly. For comparisons and contradictions, preserve evidence representing each side and distinguish opposition from qualification or reconciliation.',
       allowFollowups ? 'Request at most two searches only for a genuinely missing facet, counterexample, or comparison side.' : 'Do not request additional searches.',
     ].join(' ');
-    const response = await ollama.chatJson({
-      baseUrl: settings.ollamaBaseUrl, model: settings.chatModel, schema: adjudicationSchema,
+    const response = await chatProvider(settings).chatJson({
+      baseUrl: settings.ollamaBaseUrl, model: activeChatModelTag(settings), schema: adjudicationSchema,
       think: ['comparison', 'contradiction', 'quotation'].includes(objective.intent), hardwarePreference: settings.hardwarePreference, signal,
       messages: [{ role: 'system', content: system }, { role: 'user', content: `Research question:\n${objective.standalone_question}\nIntent: ${objective.intent}\nEntities: ${(objective.entities || []).join('; ')}\nFacets: ${(objective.facets || []).join('; ')}\n\nCandidate evidence:\n${evidencePrompt(candidates, 700)}` }],
       options: { num_ctx: settings.contextTokens, num_predict: 1500, ...(settings.benchmarkSeed != null ? { seed: settings.benchmarkSeed } : {}) },
@@ -1060,8 +1164,8 @@ class ResearchEngine {
       'Prefer the recorded answer when a source question meaningfully matches the user question. Use fewer selections when only a few passages truly help; never fill a quota.',
       allowFollowups ? 'Request at most two focused corpus searches only when a necessary facet is missing.' : 'Do not request additional searches.',
     ].filter(Boolean).join(' ');
-    const response = await ollama.chatJson({
-      baseUrl: settings.ollamaBaseUrl, model: settings.chatModel, schema: semanticShortlistSchema,
+    const response = await chatProvider(settings).chatJson({
+      baseUrl: settings.ollamaBaseUrl, model: activeChatModelTag(settings), schema: semanticShortlistSchema,
       think: false, hardwarePreference: settings.hardwarePreference, signal,
       messages: [{ role: 'system', content: system }, { role: 'user', content: `Research question:\n${objective.standalone_question}\nIntent: ${objective.intent}\nEntities: ${(objective.entities || []).join('; ')}\nFacets: ${(objective.facets || []).join('; ')}\n\nCandidate evidence:\n${evidencePrompt(candidates, 380)}` }],
       options: { num_ctx: settings.contextTokens, num_predict: 1300,
@@ -1150,8 +1254,8 @@ class ResearchEngine {
       simple ? 'Each paragraph must remain a bounded, independently supportable unit. Return an empty claims array because the complete paragraphs are verified directly.' : '',
       repair ? `This is a repair pass. Remove or narrow these unsupported claims: ${repair}` : '',
     ].filter(Boolean).join(' ');
-    return ollama.chatJson({
-      baseUrl: settings.ollamaBaseUrl, model: settings.chatModel, schema: simple ? simpleDraftSchema : draftSchema,
+    return chatProvider(settings).chatJson({
+      baseUrl: settings.ollamaBaseUrl, model: activeChatModelTag(settings), schema: simple ? simpleDraftSchema : draftSchema,
       think: ['comparison', 'contradiction'].includes(objective.intent), hardwarePreference: settings.hardwarePreference, signal,
       messages: [{ role: 'system', content: system }, { role: 'user', content: `Question:\n${objective.standalone_question}\nLanguage: ${objective.language}\nConversation memory:\n${JSON.stringify(context.memory || {})}\n\nAccepted evidence:\n${evidencePrompt(evidence)}` }],
       options: { num_ctx: settings.contextTokens, num_predict: simple ? 1400 : 1800,
@@ -1175,8 +1279,8 @@ class ResearchEngine {
       Number(settings.contextTokens) >= 12288 ? 'Use the broader context to return a developed answer whenever the complete sources contain several directly useful doctrinal paragraphs. Do not stop after finding one relevant sentence.' : '',
       `Return at most ${budget.selections} complete-paragraph selections and use fewer when fewer paragraphs directly answer the question. Never fill the quota. A shared word, entity, or broad topic is not enough: every selection must address the subject and relationship actually requested by the user. Set answerable=false only if no answer paragraph directly answers the question.`,
     ].filter(Boolean).join(' ');
-    return ollama.chatJson({
-      baseUrl: settings.ollamaBaseUrl, model: settings.chatModel, schema: paragraphSelectionSchema,
+    return chatProvider(settings).chatJson({
+      baseUrl: settings.ollamaBaseUrl, model: activeChatModelTag(settings), schema: paragraphSelectionSchema,
       think: false, hardwarePreference: settings.hardwarePreference, signal,
       messages: [{ role: 'system', content: system }, { role: 'user', content: `User question:\n${objective.standalone_question}\n\nComplete corpus answers:\n${completeAnswerParagraphPrompt(evidence)}` }],
       options: { num_ctx: settings.contextTokens, num_predict: 600,
@@ -1198,8 +1302,8 @@ class ResearchEngine {
       questionRequestsExamples(objective.standalone_question) ? 'The user requested examples, so a directly applicable example may support the answer.' : 'The user did not request examples. Classify anecdotes, personal experiences, and success stories as irrelevant even if they share the same desired outcome.',
       'Judge only the complete displayed paragraph. Use irrelevant for analogies, anecdotes, generic encouragement, neighboring topics, or background that does not determine the answer. Be selective, but never reject an applicable governing rule merely because it is broader than the user’s instance.',
     ].join(' ');
-    return ollama.chatJson({
-      baseUrl: settings.ollamaBaseUrl, model: settings.chatModel, schema: extractiveVerificationSchema,
+    return chatProvider(settings).chatJson({
+      baseUrl: settings.ollamaBaseUrl, model: activeChatModelTag(settings), schema: extractiveVerificationSchema,
       think: true, hardwarePreference: settings.hardwarePreference, signal,
       messages: [{ role: 'system', content: system }, { role: 'user', content: `User question:\n${objective.standalone_question}\nIntent: ${objective.intent}\nEntities: ${(objective.entities || []).join('; ')}\nFacets: ${(objective.facets || []).join('; ')}\n\nSelected exact quotations:\n${evidencePrompt(evidence, 1400)}` }],
       options: { num_ctx: settings.contextTokens, num_predict: Number(settings.contextTokens) >= 12288 ? 2000 : 1400,
@@ -1217,255 +1321,748 @@ class ResearchEngine {
       simple ? 'Return only the compact verdict fields required by the schema, with no explanations.' : 'Keep each reason under twelve words.',
       'Return exactly one verdict for every supplied claim index and paragraph index; never omit an index.',
     ].join(' ');
-    return ollama.chatJson({
-      baseUrl: settings.ollamaBaseUrl, model: settings.chatModel, schema: verificationSchemaFor(draft, simple),
+    return chatProvider(settings).chatJson({
+      baseUrl: settings.ollamaBaseUrl, model: activeChatModelTag(settings), schema: verificationSchemaFor(draft, simple),
       think: ['comparison', 'contradiction', 'quotation'].includes(objective.intent), hardwarePreference: settings.hardwarePreference, signal,
       messages: [{ role: 'system', content: system }, { role: 'user', content: `Question:\n${objective.standalone_question}\n\nAtomic claims:\n${draft.claims.map((claim, index) => `[C${index}] ${claim.text} | evidence=${claim.evidence_ids.join(',')}`).join('\n')}\n\nAnswer paragraphs (also verify every complete paragraph):\n${draft.paragraphs.map((paragraph, index) => `[P${index}] ${paragraph.text} | evidence=${paragraph.evidence_ids.join(',')}`).join('\n')}\n\nEvidence:\n${evidencePrompt(citedEvidence, simple ? 900 : 1100)}` }],
       options: { num_ctx: settings.contextTokens, num_predict: simple ? 280 : 1300, ...(settings.benchmarkSeed != null ? { seed: settings.benchmarkSeed } : {}) },
     });
   }
 
-  async casual(question, settings, signal) {
-    const response = await ollama.chat({
-      baseUrl: settings.ollamaBaseUrl, model: settings.chatModel, think: false, hardwarePreference: settings.hardwarePreference, signal,
-      messages: [{ role: 'system', content: 'You are GPT, a friendly local corpus researcher. Reply briefly. Do not make spiritual or factual corpus claims in this no-retrieval response.' }, { role: 'user', content: question }],
-      options: { num_ctx: settings.contextTokens, num_predict: 180, ...(settings.benchmarkSeed != null ? { seed: settings.benchmarkSeed } : {}) },
+  async extractSourcePoints(question, evidence, settings, signal) {
+    const items = (evidence || []).slice(0, 8);
+    if (!items.length) return null;
+    const schema = {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        sources: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              source_number: { type: 'integer' },
+              relevant: { type: 'boolean' },
+              points: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['source_number', 'relevant', 'points'],
+          },
+        },
+      },
+      required: ['sources'],
+    };
+    const promptBody = items.map((item, idx) =>
+      `[Source ${idx + 1}] ${compact(item.title || item.sourceId, 180)}\n${compact(String(item.excerpt || '').trim(), 2200)}`
+    ).join('\n\n');
+    const res = await chatProvider(settings).chatJson({
+      baseUrl: settings.ollamaBaseUrl,
+      model: activeChatModelTag(settings),
+      schema,
+      think: false,
+      hardwarePreference: settings.hardwarePreference,
+      signal,
+      messages: [
+        {
+          role: 'system',
+          content: 'You analyze retrieved spiritual teachings source-by-source. For EVERY source_number 1..N: decide if it genuinely helps answer the User Question (relevant=true/false). If relevant=true, extract EVERY distinct scriptural, logical, symbolic, historical, and practical point taught in THAT specific source (including Sanskrit terms, scripture citations, analogies explained accurately, misconceptions debunked, practical impacts, and alternatives recommended). Keep each source strictly separate and accurate to its source_number. Return JSON only.',
+        },
+        {
+          role: 'user',
+          content: `User Question: ${question}\n\nPassages:\n${promptBody}`,
+        },
+      ],
+      options: {
+        num_ctx: settings.contextTokens,
+        num_predict: 1400,
+        temperature: 0.1,
+        ...(settings.benchmarkSeed != null ? { seed: settings.benchmarkSeed } : {}),
+      },
     });
-    return { answer: response.content, sources: [], memory: {}, objective: fallbackObjective(question), probes: [], stats: { casual: true, model: response.metrics } };
+    const list = Array.isArray(res.value?.sources) ? res.value.sources : [];
+    const usable = list.filter((entry) => entry && entry.relevant && Array.isArray(entry.points) && entry.points.length);
+    return usable.length ? usable : null;
   }
 
-  async run({ turnId, question, context, settings, signal, emit }) {
+  async casual(question, context, settings, signal, emit = () => {}) {
+    if (isSimpleGreeting(question) && settings.benchmarkSeed == null) {
+      const quickAnswer = quickGreetingReply(question);
+      emit('delta', { delta: quickAnswer, content: quickAnswer });
+      if (settings.provider !== 'gemini' && typeof ollama.warmup === 'function' && typeof this.corpus?.searchProbe === 'function') {
+        void ollama.warmup({
+          baseUrl: settings.ollamaBaseUrl,
+          chatModel: settings.chatModel,
+          embeddingModel: settings.embeddingModel,
+          contextTokens: settings.contextTokens,
+          hardwarePreference: settings.hardwarePreference,
+        });
+      }
+      return {
+        answer: quickAnswer,
+        sources: [],
+        memory: context?.memory || {},
+        objective: fallbackObjective(question, context?.memory),
+        probes: [],
+        stats: { casual: true, instantGreeting: true },
+      };
+    }
+    const history = buildHistoryMessages(context, 4000);
+    const messages = [
+      {
+        role: 'system',
+        content: 'You are Datta Swami GPT \u2014 a friendly, helpful conversational assistant grounded in the local Shri Datta Swami corpus. Respond warmly and naturally in plain Markdown.',
+      },
+      ...history,
+      { role: 'user', content: question },
+    ];
+    const llm = chatProvider(settings);
+    const modelTag = activeChatModelTag(settings);
+    const response = typeof llm.chatStream === 'function'
+      ? await llm.chatStream({
+        baseUrl: settings.ollamaBaseUrl,
+        model: modelTag,
+        think: false,
+        hardwarePreference: settings.hardwarePreference,
+        signal,
+        messages,
+        options: {
+          num_ctx: settings.contextTokens,
+          num_predict: 360,
+          temperature: Math.max(0.3, Number(settings.responseTemperature) || 0.5),
+          ...(settings.benchmarkSeed != null ? { seed: settings.benchmarkSeed } : {}),
+        },
+        onDelta: (delta, full) => emit('delta', { delta, content: full }),
+      })
+      : await llm.chat({
+        baseUrl: settings.ollamaBaseUrl,
+        model: modelTag,
+        think: false,
+        hardwarePreference: settings.hardwarePreference,
+        signal,
+        messages,
+        options: {
+          num_ctx: settings.contextTokens,
+          num_predict: 360,
+          ...(settings.benchmarkSeed != null ? { seed: settings.benchmarkSeed } : {}),
+        },
+      });
+    const resolvedModelTag = response.metrics?.model || modelTag;
+    const promptTokens = Number(response.metrics?.promptEvalCount) || 0;
+    const outputTokens = (Number(response.metrics?.evalCount) || 0) + (Number(response.metrics?.thoughtsTokenCount) || 0);
+    const estimatedCostUsd = Number.isFinite(response.metrics?.estimatedCostUsd) ? response.metrics.estimatedCostUsd : null;
+    return {
+      answer: response.content,
+      sources: [],
+      memory: context?.memory || {},
+      objective: fallbackObjective(question, context?.memory),
+      probes: [],
+      modelTag: resolvedModelTag,
+      stats: {
+        provider: settings.provider || 'ollama',
+        modelTag: resolvedModelTag,
+        casual: true,
+        model: response.metrics,
+        generation: response.metrics,
+        ...(promptTokens ? { promptTokens } : {}),
+        ...(outputTokens ? { outputTokens } : {}),
+        ...(estimatedCostUsd != null ? { estimatedCostUsd } : {}),
+      },
+    };
+  }
+
+  async rewriteForConversation(question, context, settings, signal) {
+    const history = (context?.messages || []).slice(-6);
+    if (isMetaConversationTurn(question, context)) {
+      return {
+        needsRetrieval: false,
+        isFollowUp: true,
+        objective: fallbackObjective(question, context?.memory),
+        metrics: { metaTurn: true },
+      };
+    }
+    const qWords = String(question || '').trim().split(/\s+/u).filter(Boolean);
+    const needsResolution = history.length > 0 && (
+      /\b(it|that|this|he|his|him|they|their|those|these|them|former|latter|earlier|previous|above|same|you said|you mentioned|that point|that teaching|this teaching|elaborate|clarify)\b/iu.test(question) ||
+      /^(?:and |so |then |what about |how about |why |explain that|tell me more)/iu.test(String(question || '').trim()) ||
+      qWords.length <= 4
+    );
+    if (!history.length || !needsResolution) {
+      return {
+        needsRetrieval: true,
+        isFollowUp: false,
+        objective: fallbackObjective(question, context?.memory),
+        metrics: { heuristic: true },
+      };
+    }
+    const rewriteSchema = {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        needs_retrieval: { type: 'boolean' },
+        standalone_question: { type: 'string' },
+        probes: { type: 'array', minItems: 1, maxItems: 2, items: { type: 'string' } },
+      },
+      required: ['needs_retrieval', 'standalone_question', 'probes'],
+    };
+    const recentText = history.map((m) => `${m.role.toUpperCase()}: ${compact(m.content, 700)}`).join('\n');
+    try {
+      const res = await chatProvider(settings).chatJson({
+        baseUrl: settings.ollamaBaseUrl,
+        model: activeChatModelTag(settings),
+        schema: rewriteSchema,
+        think: false,
+        hardwarePreference: settings.hardwarePreference,
+        signal,
+        messages: [
+          {
+            role: 'system',
+            content: 'Rewrite follow-up user messages into a standalone corpus search question using the chat history. Set needs_retrieval=false ONLY if the user is merely asking to reformat, translate, or summarize what the assistant already wrote in chat history without needing any new teachings or facts. Keep probes concise (1 or 2 queries). Return JSON only.',
+          },
+          { role: 'user', content: `Chat history:\n${recentText}\n\nLatest user message:\n${question}` },
+        ],
+        options: {
+          num_ctx: Math.min(8192, Number(settings.contextTokens) || 8192),
+          num_predict: 180,
+          temperature: 0.1,
+          ...(settings.benchmarkSeed != null ? { seed: settings.benchmarkSeed } : {}),
+        },
+      });
+      const standalone = String(res.value?.standalone_question || question).trim() || question;
+      const probesList = [...new Set([standalone, ...(Array.isArray(res.value?.probes) ? res.value.probes : [])]
+        .map((p) => String(p || '').trim()).filter(Boolean))].slice(0, 2);
+      const baseObj = fallbackObjective(standalone, context?.memory);
+      const modelSkippedRetrieval = res.value?.needs_retrieval === false;
+      return {
+        needsRetrieval: (modelSkippedRetrieval || isMetaConversationTurn(standalone, context)) ? false : true,
+        isFollowUp: true,
+        objective: {
+          ...baseObj,
+          probes: probesList.map((text, idx) => ({ text, purpose: idx === 0 ? 'primary' : 'relationship' })),
+        },
+        metrics: res.metrics,
+      };
+    } catch (error) {
+      if (error?.name === 'AbortError') throw error;
+      return {
+        needsRetrieval: true,
+        isFollowUp: true,
+        objective: fallbackObjective(question, context?.memory),
+        metrics: { fallback: true, error: error.message },
+      };
+    }
+  }
+
+  async run({ turnId, question, context, settings: rawSettings, signal, emit = () => {} }) {
+    const settings = this.withUsage(rawSettings, turnId);
     const started = performance.now();
     if (isCasual(question)) {
-      emit('status', { stage: 'answering', message: 'Preparing a response' });
-      return this.casual(question, settings, signal);
+      emit('status', { stage: 'answering', message: 'Replying' });
+      return this.casual(question, context, settings, signal, emit);
     }
-    const recurringTopicFollowup = context?.memory?.topic === 'corpus-wide recurring topics' &&
-      /\b(again|more|fewer|top|show|list|topics?|themes?|subjects?|\d{1,2})\b/iu.test(String(question || ''));
+    const cleanQ = String(question || '').trim();
+    const recurringTopicFollowup = context?.memory?.topic === 'corpus-wide recurring topics' && (
+      /\b(?:show|list|give|display)\s+(?:me\s+)?(?:the\s+)?(?:top\s+)?\d{1,2}\s+(?:topics?|themes?|subjects?)\b/iu.test(cleanQ) ||
+      /\b(?:more|fewer|again|top)\s+(?:recurring\s+|frequent\s+)?(?:topics?|themes?|subjects?)\b/iu.test(cleanQ) ||
+      /^(?:show\s+)?(?:top\s+)?\d{1,2}\s*(?:topics?|themes?|subjects?)?[.!?\s]*$/iu.test(cleanQ) ||
+      /^(?:show\s+)?(?:again|more|fewer)[.!?\s]*$/iu.test(cleanQ)
+    );
     if (isFrequentTopicsRequest(question) || recurringTopicFollowup) {
       return this.runFrequentTopics({ turnId, question, settings, signal, emit });
     }
+
     for (let corpusAttempt = 0; corpusAttempt < 2; corpusAttempt += 1) {
-      emit('status', { stage: 'understanding', message: 'Understanding the question' });
-      const [inspected, embeddingIdentity, chatIdentity, planned] = await Promise.all([
+      emit('status', { stage: 'understanding', message: 'Understanding your message' });
+      const activeModel = activeChatModelTag(settings);
+      const [inspected, chatIdentity, rewritten] = await Promise.all([
         this.corpus.inspect(settings.indexConnection),
-        ollama.modelIdentity({ baseUrl: settings.ollamaBaseUrl, model: settings.embeddingModel, signal }),
-        ollama.modelIdentity({ baseUrl: settings.ollamaBaseUrl, model: settings.chatModel, signal }),
-        this.plan(question, context, settings, signal),
+        chatProvider(settings).modelIdentity({ baseUrl: settings.ollamaBaseUrl, model: activeModel, signal }),
+        this.rewriteForConversation(question, context, settings, signal),
       ]);
       const startContract = inspected.contract;
-      if (startContract.embeddingModelDigest && embeddingIdentity.digest !== startContract.embeddingModelDigest) {
-        throw Object.assign(new Error('The installed EmbeddingGemma weights do not match the corpus index. GPT will not mix embedding spaces.'), { statusCode: 409 });
-      }
-      const objective = planned.objective;
-      await this.onCheckpoint(turnId, { objective, probes: objective.probes, modelTag: settings.chatModel, modelDigest: chatIdentity.digest,
-        modelOptions: { numCtx: settings.contextTokens, numBatch: 256, responseTemperature: settings.responseTemperature, thinking: 'adaptive' }, corpusFingerprint: startContract });
-
-      emit('status', { stage: 'searching', message: `Searching the corpus with ${objective.probes.length} focused ${objective.probes.length === 1 ? 'query' : 'queries'}` });
-      const retrievalStarted = performance.now();
-      const contextEvidenceBudget = evidenceBudgetForContext(settings.contextTokens);
-      const retrievalBudget = {
-        channelLimit: contextEvidenceBudget.channelLimit, resultLimit: contextEvidenceBudget.resultLimit,
-        fuseLimit: contextEvidenceBudget.fuseLimit,
-      };
-      const initial = await this.retrieve(objective.probes, startContract, settings, signal, retrievalBudget);
-      const sourceQuestionRerank = await this.rerankSourceQuestions(initial.candidates, objective.standalone_question,
-        initial.queryEmbeddings, startContract, settings, signal);
-      let retrievalMs = performance.now() - retrievalStarted;
-      const candidateLimit = contextEvidenceBudget.candidates;
-      let candidates = labelCandidates(sourceQuestionRerank.candidates, candidateLimit);
-      if (!candidates.length) return { answer: ABSTENTION, sources: [], memory: objective.memory, objective, probes: objective.probes,
-        stats: { durationMs: Math.round(performance.now() - started), retrievalMs: Math.round(retrievalMs), candidates: 0, abstained: true } };
-
-      let adjudicated;
-      let extraSearches = [];
-      let followupReviewError = null;
-      let accepted;
-      const reviewLimit = contextEvidenceBudget.reviewed;
-      let reviewCandidates = candidates.slice(0, reviewLimit);
-      emit('status', { stage: 'reading', message: 'Opening likely question-and-answer matches before judging them' });
-      reviewCandidates = await this.expandQuestionAnswerDiscoveries(reviewCandidates, contextEvidenceBudget.questionExpansions);
-      const allowFollowups = ['advice', 'comparison', 'contradiction', 'quotation'].includes(objective.intent) ||
-        (objective.facets || []).length > 1 || objective.source_breadth_requested;
-      const useShortlist = ['direct', 'advice'].includes(objective.intent);
-      adjudicated = await this.semanticReviewBatches(objective, reviewCandidates, settings, signal, {
-        useShortlist, allowFollowups, batchSize: contextEvidenceBudget.reviewBatchSize, emit,
+      const effectiveEmbeddingModel = startContract.embeddingModel || settings.embeddingModel || 'bge-m3';
+      const effectiveSettings = { ...settings, embeddingModel: effectiveEmbeddingModel };
+      const embeddingIdentity = await ollama.modelIdentity({
+        baseUrl: effectiveSettings.ollamaBaseUrl,
+        model: effectiveEmbeddingModel,
+        signal,
       });
-      extraSearches = (adjudicated.value.requested_searches || []).slice(0, 2)
-        .map((item) => ({ text: String(item.query || '').trim().slice(0, 500), purpose: item.purpose })).filter((item) => item.text);
-      if (useShortlist && !objective.source_breadth_requested && (objective.facets || []).length <= 1 &&
-        shortlistCoreSourceCount(adjudicated.value, reviewCandidates) >= 4) extraSearches = [];
-      if (extraSearches.length) {
-        emit('status', { stage: 'searching', message: `Running ${extraSearches.length} targeted follow-up ${extraSearches.length === 1 ? 'search' : 'searches'}` });
-        try {
-          const followupStarted = performance.now();
-          const followup = await this.retrieve(extraSearches, startContract, settings, signal, retrievalBudget);
-          retrievalMs += performance.now() - followupStarted;
-          const followupRerank = await this.rerankSourceQuestions(followup.candidates, objective.standalone_question,
-            [...initial.queryEmbeddings, ...followup.queryEmbeddings], startContract, settings, signal);
-          const reviewedIdentities = new Set(reviewCandidates.map((item) => `${item.sourceId}:${item.passageIndex}`));
-          let followupCandidates = followupRerank.candidates.filter((item) => !reviewedIdentities.has(`${item.sourceId}:${item.passageIndex}`))
-            .slice(0, contextEvidenceBudget.followupReviewed)
-            .map((item, index) => ({ ...item, evidenceId: `F${index + 1}` }));
-          followupCandidates = await this.expandQuestionAnswerDiscoveries(followupCandidates,
-            Math.min(contextEvidenceBudget.questionExpansions, contextEvidenceBudget.followupReviewed));
-          emit('status', { stage: 'comparing', message: `Semantically reviewing ${followupCandidates.length} new follow-up passages` });
-          const followupAdjudicated = await this.semanticReviewBatches(objective, followupCandidates, settings, signal, {
-            useShortlist, allowFollowups: false, batchSize: contextEvidenceBudget.followupReviewed, emit,
-          });
-          adjudicated = mergeSemanticReviewResults(adjudicated, followupAdjudicated, useShortlist);
-          reviewCandidates = [...reviewCandidates, ...followupCandidates];
-        } catch (error) {
-          if (error?.name === 'AbortError') throw error;
-          followupReviewError = error.message;
-          emit('status', { stage: 'reading', message: 'Optional follow-up review was unavailable; continuing with the completed broad evidence review' });
+      if (startContract.embeddingModelDigest && embeddingIdentity.digest &&
+          embeddingIdentity.digest !== startContract.embeddingModelDigest) {
+        throw Object.assign(
+          new Error(`The installed embedding model (${effectiveEmbeddingModel}) weights do not match the corpus index contract.`),
+          { statusCode: 409 },
+        );
+      }
+
+      const objective = rewritten.objective;
+      const budget = evidenceBudgetForContext(settings.contextTokens);
+      await this.onCheckpoint(turnId, {
+        objective,
+        probes: rewritten.needsRetrieval ? objective.probes : [],
+        modelTag: activeModel,
+        modelDigest: chatIdentity.digest,
+        modelOptions: { provider: settings.provider || 'ollama', numCtx: settings.contextTokens, responseTemperature: settings.responseTemperature, mode: 'conversational-rag' },
+        corpusFingerprint: startContract,
+      });
+
+      let retrievalMs = 0;
+      let candidates = [];
+      let relevantCandidates = [];
+      let expandedEvidence = [];
+      let embeddingMetrics = null;
+      let degradedProbes = 0;
+
+      if (rewritten.needsRetrieval) {
+        emit('status', {
+          stage: 'searching',
+          message: `Searching Datta Swami teachings (${objective.probes.length} ${objective.probes.length === 1 ? 'query' : 'queries'})`,
+        });
+        const retrievalStarted = performance.now();
+        const initial = await this.retrieve(objective.probes, startContract, effectiveSettings, signal, {
+          channelLimit: Math.min(60, budget.channelLimit),
+          resultLimit: Math.min(90, budget.resultLimit),
+          fuseLimit: Math.min(120, budget.fuseLimit),
+        });
+        retrievalMs = performance.now() - retrievalStarted;
+        embeddingMetrics = initial.embeddingMetrics;
+        degradedProbes = initial.degradedProbes || 0;
+        candidates = labelCandidates(initial.candidates, budget.candidates);
+
+        relevantCandidates = pruneDistractorCandidates(filterRelevantCandidates(candidates, {
+          embeddingModel: effectiveEmbeddingModel,
+          embeddingFormatVersion: startContract.embeddingFormatVersion,
+        }));
+        if (Number(settings.responseTemperature) !== 0.1 && relevantCandidates.length) {
+          emit('status', { stage: 'reading', message: 'Reading full teachings for accurate context' });
+          expandedEvidence = typeof this.corpus.expandDistinctSources === 'function'
+            ? await this.corpus.expandDistinctSources(relevantCandidates, budget.conversationalSources, budget.maxExcerptChars)
+            : await this.expandSelected(relevantCandidates.slice(0, budget.conversationalSources), [], budget.conversationalSources);
         }
       }
-      accepted = useShortlist
-        ? shortlistedEvidence(reviewCandidates, adjudicated.value, contextEvidenceBudget.accepted)
-        : acceptedEvidence(reviewCandidates, adjudicated.value, objective, contextEvidenceBudget.accepted);
-      if (Number(settings.responseTemperature) === 0.1 && useShortlist) {
-        accepted = mergeSemanticAnchors(accepted, reviewCandidates.slice(0, 8), contextEvidenceBudget.accepted);
-      }
-      if (!accepted.length) return { answer: ABSTENTION, sources: [], memory: objective.memory, objective,
-        probes: [...objective.probes, ...extraSearches], stats: { durationMs: Math.round(performance.now() - started), retrievalMs: Math.round(retrievalMs), candidates: candidates.length,
-          semanticReview: adjudicated.metrics, abstained: true } };
 
-      const relevantEvidence = accepted;
-
-      const verbatimMode = Number(settings.responseTemperature) === 0.1;
-      let completeAnswerGroups = 0;
-      let completeAnswerBatches = [];
-      if (verbatimMode) {
-        emit('status', { stage: 'reading', message: 'Reading complete source answers and excluding recorded questions' });
-        const completeAnswers = await this.corpus.readCompleteAnswers(accepted);
-        completeAnswerGroups = completeAnswers.length;
-        completeAnswerBatches = packCompleteAnswerEvidenceBatches(completeAnswers, objective, settings.contextTokens,
-          contextEvidenceBudget.completeAnswerBatches).map((batch) => paragraphEvidenceFromBatch(batch));
-        accepted = completeAnswerBatches.flat();
-      } else {
-        emit('status', { stage: 'reading', message: 'Reading surrounding source passages' });
-        accepted = await this.expandSelected(accepted, adjudicated.value.expand_ids, 6);
-      }
-
-      if (verbatimMode) {
-        let extracted = { metrics: { batchCount: completeAnswerBatches.length, batches: [] } };
+      // Verbatim quote mode (temperature === 0.1): return verified exact Swami quotes with exact offsets.
+      if (Number(settings.responseTemperature) === 0.1) {
+        if (!relevantCandidates.length) {
+          const stats = {
+            provider: settings.provider || 'ollama',
+            modelTag: activeModel,
+            durationMs: Math.round(performance.now() - started),
+            retrievalMs: Math.round(retrievalMs),
+            candidates: candidates.length,
+            probes: objective.probes.length,
+            answerMode: 'verbatim',
+            abstained: true,
+          };
+          await this.onCheckpoint(turnId, { stats, objective, probes: objective.probes });
+          return {
+            answer: ABSTENTION, sources: [], memory: objective.memory, objective, probes: objective.probes,
+            stats, modelTag: activeModel, modelDigest: chatIdentity.digest, corpusFingerprint: startContract,
+          };
+        }
+        emit('status', { stage: 'extracting', message: 'Extracting exact verbatim quotes from the corpus' });
+        const topSeeds = relevantCandidates.slice(0, Math.min(16, budget.conversationalSources + 4));
+        const completeAnswers = await this.corpus.readCompleteAnswers(topSeeds);
+        const batchCount = Math.min(2, budget.completeAnswerBatches || 1);
+        const completeAnswerBatches = packCompleteAnswerEvidenceBatches(completeAnswers, objective, settings.contextTokens, batchCount)
+          .map((batch) => paragraphEvidenceFromBatch(batch));
+        const paragraphPool = completeAnswerBatches.flat().slice(0, Math.max(28, budget.selections * 2));
         let exactEvidence = [];
-        let extractedSelectionCount = 0;
-        for (let index = 0; index < completeAnswerBatches.length; index += 1) {
-          const batch = completeAnswerBatches[index];
-          emit('status', { stage: 'extracting', message: `Reading complete-answer batch ${index + 1} of ${completeAnswerBatches.length} word for word` });
+        let extractionError = null;
+        let extractionMetrics = null;
+        let verificationMetrics = null;
+        if (paragraphPool.length) {
           try {
-            const batchExtraction = await this.extractExactAnswers(objective, batch, settings, signal);
-            extracted.metrics.batches.push(batchExtraction.metrics);
-            extractedSelectionCount += batchExtraction.value?.selections?.length || 0;
-            const batchEvidence = validateParagraphSelections(batchExtraction.value, batch, contextEvidenceBudget.selections);
-            exactEvidence = mergeExactEvidence(exactEvidence, batchEvidence, contextEvidenceBudget.verificationCandidates);
+            const extracted = await this.extractExactAnswers(objective, paragraphPool, effectiveSettings, signal);
+            extractionMetrics = extracted.metrics;
+            exactEvidence = validateParagraphSelections(extracted.value, paragraphPool, budget.selections);
           } catch (error) {
-            if (error?.name === 'AbortError') throw error;
-            extracted.metrics.batches.push({ error: error.message });
+            if (error?.name === 'AbortError' || error?.statusCode) throw error;
+            extractionError = String(error?.message || 'Exact paragraph extraction failed');
           }
         }
-        exactEvidence = exactEvidence.map((item, index) => ({ ...item, evidenceId: `Q${index + 1}` }));
-        if (!exactEvidence.length) return { answer: ABSTENTION, sources: [], memory: objective.memory, objective,
-          probes: [...objective.probes, ...extraSearches], stats: { durationMs: Math.round(performance.now() - started), retrievalMs: Math.round(retrievalMs), candidates: candidates.length, accepted: accepted.length,
-            answerMode: 'verbatim', extraction: extracted.metrics, extractedSelections: extractedSelectionCount, validatedSelections: 0, abstained: true } };
-
-        emit('status', { stage: 'verifying', message: 'Verifying that every exact sentence answers the actual question' });
-        const extractedSourceGroups = [...new Set(exactEvidence.map((item) => String(item.sourceGroup || item.sourceId)))];
-        let exactVerification;
-        try {
-          exactVerification = await this.verifyExactAnswers(objective, exactEvidence, settings, signal);
-          exactEvidence = filterVerifiedExtractiveSelections(exactVerification.value, exactEvidence, contextEvidenceBudget.selections,
-            { allowExamples: questionRequestsExamples(objective.standalone_question) });
-        } catch (error) {
-          if (error?.name === 'AbortError') throw error;
-          exactVerification = { metrics: { error: error.message } };
-          exactEvidence = [];
+        if (exactEvidence.length) {
+          exactEvidence = exactEvidence.map((item, idx) => ({ ...item, evidenceId: `Q${idx + 1}` }));
+          emit('status', { stage: 'verifying', message: 'Verifying exact corpus paragraphs against your question' });
+          try {
+            const verified = await this.verifyExactAnswers(objective, exactEvidence, effectiveSettings, signal);
+            verificationMetrics = verified.metrics;
+            exactEvidence = filterVerifiedExtractiveSelections(verified.value, exactEvidence, budget.selections, {
+              allowExamples: questionRequestsExamples(objective.standalone_question),
+            });
+          } catch (error) {
+            if (error?.name === 'AbortError' || error?.statusCode) throw error;
+            // If structured verification fails on a local model, retain deterministic validated selections rather than crashing.
+            verificationMetrics = { skipped: true, error: String(error?.message || error) };
+          }
         }
-        if (!exactEvidence.length) return { answer: ABSTENTION, sources: [], memory: objective.memory, objective,
-          probes: [...objective.probes, ...extraSearches], stats: { durationMs: Math.round(performance.now() - started), retrievalMs: Math.round(retrievalMs), candidates: candidates.length, accepted: accepted.length, answerMode: 'verbatim', relevanceVerified: false, abstained: true } };
-
+        if (!exactEvidence.length) {
+          const stats = {
+            provider: settings.provider || 'ollama',
+            modelTag: activeModel,
+            durationMs: Math.round(performance.now() - started),
+            retrievalMs: Math.round(retrievalMs),
+            candidates: candidates.length,
+            probes: objective.probes.length,
+            answerMode: 'verbatim',
+            abstained: true,
+            ...(extractionError ? { extractionError } : {}),
+          };
+          await this.onCheckpoint(turnId, { stats, objective, probes: objective.probes });
+          return {
+            answer: ABSTENTION, sources: [], memory: objective.memory, objective, probes: objective.probes,
+            stats, modelTag: activeModel, modelDigest: chatIdentity.digest, corpusFingerprint: startContract,
+          };
+        }
+        exactEvidence = exactEvidence.map((item, idx) => ({ ...item, evidenceId: `Q${idx + 1}` }));
         const endContract = await this.corpus.currentContract();
         if (!sameFingerprint(startContract, endContract)) {
-          if (corpusAttempt === 0) { emit('status', { stage: 'searching', message: 'The corpus changed; refreshing evidence once' }); continue; }
+          if (corpusAttempt === 0) continue;
           throw new Error('The corpus changed repeatedly during this turn; please retry.');
         }
+        await this.corpus.validateEvidence(exactEvidence);
+        const rendered = renderExtractiveAnswer(exactEvidence);
+        const totalPromptTokens = (Number(extractionMetrics?.promptEvalCount) || 0) + (Number(verificationMetrics?.promptEvalCount) || 0);
+        const totalOutputTokens = (Number(extractionMetrics?.evalCount) || 0) + (Number(verificationMetrics?.evalCount) || 0);
+        const totalCostUsd = (Number(extractionMetrics?.estimatedCostUsd) || 0) + (Number(verificationMetrics?.estimatedCostUsd) || 0);
+        const stats = {
+          provider: settings.provider || 'ollama',
+          modelTag: activeModel,
+          durationMs: Math.round(performance.now() - started), retrievalMs: Math.round(retrievalMs),
+          candidates: candidates.length, accepted: exactEvidence.length, quotedSources: exactEvidence.length,
+          probes: objective.probes.length, answerMode: 'verbatim', abstained: false,
+          planning: rewritten.metrics, embedding: embeddingMetrics, degradedRetrievalProbes: degradedProbes,
+          ...(totalPromptTokens ? { promptTokens: totalPromptTokens } : {}),
+          ...(totalOutputTokens ? { outputTokens: totalOutputTokens } : {}),
+          ...(settings.provider === 'gemini' && totalCostUsd ? { estimatedCostUsd: Number(totalCostUsd.toFixed(6)) } : {}),
+        };
+        await this.onCheckpoint(turnId, { stats, objective, probes: objective.probes });
+        return { ...rendered, memory: objective.memory, objective, probes: objective.probes, stats,
+          modelTag: activeModel, modelDigest: chatIdentity.digest, corpusFingerprint: startContract };
+      }
+
+      // Conversational GPT Mode: carry over prior cited sources only for follow-ups/meta turns or alongside fresh matches.
+      const priorList = Array.isArray(context?.priorEvidence) ? context.priorEvidence : [];
+      const allowPriorCarryover = !rewritten.needsRetrieval || rewritten.isFollowUp || expandedEvidence.length > 0;
+      const mergedEvidence = mergeConversationEvidence(
+        expandedEvidence,
+        allowPriorCarryover ? priorList : [],
+        rewritten.needsRetrieval ? 3 : 6,
+        budget.conversationalSources,
+      );
+
+      // Enforce corpus-only abstention when retrieval was required and zero supporting passages exist.
+      if (rewritten.needsRetrieval && !mergedEvidence.length) {
+        emit('delta', { delta: ABSTENTION, content: ABSTENTION });
+        const stats = {
+          provider: settings.provider || 'ollama',
+          modelTag: activeModel,
+          durationMs: Math.round(performance.now() - started),
+          retrievalMs: Math.round(retrievalMs),
+          candidates: candidates.length,
+          accepted: 0,
+          relevantCitations: 0,
+          probes: objective.probes.length,
+          answerMode: 'conversational',
+          abstained: true,
+          planning: rewritten.metrics,
+          embedding: embeddingMetrics,
+          degradedRetrievalProbes: degradedProbes,
+        };
+        const memory = {
+          topic: objective.memory?.topic || String(objective.standalone_question || question).slice(0, 140),
+          entities: objective.entities || [],
+          unresolved: [],
+          preferences: context?.memory?.preferences || [],
+        };
+        await this.onCheckpoint(turnId, { stats, objective, probes: objective.probes });
+        return {
+          answer: ABSTENTION,
+          sources: [],
+          memory,
+          objective,
+          probes: objective.probes,
+          stats,
+          modelTag: activeModel,
+          modelDigest: chatIdentity.digest,
+          corpusFingerprint: startContract,
+        };
+      }
+
+      // Validate newly retrieved DB spans BEFORE streaming tokens so stale offsets trigger refresh before output begins.
+      const freshlyRetrieved = mergedEvidence.filter((item) => !item.fromPriorTurn);
+      if (freshlyRetrieved.length) {
         try {
-          await this.corpus.validateEvidence(exactEvidence);
+          await this.corpus.validateEvidence(freshlyRetrieved);
         } catch (error) {
-          if (corpusAttempt === 0) { emit('status', { stage: 'searching', message: 'A source span changed; refreshing evidence once' }); continue; }
+          if (corpusAttempt === 0) {
+            emit('status', { stage: 'searching', message: 'Corpus updated; refreshing once' });
+            continue;
+          }
           throw error;
         }
-        const rendered = renderExtractiveAnswer(exactEvidence);
-        const stats = {
-          durationMs: Math.round(performance.now() - started), retrievalMs: Math.round(retrievalMs), candidates: candidates.length,
-          reviewedCandidates: reviewCandidates.length, reviewBatches: adjudicated.metrics?.batchCount || 1,
-          accepted: accepted.length, completeAnswerGroups, completeAnswerBatches: completeAnswerBatches.length,
-          extractedSelections: extractedSelectionCount, quotedSources: exactEvidence.length, probes: objective.probes.length + extraSearches.length,
-          extractedSourceGroups, verifiedSourceGroups: [...new Set(exactEvidence.map((item) => String(item.sourceGroup || item.sourceId)))],
-          answerMode: 'verbatim', abstained: false, planning: planned.metrics, embedding: initial.embeddingMetrics,
-          degradedRetrievalProbes: initial.degradedProbes || 0,
-          sourceQuestionRerank: sourceQuestionRerank.metrics,
-          adjudication: adjudicated.metrics, extraction: extracted.metrics, exactVerification: exactVerification.metrics,
-          ...(followupReviewError ? { followupReviewError } : {}),
-        };
-        await this.onCheckpoint(turnId, { stats, objective, probes: [...objective.probes, ...extraSearches] });
-        return { ...rendered, memory: objective.memory, objective, probes: [...objective.probes, ...extraSearches], stats,
-          modelTag: settings.chatModel, modelDigest: chatIdentity.digest, corpusFingerprint: startContract };
       }
 
-      emit('status', { stage: 'drafting', message: 'Synthesizing the supported answer' });
-      let drafted = await this.draft(objective, context, accepted, settings, signal);
-      let draft = validateDraft(drafted.value, accepted.map((item) => item.evidenceId));
-      if (!draft.answerable) return { answer: ABSTENTION, sources: [], memory: objective.memory, objective,
-        probes: [...objective.probes, ...extraSearches], stats: { durationMs: Math.round(performance.now() - started), retrievalMs: Math.round(retrievalMs), candidates: candidates.length, accepted: accepted.length, abstained: true } };
+      const promptMessages = buildConversationalMessages({
+        question,
+        context,
+        evidence: mergedEvidence,
+        historyCharBudget: budget.historyCharBudget,
+        maxExcerptChars: budget.maxExcerptChars,
+        needsRetrieval: rewritten.needsRetrieval,
+      });
 
-      emit('status', { stage: 'verifying', message: 'Verifying every substantive claim' });
-      let verified = await this.verify(objective, draft, accepted, settings, signal);
-      let unsupported = unsupportedClaims(draft, verified.value);
-      if (unsupported.length) {
-        const supportedBeforeRepair = pruneUnsupportedDraft(draft, verified.value);
-        if (supportedBeforeRepair.answerable) {
-          draft = supportedBeforeRepair;
-        } else {
-          drafted = await this.draft(objective, context, accepted, settings, signal,
-            unsupported.map((item) => item.claim.text).join(' | '));
-          draft = validateDraft(drafted.value, accepted.map((item) => item.evidenceId));
-          if (draft.answerable) {
-            verified = await this.verify(objective, draft, accepted, settings, signal);
-            unsupported = unsupportedClaims(draft, verified.value);
-            if (unsupported.length) draft = pruneUnsupportedDraft(draft, verified.value);
-          }
-        }
-        if (!draft.answerable) return { answer: ABSTENTION, sources: [], memory: objective.memory, objective,
-          probes: [...objective.probes, ...extraSearches], stats: { durationMs: Math.round(performance.now() - started), retrievalMs: Math.round(retrievalMs), repaired: true, unsupported: unsupported.length, abstained: true } };
-      }
+      emit('status', { stage: 'drafting', message: 'Writing response' });
+      const llm = chatProvider(settings);
+      const response = typeof llm.chatStream === 'function'
+        ? await llm.chatStream({
+          baseUrl: settings.ollamaBaseUrl,
+          model: activeModel,
+          think: false,
+          hardwarePreference: settings.hardwarePreference,
+          signal,
+          messages: promptMessages,
+          options: {
+            num_ctx: settings.contextTokens,
+            num_predict: 2048,
+            temperature: Number(settings.responseTemperature) || 0.5,
+            top_p: 0.9,
+            top_k: 40,
+            ...(settings.benchmarkSeed != null ? { seed: settings.benchmarkSeed } : {}),
+          },
+          onFallback: ({ from, to, reason }) => emit('status', { stage: 'drafting', message: `${from} ${reason || 'unavailable'}; switching to ${to}` }),
+          onDelta: (delta, full) => emit('delta', { delta, content: full }),
+        })
+        : await llm.chat({
+          baseUrl: settings.ollamaBaseUrl,
+          model: activeModel,
+          think: false,
+          hardwarePreference: settings.hardwarePreference,
+          signal,
+          messages: promptMessages,
+          options: {
+            num_ctx: settings.contextTokens,
+            num_predict: 2048,
+            temperature: Number(settings.responseTemperature) || 0.5,
+            top_p: 0.9,
+            top_k: 40,
+            ...(settings.benchmarkSeed != null ? { seed: settings.benchmarkSeed } : {}),
+          },
+        });
 
       const endContract = await this.corpus.currentContract();
       if (!sameFingerprint(startContract, endContract)) {
-        if (corpusAttempt === 0) { emit('status', { stage: 'searching', message: 'The corpus changed; refreshing evidence once' }); continue; }
+        if (corpusAttempt === 0) {
+          emit('reset', { message: 'Corpus updated; refreshing answer' });
+          emit('status', { stage: 'searching', message: 'Corpus updated; refreshing once' });
+          continue;
+        }
         throw new Error('The corpus changed repeatedly during this turn; please retry.');
       }
-      try {
-        await this.corpus.validateEvidence([...accepted, ...relevantEvidence]);
-      } catch (error) {
-        if (corpusAttempt === 0) { emit('status', { stage: 'searching', message: 'A source span changed; refreshing evidence once' }); continue; }
-        throw error;
-      }
-      const rendered = renderAnswer(draft, accepted, relevantEvidence);
-      const stats = {
-        durationMs: Math.round(performance.now() - started), retrievalMs: Math.round(retrievalMs), candidates: candidates.length, accepted: accepted.length,
-        relevantCitations: rendered.sources.length,
-        probes: objective.probes.length + extraSearches.length, repaired: Boolean(unsupported.length), abstained: false,
-        planning: planned.metrics, embedding: initial.embeddingMetrics, drafting: drafted.metrics, verification: verified.metrics,
+
+      const rendered = finalizeStreamedCitations(response.content, mergedEvidence);
+      const memory = {
+        topic: objective.memory?.topic || String(objective.standalone_question || question).slice(0, 140),
+        entities: objective.entities || [],
+        unresolved: [],
+        preferences: context?.memory?.preferences || [],
       };
-      await this.onCheckpoint(turnId, { stats, objective, probes: [...objective.probes, ...extraSearches] });
-      return { ...rendered, memory: draft.memory || objective.memory, objective, probes: [...objective.probes, ...extraSearches], stats,
-        modelTag: settings.chatModel, modelDigest: chatIdentity.digest, corpusFingerprint: startContract };
+      const resolvedModelTag = response.metrics?.model || activeModel;
+      const promptTokens = Number(response.metrics?.promptEvalCount) || 0;
+      const outputTokens = (Number(response.metrics?.evalCount) || 0) + (Number(response.metrics?.thoughtsTokenCount) || 0);
+      const estimatedCostUsd = Number.isFinite(response.metrics?.estimatedCostUsd) ? response.metrics.estimatedCostUsd : null;
+      const stats = {
+        provider: settings.provider || 'ollama',
+        modelTag: resolvedModelTag,
+        durationMs: Math.round(performance.now() - started),
+        retrievalMs: Math.round(retrievalMs),
+        candidates: candidates.length,
+        accepted: rendered.sources.length,
+        relevantCitations: rendered.sources.length,
+        probes: rewritten.needsRetrieval ? objective.probes.length : 0,
+        answerMode: 'conversational',
+        abstained: false,
+        planning: rewritten.metrics,
+        embedding: embeddingMetrics,
+        degradedRetrievalProbes: degradedProbes,
+        generation: response.metrics,
+        ...(promptTokens ? { promptTokens } : {}),
+        ...(outputTokens ? { outputTokens } : {}),
+        ...(estimatedCostUsd != null ? { estimatedCostUsd } : {}),
+      };
+      await this.onCheckpoint(turnId, { stats, objective, probes: rewritten.needsRetrieval ? objective.probes : [] });
+      return {
+        answer: rendered.answer,
+        sources: rendered.sources,
+        memory,
+        objective,
+        probes: rewritten.needsRetrieval ? objective.probes : [],
+        stats,
+        modelTag: resolvedModelTag,
+        modelDigest: chatIdentity.digest,
+        corpusFingerprint: startContract,
+      };
     }
     throw new Error('Unable to complete the turn against a stable corpus snapshot');
   }
+}
+
+function filterRelevantCandidates(candidates, { embeddingModel = '', embeddingFormatVersion = '' } = {}) {
+  const isEmbeddingGemma = /embeddinggemma/iu.test(String(embeddingModel || '')) || String(embeddingFormatVersion || '').startsWith('embeddinggemma-');
+  const minSim = isEmbeddingGemma ? 0.45 : 0.52;
+  return (candidates || []).filter((item) => {
+    const sim = Number(item.scores?.denseSimilarity ?? item.similarity ?? 0);
+    const lex = Number(item.scores?.lexical ?? item.lexicalScore ?? 0);
+    const channels = item.channels || [];
+    return sim >= minSim || lex > 0.05 || channels.includes('exact_phrase') || channels.includes('title_discovery') || channels.includes('question_discovery_lexical');
+  });
+}
+
+function pruneDistractorCandidates(candidates) {
+  const list = candidates || [];
+  const getSim = (item) => Number(item.scores?.denseSimilarity ?? item.similarity ?? 0);
+  const hasExact = (item) => (item.channels || []).includes('exact_phrase');
+  const hasLexAnchor = (item) => {
+    const lex = Number(item.scores?.lexical ?? item.lexicalScore ?? 0);
+    const channels = item.channels || [];
+    return lex >= 0.02 || hasExact(item) || channels.includes('title_discovery') || channels.includes('question_discovery_lexical');
+  };
+  const strongSemanticLex = list.filter((item) => hasLexAnchor(item) && getSim(item) >= 0.5);
+  if (strongSemanticLex.length >= 3) {
+    return list.filter((item) => hasExact(item) || (hasLexAnchor(item) && getSim(item) >= 0.48) || getSim(item) >= 0.65);
+  }
+  const lexicalMatches = list.filter(hasLexAnchor);
+  if (lexicalMatches.length < 3) return list;
+  return list.filter((item) => hasLexAnchor(item) || getSim(item) >= 0.65);
+}
+
+function isMetaConversationTurn(question, context) {
+  if (!(context?.messages || []).length) return false;
+  const q = String(question || '').normalize('NFKC').trim().toLocaleLowerCase();
+  return /\b(summarize (?:this|our|that|the above|what we)|recap|shorter|simpler words|bullet points|translate (?:this|that|it)|rephrase|rewrite (?:that|this|your)|what did (?:you|i) just)\b/iu.test(q);
+}
+
+function buildHistoryMessages(context, charBudget = 12000) {
+  const messages = Array.isArray(context?.messages) ? context.messages : [];
+  const selected = [];
+  let used = 0;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (!m || !['user', 'assistant'].includes(m.role)) continue;
+    const content = compact(String(m.content || '').trim(), 3200);
+    if (!content) continue;
+    if (used + content.length > charBudget && selected.length >= 2) break;
+    selected.push({ role: m.role, content });
+    used += content.length;
+    if (selected.length >= 18) break;
+  }
+  return selected.reverse();
+}
+
+function mergeConversationEvidence(fresh, prior, maxPrior = 3, maxTotal = 10) {
+  const merged = [];
+  const seen = new Set();
+  for (const item of fresh || []) {
+    const id = `${item.sourceId}:${item.passageIndex ?? 0}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    merged.push({ ...item, fromPriorTurn: false });
+    if (merged.length >= maxTotal) return merged;
+  }
+  let addedPrior = 0;
+  for (const item of prior || []) {
+    if (addedPrior >= maxPrior || merged.length >= maxTotal) break;
+    const id = `${item.sourceId}:${item.passageIndex ?? 0}`;
+    if (seen.has(id) || !item.excerpt) continue;
+    seen.add(id);
+    merged.push({
+      ...item,
+      start: Number(item.start) || 0,
+      end: Number(item.end) || String(item.excerpt || '').length,
+      fromPriorTurn: true,
+    });
+    addedPrior += 1;
+  }
+  return merged;
+}
+
+function buildConversationalMessages({ question, context, evidence, extractedNotes = null, historyCharBudget = 12000, maxExcerptChars = 2000, needsRetrieval = true }) {
+  const system = [
+    'You are Datta Swami GPT \u2014 a knowledgeable, articulate conversational AI assistant whose authoritative brain for Shri Datta Swami\'s teachings, scriptures, discourses, miracles, songs, and spiritual answers is the local database.',
+    'Guidelines:',
+    '1. Hold a natural, intelligent multi-turn conversation like ChatGPT. Remember earlier messages in the conversation, answer follow-ups directly, clarify or simplify when asked, and organize longer answers cleanly with Markdown headings or bullet points (avoid repetitive openings like "Based on the teachings provided").',
+    '2. Cite EVERY teaching, scriptural reference, logical point, or distinction drawn from the Retrieved Corpus Passages using inline bracketed numbers like [1] or [2] immediately after the sentence or clause (example: "Worshipping clay itself is not wrong [3], whereas saying farewell to God is condemned [2]."). Never omit [n] citations when answering from passages.',
+    '3. ONLY attribute a claim to source [n] if passage [n] explicitly states that point. Never attach general outside facts onto a citation [n], and preserve subtle clarifications faithfully instead of flattening what was defended vs what was condemned.',
+    '4. Strictly skip any retrieved passage whose actual topic does not address the user\'s question (never force tangential rituals or unrelated topics into the answer). If none of the passages address the user\'s premise, say so clearly instead of bending an unrelated passage.',
+    '5. Cover ALL distinct, relevant angles across the passages thoroughly: core principles, scriptural citations and Sanskrit meanings, logical fallacies or analogies, clarifications of misconceptions, symbolic inner meanings, and practical alternatives or guidance.',
+    '6. You may use your general English fluency and logic to connect ideas smoothly, but NEVER invent Shri Datta Swami quotes or attribute outside ideas to Swami.',
+    '7. When fresh Retrieved Corpus Passages are provided below for a new question, structure your reply directly from those passages (not copying outlines from earlier turns) and never attach earlier-turn claims to new citation numbers.',
+  ].join('\n');
+
+  const history = buildHistoryMessages(context, historyCharBudget);
+  const evidenceBlock = (evidence || []).map((item, index) => {
+    const num = index + 1;
+    const type = item.metadata?.source_type || 'teaching';
+    const date = item.metadata?.record_date ? ` | date=${String(item.metadata.record_date).slice(0, 10)}` : '';
+    const origin = item.fromPriorTurn ? ' | earlier_turn_source' : '';
+    const text = compact(String(item.excerpt || '').trim(), maxExcerptChars);
+    return `[${num}] ${compact(item.title || item.sourceId, 200)} (type=${type}${date}${origin})\n${text}`;
+  }).join('\n\n');
+
+  const analysisBlock = Array.isArray(extractedNotes) && extractedNotes.length
+    ? `\n\nVerified Per-Source Point Breakdown (synthesize ALL of these thoroughly with exact [source_number] citations):\n` +
+      extractedNotes.map((s) => `[Source ${s.source_number}]\n${s.points.map((p) => `- ${p}`).join('\n')}`).join('\n\n')
+    : '';
+
+  const userPrompt = evidenceBlock
+    ? `Retrieved Corpus Passages:\n\n${evidenceBlock}${analysisBlock}\n\n---\nUser Question:\n${question}\n\nFormatting reminder: Answer directly and naturally without robotic preambles, cover all relevant distinctions faithfully, and place inline bracketed citations like [1], [2] immediately after claims drawn from those numbered passages.`
+    : (needsRetrieval
+      ? `No closely matching passages were found in the local Shri Datta Swami database for this query. Do not invent teachings or answer out-of-corpus topics from general knowledge; clearly state that the local corpus does not contain enough directly supporting evidence.\n\nUser Question:\n${question}`
+      : question);
+
+  return [{ role: 'system', content: system }, ...history, { role: 'user', content: userPrompt }];
+}
+
+function finalizeStreamedCitations(rawAnswer, evidence) {
+  const list = Array.isArray(evidence) ? evidence : [];
+  let text = String(rawAnswer || '').trim()
+    .replace(/\[(\d+(?:\s*,\s*\d+)+)\]/gu, (_m, nums) => nums.split(',').map((n) => `[${n.trim()}]`).join(''));
+  const usedIndices = [];
+  // Collect valid 1-based [n] references in order of first appearance
+  for (const match of text.matchAll(/\[(\d+)\]/gu)) {
+    const idx = Number(match[1]);
+    if (idx >= 1 && idx <= list.length && !usedIndices.includes(idx)) usedIndices.push(idx);
+  }
+  const remap = new Map(usedIndices.map((origIdx, pos) => [origIdx, pos + 1]));
+  text = text.replace(/\[(\d+)\]/gu, (_full, numStr) => {
+    const mapped = remap.get(Number(numStr));
+    return mapped ? `[${mapped}]` : '';
+  }).replace(/[ \t]{2,}/gu, ' ').replace(/\s+([,.;:!?])/gu, '$1').trim();
+
+  const citedSources = usedIndices.map((origIdx, pos) => {
+    const item = list[origIdx - 1];
+    return {
+      ...item,
+      key: item.key || `${item.sourceId}:${item.passageIndex ?? 0}`,
+      citationNumber: pos + 1,
+      cited: true,
+      locator: buildLocator(item.metadata),
+    };
+  });
+  const citedSet = new Set(usedIndices);
+  const additionalSources = [];
+  list.forEach((item, idx) => {
+    const origIdx = idx + 1;
+    if (citedSet.has(origIdx)) return;
+    additionalSources.push({
+      ...item,
+      key: item.key || `${item.sourceId}:${item.passageIndex ?? 0}`,
+      citationNumber: citedSources.length + additionalSources.length + 1,
+      cited: false,
+      locator: buildLocator(item.metadata),
+    });
+  });
+
+  return { answer: text, sources: [...citedSources, ...additionalSources] };
 }
 
 module.exports = {
@@ -1477,4 +2074,5 @@ module.exports = {
   probeLimitForIntent, chunkItems, mergeSemanticReviewResults,
   plannerSchema, adjudicationSchema, semanticShortlistSchema, draftSchema, verificationSchema, simpleDraftSchema, simpleVerificationSchema,
   extractiveAnswerSchema, paragraphSelectionSchema, extractiveVerificationSchema, verificationSchemaFor,
+  filterRelevantCandidates, pruneDistractorCandidates, isMetaConversationTurn, buildHistoryMessages, mergeConversationEvidence, buildConversationalMessages, finalizeStreamedCitations,
 };

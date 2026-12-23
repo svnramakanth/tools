@@ -1,43 +1,36 @@
 # Local Corpus GPT
 
-Local Corpus GPT is a private, ChatGPT-style research tool for the existing spiritual corpus. It performs fast hybrid retrieval directly against PostgreSQL, reads and evaluates the retrieved answers with Qwen3 14B, verifies the response against exact corpus spans, and provides supporting citations.
+Local Corpus GPT is a ChatGPT-style research tool grounded in the local spiritual corpus. It performs fast hybrid retrieval directly against PostgreSQL using local Ollama embeddings (`bge-m3` or `embeddinggemma`), synthesizes or extracts exact corpus answers via either **local Ollama** (fully private, \$0) or an optional user-supplied **Google Gemini API** key, validates corpus spans against exact database offsets, and provides clickable citations.
 
 The UI name is **GPT**. It is a separate product from **Search Engine**, **Verbatim Selection**, and **Deep Search**.
 
 ## Design goals
 
-- Give accurate, developed answers from the local corpus rather than generic pretrained opinions.
+- Give accurate, developed answers grounded in the local corpus rather than generic pretrained opinions.
 - Understand follow-up questions and preserve conversational context.
 - Route corpus-wide recurring-topic requests through a complete-document clustering task instead of narrow retrieval.
-- Search multiple ways when one semantic query is insufficient.
-- Read complete source answers before selecting the relevant paragraphs.
-- Distinguish direct support from merely related text.
-- Handle comparisons, qualifications, and apparent contradictions.
-- Preserve exact wording at temperature `0.1`.
-- Attach citations to the claims they support without making citations the whole experience.
-- Abstain when the corpus does not contain enough evidence.
-- Run locally without paid APIs, cloud LLMs, web search, or Docker.
+- Search multiple ways (dense vector, lexical, exact-phrase, title, question discovery, and fuzzy matching) when one query is insufficient.
+- Preserve exact word-for-word corpus wording at temperature `0.1` with paragraph-level verification.
+- Attach clickable citations to supporting corpus spans and open the full source with exact highlighting.
+- Abstain when retrieval finds no directly supporting evidence in the local corpus.
+- Run fully locally by default with Ollama (no Docker or paid APIs required), with optional user-configured Gemini Cloud synthesis.
 
 ## Technology stack
 
 | Layer | Technology | Purpose |
 | --- | --- | --- |
-| Language runtime | Node.js | Server, orchestration, model client, database access, and tooling |
+| Language runtime | Node.js | Server, orchestration, model clients, database access, and tooling |
 | Backend | Express 5 | Standalone HTTP API, setup endpoints, static production UI, and NDJSON streams |
 | Frontend | React 19 | Chat interface, settings, conversation history, citations, and source drawer |
 | Frontend build | Vite 7 | Development server and production bundle |
-| Validation | Zod 4 plus deterministic server checks | Runtime settings, structured model responses, tool arguments, and evidence identity |
+| Validation | Deterministic server checks | Runtime settings, structured JSON schemas, tool arguments, and exact span identity |
 | Corpus database | PostgreSQL with pgvector and `pg_trgm` | Dense vector, full-text, exact-phrase, fuzzy, title, and question discovery |
-| Conversation database | PostgreSQL, database `spiritual_gpt`, schema `gpt` | Chats, turns, memory, evidence snapshots, settings, and benchmark results |
-| Local model runtime | Ollama | Runs both the embedding model and Qwen locally |
-| Embedding model | EmbeddingGemma | Embeds every retrieval probe and reranks stored source questions |
-| Chat/research model | Qwen3 14B | Planning, semantic adjudication, answer selection, synthesis, and verification |
-| Supported quantizations | `qwen3:14b-q4_K_M`, `qwen3:14b-q8_0` | User-selectable local accuracy/memory trade-off |
-| Streaming protocol | NDJSON over HTTP | Sends research status immediately and the answer only after verification |
-| Export | Browser print-ready HTML | Per-answer PDF, DOC, HTML, TXT, and complete-chat PDF |
+| Conversation database | PostgreSQL, database `spiritual_gpt`, schema `gpt` | Chats, turns, memory, evidence snapshots, settings, usage telemetry, and benchmark results |
+| Local embedding runtime | Ollama (`bge-m3` default, `embeddinggemma` supported) | Embeds every retrieval probe locally in both Local and Cloud chat modes |
+| Chat model providers | Local Ollama (default) or optional Google Gemini API | Streaming conversational synthesis, follow-up rewriting, and verbatim paragraph extraction/verification |
+| Streaming protocol | NDJSON over HTTP | Emits typed `status`, `delta`, `reset`, `answer`, `sources`, `done`, and `error` events |
+| Export | Browser print-ready HTML | Per-answer PDF, DOC, HTML, MD, TXT, and complete-chat PDF |
 | Tests | Node.js built-in test runner | Unit, integration, isolation, setup, export, retrieval, and route tests |
-
-No OpenAI API, cloud model, external web search, or Docker runtime is used.
 
 ## Product isolation
 
@@ -85,7 +78,7 @@ The reader is limited to `CONNECT`, schema `USAGE`, and `SELECT` on:
 - `semantic_qa.discovery_passages`
 - `semantic_qa.source_aliases`
 
-The corpus is treated as a versioned read-only contract. GPT requires `answer-unit-v5` and refuses research turns when required tables, privileges, or metadata are missing, the EmbeddingGemma format is unsupported, or the embedding contract is incompatible. It never imports Search Engine implementation code and never repairs or mutates the corpus.
+The corpus is treated as a versioned read-only contract. GPT supports `answer-unit-v5` through `answer-unit-v8` and refuses research turns when required tables, privileges, or metadata are missing, the embedding format is unsupported, or the embedding contract is incompatible. It never imports Search Engine implementation code and never repairs or mutates the corpus.
 
 ### Conversation database
 
@@ -128,7 +121,7 @@ All probes are embedded with EmbeddingGemma. PostgreSQL searches several channel
 - trigram word similarity for short fuzzy queries;
 - title and devotee-question discovery through `discovery_passages`.
 
-Results are fused with weighted reciprocal-rank fusion, deduplicated, capped per source group, and kept source-diverse. Vector retrieval uses `hnsw.ef_search = 200`. Every probe runs in a short read-only transaction.
+Results are fused with weighted reciprocal-rank fusion, deduplicated, capped per source group, and kept source-diverse. Vector retrieval uses `hnsw.ef_search = 100`. Every probe runs in a short read-only transaction.
 
 A question/title match can discover a source, but it cannot support the answer by itself. An answer-bearing corpus span must be accepted separately.
 
@@ -186,29 +179,27 @@ Conversation memory is updated during turn planning; there is no separate backgr
 
 | Context option | Intended use | Trade-off |
 | --- | --- | --- |
-| 8K | Normal questions and memory-safe operation | Lowest RAM use; default |
-| 12K | Broader research and larger comparisons | More evidence and longer runtime |
-| 16K | Maximum available local evidence budget | Highest RAM use and latency |
+| 8K | Compact memory and faster local turns | Lowest RAM use |
+| 12K | Broader research and multi-turn follow-ups | Balanced evidence and memory |
+| 16K | Default balanced research window | Recommended default |
+| 32K | Maximum available evidence and dialogue memory | Highest RAM use and latency |
 
 | Temperature | UI mode | Behavior |
 | --- | --- | --- |
-| `0.1` | Verbatim | Exact corpus paragraphs only; no paraphrasing |
-| `0.3` | Balanced | Conservative synthesis; default |
-| `0.5` | Natural | More fluent paraphrasing while remaining evidence-bound |
-| `0.7` | Interpretive | Most expressive cross-source synthesis, still verified |
+| `0.1` | Exact Quotes | Verified word-for-word corpus paragraphs only; no paraphrasing |
+| `0.3` | Focused | Conservative synthesis closely following source wording |
+| `0.5` | Balanced | Natural multi-source synthesis; default |
+| `0.7` | Expressive | Richer cross-source synthesis while staying evidence-bound |
 
 The allowed context and temperature values are validated on both client and server.
 
 ## Model and memory behavior
 
-- No Qwen model is selected implicitly during initial setup.
-- Both supported quantizations remain selectable in Settings.
-- EmbeddingGemma is normally kept alive for five minutes.
-- Qwen stays available across the calls within one research turn.
-- The default keeps Qwen warm for five minutes so conversational follow-ups avoid a full 14B-model reload; users can still select immediate unloading to release RAM.
-- An optional setting keeps Qwen warm for five minutes for faster subsequent turns.
-- Only one Qwen generation is allowed globally at a time; retrieval probes do not require a second Qwen instance.
-- Model changes apply to later turns and the previous model is explicitly unloaded.
+- Local Ollama models remain selectable in Settings (`qwen2.5:3b`, `gemma3:4b`, `qwen3:4b`, `qwen2.5:7b`, `qwen3:8b`, `qwen2.5:14b`, `qwen3:14b-q4_K_M`, `qwen3:14b-q8_0`, plus any installed Ollama chat model).
+- Optional Gemini Cloud models can be selected when the user explicitly supplies a Google AI Studio API key; embeddings and vector search always remain local through Ollama and PostgreSQL.
+- Ollama models default to a 45-minute warm cache (`keep_alive: "45m"`) so conversational follow-ups avoid reloading weights; users can enable immediate unloading after each turn in Setup.
+- Only one Ollama generation is allowed globally at a time via `GenerationQueue`.
+- Model changes apply to later turns and unload the previous model when idle.
 
 ## User interface
 
@@ -311,20 +302,23 @@ Open `http://localhost:8793`.
 
 ## Environment configuration
 
-The Setup UI keeps supplied database passwords and connection strings in process memory. Persisted settings have secrets removed. A service installation can use:
+The Setup UI keeps supplied PostgreSQL passwords and connection strings in process memory (persisted DB settings have secrets removed). If you configure a Google Gemini API key in Setup, the server saves `GEMINI_API_KEY` to local `gpt/.env.local` (restricted to `0600` permissions and ignored by Git) so it survives restarts. A service installation can use:
 
 | Variable | Purpose |
 | --- | --- |
 | `GPT_INDEX_URL` | Read-only PostgreSQL corpus connection string |
 | `GPT_CHAT_DATABASE_URL` | Conversation database connection string |
 | `GPT_OLLAMA_URL` | Loopback Ollama base URL |
-| `GPT_EMBEDDING_MODEL` | Embedding model tag; normally `embeddinggemma` |
-| `GPT_CHAT_MODEL` | Explicit allowlisted Qwen tag |
+| `GPT_EMBEDDING_MODEL` | Embedding model tag; default `bge-m3` |
+| `GPT_PROVIDER` | Chat provider: `ollama` (default) or `gemini` |
+| `GPT_CHAT_MODEL` | Local Ollama chat model tag |
+| `GPT_CLOUD_MODEL` | Optional Gemini Cloud model tag |
+| `GEMINI_API_KEY` | Optional Google AI Studio API key when using `gemini` provider |
 | `HOST` | Standalone loopback listener; default `127.0.0.1` |
 | `PORT` | Standalone port; default `8793` |
 | `TOOLS_AUTH_TOKEN` | Workspace/local API authentication when required by the host application |
 
-Signed download URLs and PostgreSQL passwords are redacted from surfaced errors.
+Signed download URLs, Gemini API keys, and PostgreSQL passwords are redacted from surfaced errors.
 
 ## API
 
@@ -447,15 +441,14 @@ Confirm Ollama and both databases are healthy, then inspect **Research details**
 
 ## Security and privacy
 
-- All inference and embeddings remain local through Ollama.
+- In default Local (Ollama) mode, all inference and embeddings remain 100% local.
+- In optional Cloud (Gemini) mode, embeddings and vector retrieval stay local, while retrieved passages and prompts are sent to Google's Gemini API using your supplied API key.
 - Corpus queries use a dedicated read-only PostgreSQL role.
 - Conversation writes use a different database and role.
-- Database credentials are never given to Qwen.
-- The model cannot execute SQL or read arbitrary files.
-- Raw chain-of-thought is never displayed or persisted.
-- Unverified drafts are withheld from the browser.
-- The standalone listener and Ollama URL are restricted to loopback hosts.
-- There is no web-search or cloud fallback.
+- Database credentials are never given to the model, and the model cannot execute SQL or read arbitrary files.
+- Raw `<think>` reasoning blocks are stripped and never displayed or persisted.
+- The standalone listener, Ollama URL, `Host`, and mutation `Origin` headers are restricted to loopback hosts.
+- When `TOOLS_AUTH_TOKEN` is set, the UI and benchmark script forward `x-tools-auth`.
 
 ## Current scope
 

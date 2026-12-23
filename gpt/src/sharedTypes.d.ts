@@ -1,4 +1,4 @@
-export type ResearchIntent = 'direct' | 'comparison' | 'contradiction' | 'quotation' | 'advice' | 'clarification';
+export type ResearchIntent = 'direct' | 'comparison' | 'contradiction' | 'quotation' | 'advice' | 'clarification' | 'corpus_analysis';
 
 export interface ResearchObjective {
   standalone_question: string;
@@ -36,6 +36,8 @@ export interface VerifiedClaim {
 
 export type TurnEvent =
   | { type: 'status'; turnId: string; stage: string; message: string }
+  | { type: 'delta'; turnId: string; delta: string; content: string }
+  | { type: 'reset'; turnId: string; message?: string }
   | { type: 'answer'; turnId: string; message: { id: string; role: 'assistant'; content: string; sources: EvidenceRef[] } }
   | { type: 'sources'; turnId: string; sources: EvidenceRef[] }
   | { type: 'done'; turnId: string; stats: Record<string, unknown>; objective: ResearchObjective; probes: ResearchObjective['probes'] }

@@ -1,5 +1,107 @@
 const { ConfigurablePool } = require('./postgres');
-const { RETRIEVAL_SCHEMA_VERSION, EMBEDDING_FORMATS } = require('./config');
+const { SUPPORTED_SCHEMA_VERSIONS, EMBEDDING_FORMATS } = require('./config');
+
+const SPIRITUAL_SYNONYMS = [
+  ['gayatri', 'gayathri', 'gayatree'],
+  ['savitri', 'savithri', 'savita', 'savitha'],
+  ['pravritti', 'pravrutti'],
+  ['nivritti', 'nivrutti'],
+  ['shankara', 'sankara', 'samkara', 'shankaracharya'],
+  ['datta', 'dattatreya', 'swami'],
+  ['bhakti', 'bhakthi', 'devotion'],
+  ['jnana', 'gnana', 'jnanam', 'gnanam', 'spiritual knowledge'],
+  ['karma', 'karmam', 'action'],
+  ['moksha', 'mukti', 'mukthi', 'liberation', 'salvation'],
+  ['atma', 'atman', 'athma', 'soul', 'jiva', 'jeeva'],
+  ['maya', 'mula maya', 'illusion'],
+  ['yajna', 'yagna', 'sacrifice'],
+  ['upanayanam', 'upanayana', 'sacred thread'],
+  ['sandhyavandanam', 'sandhyavandana', 'sandhya'],
+  ['advaita', 'adwaita', 'monism'],
+  ['dvaita', 'dwaita', 'dualism'],
+  ['vishishtadvaita', 'visistadvaita'],
+  ['satpatra', 'satpaatra', 'deserving'],
+  ['shravana', 'sravana'],
+  ['kirtana', 'keertana'],
+  ['shraddha', 'sraddha'],
+  ['parabrahman', 'brahman', 'unimaginable god'],
+  ['ishwara', 'isvara', 'eeshwara', 'creator god'],
+  ['avatar', 'avatara', 'human incarnation'],
+  ['sadguru', 'satguru', 'guru'],
+  ['ganesh', 'ganesha', 'ganapati', 'vinayaka'],
+  ['idol', 'idols', 'statue', 'statues', 'murti', 'vigraha'],
+  ['immersion', 'immerse', 'immersing', 'visarjan', 'visarjanam', 'nimarjanam', 'udvasana', 'udvasanam'],
+  ['clay', 'mud', 'earthen', 'parthiva', 'parthivayatana'],
+  ['puja', 'pooja', 'worship', 'ritual', 'upacara', 'upacaras'],
+];
+
+const SYNONYM_INDEX = new Map();
+for (const group of SPIRITUAL_SYNONYMS) {
+  for (const term of group) {
+    if (!term.includes(' ')) SYNONYM_INDEX.set(term, group.filter((other) => other !== term && !other.includes(' ')));
+  }
+}
+
+function foldDiacritics(value) {
+  return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/gu, '').normalize('NFKC');
+}
+
+const LEXICAL_STOPWORDS = new Set([
+  'a', 'an', 'the', 'is', 'am', 'are', 'was', 'were', 'be', 'been', 'being',
+  'i', 'me', 'my', 'we', 'our', 'you', 'your', 'he', 'his', 'him', 'she', 'her', 'they', 'their', 'them', 'it', 'its',
+  'this', 'that', 'these', 'those', 'in', 'on', 'at', 'to', 'for', 'of', 'with', 'by', 'from', 'as', 'into', 'about',
+  'and', 'or', 'but', 'if', 'so', 'than', 'then', 'can', 'could', 'may', 'might', 'should', 'would', 'will', 'shall',
+  'do', 'does', 'did', 'doing', 'have', 'has', 'had', 'what', 'why', 'how', 'when', 'where', 'who', 'whom', 'which',
+  'today', 'now', 'here', 'there', 'please', 'tell', 'explain', 'give', 'say', 'really', 'very', 'much', 'many', 'also',
+  'governing', 'spiritual', 'principle', 'principles', 'determines', 'determine', 'answer', 'conditions', 'condition',
+  'qualifications', 'qualification', 'exceptions', 'exception', 'relevant', 'counterevidence', 'warnings', 'warning',
+  'apparent', 'alternatives', 'alternative', 'concerning',
+]);
+
+function expandSpiritualQuery(query) {
+  const folded = foldDiacritics(query).replace(/\s+/gu, ' ').trim();
+  const tokens = folded.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+  const extras = [];
+  for (const token of tokens) {
+    const alts = SYNONYM_INDEX.get(token);
+    if (alts?.length) extras.push(alts[0]);
+  }
+  return extras.length ? `${folded} ${[...new Set(extras)].slice(0, 4).join(' ')}` : folded;
+}
+
+function buildLexicalTsQuery(query) {
+  // Include Unicode Marks (\p{M}) so Indic scripts (Devanagari, Telugu, Tamil, etc.) keep vowel signs/viramas intact.
+  const tokens = foldDiacritics(query).toLocaleLowerCase().match(/[\p{L}\p{M}\p{N}]{2,}/gu) || [];
+  const uniqueKeywords = [...new Set(tokens.filter((t) => !LEXICAL_STOPWORDS.has(t)))];
+  if (!uniqueKeywords.length) return '';
+  // When a query is long, sample from both beginning and end so late entities are not silently dropped.
+  const sampled = uniqueKeywords.length <= 6
+    ? uniqueKeywords
+    : [...uniqueKeywords.slice(0, 3), ...uniqueKeywords.slice(-3)];
+  const seenGroupKeys = new Set();
+  const groups = [];
+  for (const kw of sampled) {
+    const cleanKw = kw.replace(/[^\p{L}\p{M}\p{N}]/gu, '');
+    if (cleanKw.length < 2 || !/[\p{L}\p{N}]/u.test(cleanKw)) continue;
+    const alts = [cleanKw, ...(SYNONYM_INDEX.get(cleanKw) || []).map((a) => a.replace(/[^\p{L}\p{M}\p{N}]/gu, '')).filter((a) => a.length >= 2 && /[\p{L}\p{N}]/u.test(a))];
+    const deduped = [...new Set(alts)].slice(0, 8);
+    const key = [...deduped].sort().join('|');
+    if (seenGroupKeys.has(key)) continue;
+    seenGroupKeys.add(key);
+    groups.push(`(${deduped.join(' | ')})`);
+    if (groups.length >= 4) break;
+  }
+  if (!groups.length) return '';
+  if (groups.length === 1) return groups[0];
+  // Require at least 2 independent concept groups to co-occur so single generic words never flood lexical results.
+  const pairs = [];
+  for (let i = 0; i < groups.length; i += 1) {
+    for (let j = i + 1; j < groups.length; j += 1) {
+      pairs.push(`(${groups[i]} & ${groups[j]})`);
+    }
+  }
+  return pairs.join(' | ');
+}
 
 function toVectorLiteral(vector) {
   if (!Array.isArray(vector) || !vector.length || vector.some((value) => !Number.isFinite(Number(value)))) {
@@ -55,7 +157,7 @@ function sharedBoundaryLength(previous, next, maximum = 1800) {
 
 function completeAnswerUnit(records, seed = {}) {
   const ordered = [...(records || [])].sort((left, right) =>
-    Number(left.metadata?.chunk_index || left.sourceOrder || 0) - Number(right.metadata?.chunk_index || right.sourceOrder || 0) ||
+    Number(left.metadata?.chunk_index ?? left.sourceOrder ?? 0) - Number(right.metadata?.chunk_index ?? right.sourceOrder ?? 0) ||
     String(left.sourceId).localeCompare(String(right.sourceId)));
   const markerRecordIndex = ordered.findIndex((record) => replyMarkerEnd(record.answer) >= 0);
   const explicitReply = markerRecordIndex >= 0;
@@ -98,6 +200,24 @@ function completeAnswerUnit(records, seed = {}) {
   };
 }
 
+function snapSliceBounds(text, start, end) {
+  let s = Math.max(0, start);
+  let e = Math.min(text.length, end);
+  if (s > 0 && !/\s/u.test(text[s - 1])) {
+    const nextSpace = text.indexOf(' ', s);
+    const nextNl = text.indexOf('\n', s);
+    const candidates = [nextSpace, nextNl].filter((pos) => pos >= s && pos - s <= 60);
+    if (candidates.length) s = Math.min(...candidates) + 1;
+  }
+  if (e < text.length && !/\s/u.test(text[e])) {
+    const prevSpace = text.lastIndexOf(' ', e);
+    const prevNl = text.lastIndexOf('\n', e);
+    const boundary = Math.max(prevSpace, prevNl);
+    if (boundary > s && e - boundary <= 60) e = boundary;
+  }
+  return s < e ? { start: s, end: e } : { start: Math.max(0, start), end: Math.min(text.length, end) };
+}
+
 class CorpusReader {
   constructor() {
     this.holder = new ConfigurablePool({ readOnly: true, applicationName: 'local-corpus-gpt-index-reader' });
@@ -120,6 +240,8 @@ class CorpusReader {
              to_regclass('semantic_qa.discovery_passages') IS NOT NULL AS "hasDiscoveryPassages",
              to_regclass('semantic_qa.source_aliases') IS NOT NULL AS "hasSourceAliases",
              has_schema_privilege(current_user, 'semantic_qa', 'USAGE') AS "schemaUsage",
+             CASE WHEN to_regclass('semantic_qa.corpus') IS NULL THEN false
+                  ELSE has_table_privilege(current_user, 'semantic_qa.corpus', 'SELECT') END AS "corpusSelect",
              CASE WHEN to_regclass('semantic_qa.records') IS NULL THEN false
                   ELSE has_table_privilege(current_user, 'semantic_qa.records', 'SELECT') END AS "recordsSelect",
              CASE WHEN to_regclass('semantic_qa.passages') IS NULL THEN false
@@ -133,9 +255,9 @@ class CorpusReader {
     `);
     const status = result.rows[0];
     if (!status.hasCorpus || !status.hasRecords || !status.hasPassages || !status.hasAnswerUnits || !status.hasDiscoveryPassages || !status.hasSourceAliases) {
-      throw Object.assign(new Error('The v5 corpus index is incomplete; corpus, records, passages, answer_units, discovery_passages, and source_aliases are required.'), { statusCode: 409 });
+      throw Object.assign(new Error('The corpus index is incomplete; corpus, records, passages, answer_units, discovery_passages, and source_aliases are required.'), { statusCode: 409 });
     }
-    if (!status.schemaUsage || !status.recordsSelect || !status.passagesSelect || !status.answerUnitsSelect || !status.discoveryPassagesSelect || !status.sourceAliasesSelect) {
+    if (!status.schemaUsage || !status.corpusSelect || !status.recordsSelect || !status.passagesSelect || !status.answerUnitsSelect || !status.discoveryPassagesSelect || !status.sourceAliasesSelect) {
       throw Object.assign(new Error('The configured corpus account needs read-only SELECT access to the semantic_qa index tables.'), { statusCode: 403 });
     }
     const corpus = await pool.query(`
@@ -147,10 +269,10 @@ class CorpusReader {
     `);
     if (!corpus.rows[0]) throw Object.assign(new Error('No active corpus index was found.'), { statusCode: 409 });
     const contract = corpus.rows[0];
-    if (contract.retrievalSchemaVersion !== RETRIEVAL_SCHEMA_VERSION) {
-      throw Object.assign(new Error(`GPT requires retrieval schema ${RETRIEVAL_SCHEMA_VERSION}; the index reports ${contract.retrievalSchemaVersion || 'unknown'}.`), { statusCode: 409 });
+    if (!SUPPORTED_SCHEMA_VERSIONS.has(contract.retrievalSchemaVersion)) {
+      throw Object.assign(new Error(`GPT supports answer-unit v5–v8 retrieval schemas; the index reports ${contract.retrievalSchemaVersion || 'unknown'}.`), { statusCode: 409 });
     }
-    if (!EMBEDDING_FORMATS.has(contract.embeddingFormatVersion)) {
+    if (contract.embeddingFormatVersion && !EMBEDDING_FORMATS.has(contract.embeddingFormatVersion)) {
       throw Object.assign(new Error(`GPT cannot query embedding format ${contract.embeddingFormatVersion || 'unknown'} safely.`), { statusCode: 409 });
     }
     return { ...status, contract: contractFingerprint(contract) };
@@ -170,14 +292,23 @@ class CorpusReader {
     const result = await this.pool().query(`
       WITH ranked AS (
         SELECT r.source_id, coalesce(r.source_group, r.source_id) AS document_group,
-               r.question, r.metadata, r.embedding::text AS embedding,
+               r.question, r.metadata, r.embedding::text AS record_embedding,
                row_number() OVER (PARTITION BY coalesce(r.source_group, r.source_id)
                  ORDER BY r.source_order NULLS LAST, r.source_id) AS document_rank
         FROM semantic_qa.records r
       )
-      SELECT source_id AS "sourceId", document_group AS "sourceGroup", question AS title,
-             metadata, embedding
-      FROM ranked WHERE document_rank = 1 ORDER BY document_group, source_id
+      SELECT ranked.source_id AS "sourceId", ranked.document_group AS "sourceGroup", ranked.question AS title,
+             ranked.metadata, coalesce(pe.passage_embedding, ranked.record_embedding) AS embedding
+      FROM ranked
+      LEFT JOIN LATERAL (
+        SELECT p.embedding::text AS passage_embedding
+        FROM semantic_qa.passages p
+        WHERE p.source_id = ranked.source_id
+        ORDER BY p.passage_index
+        LIMIT 1
+      ) pe ON true
+      WHERE ranked.document_rank = 1
+      ORDER BY ranked.document_group, ranked.source_id
     `);
     return result.rows;
   }
@@ -205,38 +336,54 @@ class CorpusReader {
   }
 
   async searchProbe(vector, query, { channelLimit = 40, resultLimit = 60, signal } = {}) {
-    const client = await this.pool().connect();
+    if (signal?.aborted) throw Object.assign(new Error('Retrieval cancelled'), { name: 'AbortError' });
+    const pool = this.pool();
+    const client = await pool.connect();
     const phrases = quotedPhrases(query);
+    const structuredTsQuery = buildLexicalTsQuery(query);
+    const lexicalQuery = structuredTsQuery || expandSpiritualQuery(query);
+    const isStructuredTsQuery = Boolean(structuredTsQuery);
     const queryWordCount = String(query || '').match(/[\p{L}\p{N}]+/gu)?.length || 0;
     const allowFuzzy = !phrases.length && queryWordCount > 0 && queryWordCount <= 4;
     let released = false;
+    let aborted = false;
+    let cancelTimer = null;
     const release = (destroy = false) => {
+      if (cancelTimer) { clearTimeout(cancelTimer); cancelTimer = null; }
       if (!released) { released = true; client.release(destroy); }
     };
-    const onAbort = () => release(true);
+    const onAbort = () => {
+      aborted = true;
+      const pid = client.processID;
+      if (pid && typeof pool.query === 'function') {
+        pool.query('SELECT pg_cancel_backend($1)', [pid]).catch(() => undefined);
+      }
+      // Fallback: if cancellation does not unwind promptly, drop the connection.
+      cancelTimer = setTimeout(() => release(true), 1000);
+    };
     try {
       if (signal?.aborted) throw Object.assign(new Error('Retrieval cancelled'), { name: 'AbortError' });
       signal?.addEventListener('abort', onAbort, { once: true });
       await client.query('BEGIN READ ONLY');
-      await client.query('SET LOCAL hnsw.ef_search = 200');
-      await client.query(`SET LOCAL pg_trgm.word_similarity_threshold = 0.24`);
+      await client.query('SET LOCAL hnsw.ef_search = 100');
+      await client.query('SET LOCAL pg_trgm.word_similarity_threshold = 0.35');
       const result = await client.query(`
         WITH input AS MATERIALIZED (
           SELECT $1::vector AS embedding, $2::text AS text,
-                 websearch_to_tsquery('simple'::regconfig, $2) AS terms,
+                 CASE WHEN $8::boolean THEN to_tsquery('simple'::regconfig, $7) ELSE websearch_to_tsquery('simple'::regconfig, $7) END AS terms,
                  $4::text[] AS phrases
         ),
         dense AS MATERIALIZED (
           SELECT p.source_id, p.passage_index,
                  row_number() OVER (ORDER BY p.embedding <=> i.embedding, p.source_id, p.passage_index) AS rank,
-                 'dense'::text AS channel, 1.0::float8 AS weight
+                 'dense'::text AS channel, 1.4::float8 AS weight
           FROM semantic_qa.passages p CROSS JOIN input i
           ORDER BY p.embedding <=> i.embedding, p.source_id, p.passage_index LIMIT $3
         ),
         passage_lexical AS MATERIALIZED (
           SELECT p.source_id, p.passage_index,
                  row_number() OVER (ORDER BY ts_rank_cd(p.search_vector, i.terms) DESC, p.source_id, p.passage_index) AS rank,
-                 'passage_lexical'::text AS channel, 0.8::float8 AS weight
+                 'passage_lexical'::text AS channel, 0.85::float8 AS weight
           FROM semantic_qa.passages p CROSS JOIN input i
           WHERE i.terms::text <> '' AND p.search_vector @@ i.terms
           ORDER BY ts_rank_cd(p.search_vector, i.terms) DESC, p.source_id, p.passage_index LIMIT $3
@@ -258,7 +405,7 @@ class CorpusReader {
           ORDER BY ts_rank_cd(to_tsvector('simple'::regconfig, r.question), i.terms) DESC, r.source_id LIMIT $3
         ),
         title_discovery AS MATERIALIZED (
-          SELECT t.source_id, p.passage_index, t.rank, 'title_discovery'::text AS channel, 0.35::float8 AS weight
+          SELECT t.source_id, p.passage_index, t.rank, 'title_discovery'::text AS channel, 0.7::float8 AS weight
           FROM title_matches t CROSS JOIN input i
           JOIN LATERAL (
             SELECT candidate.passage_index FROM semantic_qa.passages candidate
@@ -267,37 +414,52 @@ class CorpusReader {
                      ts_rank_cd(candidate.search_vector, i.terms) DESC, candidate.passage_index LIMIT 1
           ) p ON true
         ),
-        discovery_dense AS MATERIALIZED (
-          SELECT d.source_id, p.passage_index,
-                 row_number() OVER (ORDER BY d.embedding <=> i.embedding, d.source_id, d.discovery_index) AS rank,
-                 'question_discovery_dense'::text AS channel, 0.45::float8 AS weight
+        discovery_dense_raw AS MATERIALIZED (
+          SELECT d.source_id, d.answer_unit_id, d.discovery_index,
+                 row_number() OVER (ORDER BY d.embedding <=> i.embedding, d.source_id, d.discovery_index) AS rank
           FROM semantic_qa.discovery_passages d CROSS JOIN input i
-          JOIN LATERAL (
-            SELECT candidate.passage_index FROM semantic_qa.passages candidate
-            WHERE candidate.source_id = d.source_id
-            ORDER BY candidate.embedding <=> i.embedding, candidate.passage_index LIMIT 1
-          ) p ON true
           ORDER BY d.embedding <=> i.embedding, d.source_id, d.discovery_index LIMIT $3
         ),
-        discovery_lexical AS MATERIALIZED (
-          SELECT d.source_id, p.passage_index,
-                 row_number() OVER (ORDER BY ts_rank_cd(d.search_vector, i.terms) DESC, d.source_id, d.discovery_index) AS rank,
-                 'question_discovery_lexical'::text AS channel, 0.5::float8 AS weight
-          FROM semantic_qa.discovery_passages d CROSS JOIN input i
+        discovery_dense AS MATERIALIZED (
+          SELECT dd.source_id, p.passage_index, dd.rank,
+                 'question_discovery_dense'::text AS channel, 0.8::float8 AS weight
+          FROM discovery_dense_raw dd CROSS JOIN input i
           JOIN LATERAL (
             SELECT candidate.passage_index FROM semantic_qa.passages candidate
-            WHERE candidate.source_id = d.source_id ORDER BY candidate.passage_index LIMIT 1
+            WHERE candidate.source_id = dd.source_id
+              AND (dd.answer_unit_id IS NULL OR candidate.answer_unit_id = dd.answer_unit_id)
+            ORDER BY candidate.embedding <=> i.embedding, candidate.passage_index LIMIT 1
           ) p ON true
+        ),
+        discovery_lexical_raw AS MATERIALIZED (
+          SELECT d.source_id, d.answer_unit_id, d.discovery_index,
+                 row_number() OVER (ORDER BY ts_rank_cd(d.search_vector, i.terms) DESC, d.source_id, d.discovery_index) AS rank
+          FROM semantic_qa.discovery_passages d CROSS JOIN input i
           WHERE i.terms::text <> '' AND d.search_vector @@ i.terms
           ORDER BY ts_rank_cd(d.search_vector, i.terms) DESC, d.source_id, d.discovery_index LIMIT $3
         ),
+        discovery_lexical AS MATERIALIZED (
+          SELECT dl.source_id, p.passage_index, dl.rank,
+                 'question_discovery_lexical'::text AS channel, 0.55::float8 AS weight
+          FROM discovery_lexical_raw dl
+          JOIN LATERAL (
+            SELECT candidate.passage_index FROM semantic_qa.passages candidate
+            WHERE candidate.source_id = dl.source_id
+              AND (dl.answer_unit_id IS NULL OR candidate.answer_unit_id = dl.answer_unit_id)
+            ORDER BY candidate.passage_index LIMIT 1
+          ) p ON true
+        ),
         fuzzy AS MATERIALIZED (
-          SELECT p.source_id, p.passage_index,
-                 row_number() OVER (ORDER BY word_similarity(i.text, p.passage_text) DESC, p.source_id, p.passage_index) AS rank,
-                 'fuzzy'::text AS channel, 0.25::float8 AS weight
-          FROM semantic_qa.passages p CROSS JOIN input i
-          WHERE $6::boolean AND length(i.text) >= 8 AND i.text <% p.passage_text
-          ORDER BY word_similarity(i.text, p.passage_text) DESC, p.source_id, p.passage_index LIMIT $3
+          SELECT r.source_id, p.passage_index,
+                 row_number() OVER (ORDER BY word_similarity(i.text, r.question) DESC, r.source_id) AS rank,
+                 'fuzzy'::text AS channel, 0.3::float8 AS weight
+          FROM semantic_qa.records r CROSS JOIN input i
+          JOIN LATERAL (
+            SELECT candidate.passage_index FROM semantic_qa.passages candidate
+            WHERE candidate.source_id = r.source_id ORDER BY candidate.passage_index LIMIT 1
+          ) p ON true
+          WHERE $6::boolean AND length(i.text) >= 8 AND i.text <% r.question
+          ORDER BY word_similarity(i.text, r.question) DESC, r.source_id LIMIT $3
         ),
         channel_rows AS (
           SELECT * FROM dense UNION ALL SELECT * FROM passage_lexical UNION ALL SELECT * FROM exact_phrase
@@ -322,17 +484,17 @@ class CorpusReader {
         FROM fused f JOIN semantic_qa.passages p USING (source_id, passage_index)
         JOIN semantic_qa.records r USING (source_id) CROSS JOIN input i
         ORDER BY f.score DESC, similarity DESC, r.source_id, p.passage_index
-      `, [toVectorLiteral(vector), String(query), Math.max(5, Math.min(120, channelLimit)), phrases,
-        Math.max(10, Math.min(320, resultLimit)), allowFuzzy]);
+      `, [toVectorLiteral(vector), foldDiacritics(query), Math.max(5, Math.min(120, channelLimit)), phrases,
+        Math.max(10, Math.min(320, resultLimit)), allowFuzzy, lexicalQuery, isStructuredTsQuery]);
       await client.query('COMMIT');
       return result.rows;
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      if (signal?.aborted) throw Object.assign(new Error('Retrieval cancelled'), { name: 'AbortError' });
+      if (!released) await client.query('ROLLBACK').catch(() => undefined);
+      if (aborted || signal?.aborted) throw Object.assign(new Error('Retrieval cancelled'), { name: 'AbortError' });
       throw error;
     } finally {
       signal?.removeEventListener('abort', onAbort);
-      release();
+      release(aborted);
     }
   }
 
@@ -343,14 +505,16 @@ class CorpusReader {
       const current = map.get(key) || {
         ...row, key, channels: [], probes: [], scores: { fused: 0, denseSimilarity: Number(row.similarity) || 0, lexical: Number(row.lexicalScore) || 0 },
       };
-      current.scores.fused += 1 / (60 + rowIndex + 1);
+      const probeWeight = (probe?.purpose === 'relationship' || probe?.purpose === 'counterevidence') ? 0.55 : 1.6;
+      current.scores.fused += probeWeight / (60 + rowIndex + 1);
       current.scores.denseSimilarity = Math.max(current.scores.denseSimilarity, Number(row.similarity) || 0);
       current.scores.lexical = Math.max(current.scores.lexical, Number(row.lexicalScore) || 0);
       current.channels = [...new Set([...current.channels, ...(row.channels || [])])];
       current.probes.push({ index: probeIndex, text: probe.text, purpose: probe.purpose || 'primary', rank: rowIndex + 1 });
       map.set(key, current);
     }));
-    const sorted = [...map.values()].sort((a, b) => b.scores.fused - a.scores.fused || b.scores.denseSimilarity - a.scores.denseSimilarity);
+    const rankValue = (item) => item.scores.fused * (0.35 + item.scores.denseSimilarity);
+    const sorted = [...map.values()].sort((a, b) => rankValue(b) - rankValue(a) || b.scores.fused - a.scores.fused);
     const groups = new Map();
     return sorted.filter((item) => {
       const group = String(item.sourceGroup || item.sourceId);
@@ -361,11 +525,13 @@ class CorpusReader {
     }).slice(0, limit).map((item, index) => ({ ...item, retrievalRank: index + 1 }));
   }
 
-  async expandEvidence(item, window = 1) {
+  async expandEvidence(item, window = 1, maxChars = 2800) {
     const result = await this.pool().query(`
       WITH selected AS (
-        SELECT p.source_id, p.passage_index, p.citation_text AS passage_text,
-               p.citation_start_offset AS start_offset, p.citation_end_offset AS end_offset,
+        SELECT p.source_id, p.passage_index,
+               coalesce(p.citation_text, p.passage_text) AS passage_text,
+               coalesce(p.citation_start_offset, p.start_offset) AS start_offset,
+               coalesce(p.citation_end_offset, p.end_offset) AS end_offset,
                r.question, r.answer, r.metadata, r.source_group, r.source_order
         FROM semantic_qa.passages p JOIN semantic_qa.records r USING (source_id)
         WHERE p.source_id = $1 AND p.passage_index
@@ -379,14 +545,18 @@ class CorpusReader {
     if (!result.rows.length) return [item];
     const center = result.rows.find((row) => Number(row.passageIndex) === Number(item.passageIndex)) || result.rows[0];
     const sourceAnswer = String(center.sourceAnswer || '');
-    const expandedStart = Math.min(...result.rows.map((row) => Number(row.start)));
-    const expandedEnd = Math.max(...result.rows.map((row) => Number(row.end)));
+    const validStarts = result.rows.map((row) => row.start).filter((v) => v != null && Number.isFinite(Number(v))).map(Number);
+    const validEnds = result.rows.map((row) => row.end).filter((v) => v != null && Number.isFinite(Number(v))).map(Number);
+    const expandedStart = validStarts.length ? Math.min(...validStarts) : 0;
+    const expandedEnd = validEnds.length ? Math.max(...validEnds) : sourceAnswer.length;
+    const cap = Math.max(800, Number(maxChars) || 2800);
     let start = expandedStart;
     let end = expandedEnd;
-    if (end - start > 1800) {
+    if (end - start > cap) {
       const midpoint = (Number(center.start) + Number(center.end)) / 2;
-      start = Math.max(expandedStart, Math.min(Math.round(midpoint - 900), expandedEnd - 1800));
-      end = Math.min(expandedEnd, start + 1800);
+      const clampedStart = Math.max(expandedStart, Math.min(Math.round(midpoint - cap / 2), expandedEnd - cap));
+      const clampedEnd = Math.min(expandedEnd, clampedStart + cap);
+      ({ start, end } = snapSliceBounds(sourceAnswer, clampedStart, clampedEnd));
     }
     const excerpt = sourceAnswer.slice(start, end);
     const primary = {
@@ -412,7 +582,10 @@ class CorpusReader {
         WHERE r.source_group = $1 AND (r.metadata->>'chunk_index')::integer = ANY($2::integer[])
       ), ranked AS (
         SELECT nr.source_id, nr.source_group, nr.source_order, nr.question, nr.metadata,
-               p.passage_index, p.passage_text, p.start_offset, p.end_offset,
+               p.passage_index,
+               coalesce(p.citation_text, p.passage_text) AS passage_text,
+               coalesce(p.citation_start_offset, p.start_offset) AS start_offset,
+               coalesce(p.citation_end_offset, p.end_offset) AS end_offset,
                row_number() OVER (PARTITION BY nr.source_id ORDER BY
                  CASE WHEN (nr.metadata->>'chunk_index')::integer < $3 THEN p.passage_index END DESC NULLS LAST,
                  CASE WHEN (nr.metadata->>'chunk_index')::integer > $3 THEN p.passage_index END ASC NULLS LAST) AS rn
@@ -426,6 +599,27 @@ class CorpusReader {
       ...row, key: `${row.sourceId}:${row.passageIndex}`, channels: ['adjacent_chunk'], probes: item.probes || [],
       scores: { ...(item.scores || {}), fused: (item.scores?.fused || 0) * 0.8 }, retrievalRank: item.retrievalRank,
     }))];
+  }
+
+  /**
+   * Expand distinct top source groups in parallel so the conversational model sees
+   * full surrounding context with exact database offsets instead of tiny fragments.
+   */
+  async expandDistinctSources(candidates, limit = 8, maxChars = 2800) {
+    const distinct = [];
+    const seenGroups = new Set();
+    for (const item of candidates || []) {
+      const group = String(item.sourceGroup || item.sourceId);
+      if (seenGroups.has(group)) continue;
+      seenGroups.add(group);
+      distinct.push(item);
+      if (distinct.length >= limit) break;
+    }
+    const expanded = await Promise.all(distinct.map(async (item) => {
+      const rows = await this.expandEvidence(item, 1, maxChars).catch(() => [item]);
+      return rows[0] || item;
+    }));
+    return expanded;
   }
 
   async readCompleteAnswers(items) {
@@ -501,25 +695,30 @@ class CorpusReader {
       FROM semantic_qa.records records JOIN resolved USING (source_id)
     `, [sourceId]);
     if (!selected.rows[0]) throw Object.assign(new Error('Source not found'), { statusCode: 404 });
+    const resolvedSourceId = selected.rows[0].sourceId;
     const group = selected.rows[0].sourceGroup;
     const records = await this.pool().query(`
       SELECT source_id AS "sourceId", question AS title, answer, metadata, source_order AS "sourceOrder"
       FROM semantic_qa.records WHERE ($2::text IS NOT NULL AND source_group = $2) OR ($2::text IS NULL AND source_id = $1)
       ORDER BY CASE WHEN coalesce(metadata->>'chunk_index','') ~ '^[0-9]+$' THEN (metadata->>'chunk_index')::integer END NULLS LAST,
                source_order NULLS LAST, source_id
-    `, [selected.rows[0].sourceId, group]);
+    `, [resolvedSourceId, group]);
     let highlight = null;
-    const requestedStart = Number(exactStart);
-    const requestedEnd = Number(exactEnd);
-    const selectedRecord = records.rows.find((record) => record.sourceId === sourceId);
+    const hasExactRange = exactStart != null && exactEnd != null && exactStart !== '' && exactEnd !== '';
+    const requestedStart = hasExactRange ? Number(exactStart) : NaN;
+    const requestedEnd = hasExactRange ? Number(exactEnd) : NaN;
+    const selectedRecord = records.rows.find((record) => record.sourceId === resolvedSourceId);
     const selectedAnswer = String(selectedRecord?.answer || '');
     if (Number.isInteger(requestedStart) && Number.isInteger(requestedEnd) && requestedStart >= 0 && requestedEnd > requestedStart && requestedEnd <= selectedAnswer.length) {
       highlight = { passageIndex: passageIndex == null ? null : Number(passageIndex), start: requestedStart, end: requestedEnd,
         excerpt: selectedAnswer.slice(requestedStart, requestedEnd), exactAnswerSpan: true };
     } else if (passageIndex != null) {
-      const passage = await this.pool().query(`SELECT passage_index AS "passageIndex", citation_text AS excerpt,
-        citation_start_offset AS start, citation_end_offset AS "end" FROM semantic_qa.passages WHERE source_id = $1 AND passage_index = $2`,
-      [sourceId, Number(passageIndex)]);
+      const passage = await this.pool().query(`SELECT passage_index AS "passageIndex",
+        coalesce(citation_text, passage_text) AS excerpt,
+        coalesce(citation_start_offset, start_offset) AS start,
+        coalesce(citation_end_offset, end_offset) AS "end"
+        FROM semantic_qa.passages WHERE source_id = $1 AND passage_index = $2`,
+      [resolvedSourceId, Number(passageIndex)]);
       highlight = passage.rows[0] || null;
     }
     return { ...selected.rows[0], records: records.rows, highlight };
@@ -549,5 +748,5 @@ class CorpusReader {
 
 module.exports = {
   CorpusReader, quotedPhrases, toVectorLiteral, contractFingerprint, sameFingerprint,
-  replyMarkerEnd, sharedBoundaryLength, completeAnswerUnit,
+  replyMarkerEnd, sharedBoundaryLength, completeAnswerUnit, foldDiacritics, expandSpiritualQuery, buildLexicalTsQuery,
 };

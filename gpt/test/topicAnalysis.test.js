@@ -29,3 +29,19 @@ test('semantic topic clustering counts every corpus document exactly once', () =
   assert.deepEqual(clusters.map((cluster) => cluster.count).sort((a, b) => b - a), [3, 2]);
   assert.equal(clusters[0].representatives.length > 0, true);
 });
+
+test('high-dimensional parseVector preserves signal across all coordinates rather than dropping tail dimensions', () => {
+  const dim = 256;
+  const a = Array(dim).fill(0);
+  const b = Array(dim).fill(0);
+  const c = Array(dim).fill(0);
+  // Put strong signal on non-strided tail coordinates that strided subsampling used to drop.
+  for (let i = 131; i < 155; i += 2) { a[i] = 1; b[i] = 1; }
+  for (let i = 201; i < 225; i += 2) { c[i] = 1; }
+  const va = parseVector(`[${a.join(',')}]`, 64);
+  const vb = parseVector(`[${b.join(',')}]`, 64);
+  const vc = parseVector(`[${c.join(',')}]`, 64);
+  const dot = (x, y) => x.reduce((s, v, idx) => s + v * y[idx], 0);
+  assert.ok(dot(va, vb) > 0.99);
+  assert.ok(dot(va, vc) < 0.35);
+});

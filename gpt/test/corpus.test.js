@@ -96,3 +96,104 @@ test('complete answer reconstruction reads later answer chunks and removes overl
   assert.equal(unit.segments[1].start, later.indexOf('When'));
   assert.equal(unit.segments[1].excerpt.startsWith('When faced with a problem'), true);
 });
+
+
+test('diacritic folding and spiritual query expansion handle IAST and spelling variants', () => {
+  const { foldDiacritics, expandSpiritualQuery, buildLexicalTsQuery } = require('../src/corpus');
+  assert.equal(foldDiacritics('G\u0101yatr\u012b Mantra'), 'Gayatri Mantra');
+  assert.match(expandSpiritualQuery('difference between pravrutti and nivrutti'), /pravritti/i);
+  assert.match(expandSpiritualQuery('G\u0101yatr\u012b'), /gayathri/i);
+  const tsq = buildLexicalTsQuery('Can I do Ganesh idol immersion in water as it is visarjan day today?');
+  assert.match(tsq, /ganapati/);
+  assert.match(tsq, /statue/);
+  assert.match(tsq, /udvasana/);
+  assert.doesNotMatch(tsq, /\btoday\b|\bcan\b/);
+});
+
+test('expandEvidence snaps clamped excerpts to word boundaries while keeping exact DB offsets', async () => {
+  const reader = new CorpusReader();
+  const longText = 'Alpha beta gamma delta epsilon '.repeat(65) + 'endword.';
+  reader.holder.pool = {
+    query: async () => ({
+      rows: [
+        { sourceId: 's1', passageIndex: 0, excerpt: longText.slice(0, 900), start: 0, end: 900, title: 'T', metadata: {}, sourceGroup: 's1', sourceOrder: 1, sourceAnswer: longText },
+        { sourceId: 's1', passageIndex: 1, excerpt: longText.slice(900), start: 900, end: longText.length, title: 'T', metadata: {}, sourceGroup: 's1', sourceOrder: 1, sourceAnswer: longText },
+      ],
+    }),
+  };
+  const [expanded] = await reader.expandEvidence({ sourceId: 's1', passageIndex: 1 }, 1, 900);
+  assert.equal(longText.slice(expanded.start, expanded.end), expanded.excerpt);
+  assert.equal(expanded.start === 0 || /\s/u.test(longText[expanded.start - 1]), true);
+  assert.equal(expanded.end === longText.length || /\s/u.test(longText[expanded.end]), true);
+});
+
+test('buildLexicalTsQuery handles non-Latin Unicode scripts and searchProbe uses explicit structured tsquery flag', async () => {
+  const { buildLexicalTsQuery } = require('../src/corpus');
+  const teluguTsQuery = buildLexicalTsQuery('భక్తి మరియు జ్ఞానం మార్గం');
+  assert.match(teluguTsQuery, /భక్తి/);
+  assert.match(teluguTsQuery, /జ్ఞానం/);
+
+  const reader = new CorpusReader();
+  const captured = [];
+  reader.holder.pool = {
+    connect: async () => ({
+      query: async (sql, params) => {
+        captured.push({ sql, params });
+        return { rows: [] };
+      },
+      release: () => {},
+    }),
+  };
+  await reader.searchProbe([0.1, 0.2], 'is it & why?');
+  const mainQuery = captured.find((entry) => /websearch_to_tsquery/u.test(entry.sql));
+  assert.ok(mainQuery);
+  assert.equal(mainQuery.params[7], false, 'Stopword-only raw query with & must not be sent to to_tsquery');
+});
+
+test('getSource highlights the resolved canonical record when requested via a legacy source_alias', async () => {
+  const reader = new CorpusReader();
+  const answer = 'Canonical answer text in corpus.';
+  reader.holder.pool = {
+    query: async (sql, params) => {
+      if (/WITH resolved AS/u.test(sql)) {
+        return { rows: [{ sourceId: 'canonical:10', sourceGroup: 'canonical:10', title: 'Canonical', metadata: {} }] };
+      }
+      if (/SELECT source_id AS "sourceId", question AS title, answer/u.test(sql)) {
+        assert.equal(params[0], 'canonical:10');
+        return { rows: [{ sourceId: 'canonical:10', title: 'Canonical', answer, metadata: {}, sourceOrder: 1 }] };
+      }
+      throw new Error('Unexpected passage fallback');
+    },
+  };
+  const source = await reader.getSource('legacy:chunk:1', 0, 10, 21);
+  assert.equal(source.sourceId, 'canonical:10');
+  assert.equal(source.highlight.excerpt, 'answer text');
+  assert.equal(source.highlight.exactAnswerSpan, true);
+
+  let passageFallbackRan = false;
+  reader.holder.pool = {
+    query: async (sql) => {
+      if (/WITH resolved AS/u.test(sql)) return { rows: [{ sourceId: 'canonical:10', sourceGroup: null, title: 'Canonical', metadata: {} }] };
+      if (/SELECT source_id AS "sourceId", question AS title, answer/u.test(sql)) return { rows: [{ sourceId: 'canonical:10', title: 'Canonical', answer, metadata: {}, sourceOrder: 1 }] };
+      passageFallbackRan = true;
+      return { rows: [{ passageIndex: 0, start: 0, end: 9, excerpt: 'Canonical' }] };
+    },
+  };
+  const partialRange = await reader.getSource('canonical:10', 0, null, 20);
+  assert.equal(passageFallbackRan, true, 'Missing exactStart must not silently default to 0');
+  assert.equal(partialRange.highlight.excerpt, 'Canonical');
+});
+
+test('inspect rejects corpus accounts missing SELECT privilege on semantic_qa.corpus', async () => {
+  const reader = new CorpusReader();
+  reader.holder.configure = async () => ({
+    query: async () => ({
+      rows: [{
+        database: 'universal_qa_index', user: 'reader',
+        hasCorpus: true, hasRecords: true, hasPassages: true, hasAnswerUnits: true, hasDiscoveryPassages: true, hasSourceAliases: true,
+        schemaUsage: true, corpusSelect: false, recordsSelect: true, passagesSelect: true, answerUnitsSelect: true, discoveryPassagesSelect: true, sourceAliasesSelect: true,
+      }],
+    }),
+  });
+  await assert.rejects(() => reader.inspect({}), (err) => err?.statusCode === 403);
+});

@@ -18,7 +18,9 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'spiritual_gpt') \ge
 \connect universal_qa_index
 GRANT CONNECT ON DATABASE universal_qa_index TO spiritual_gpt_index_reader;
 GRANT USAGE ON SCHEMA semantic_qa TO spiritual_gpt_index_reader;
-GRANT SELECT ON semantic_qa.corpus, semantic_qa.records, semantic_qa.passages TO spiritual_gpt_index_reader;
+GRANT SELECT ON semantic_qa.corpus, semantic_qa.records, semantic_qa.passages,
+  semantic_qa.answer_units, semantic_qa.discovery_passages, semantic_qa.source_aliases
+  TO spiritual_gpt_index_reader;
 
 -- Preserve read access when Search Engine atomically replaces its index tables.
 -- This assumes semantic_qa_indexer owns the synchronized tables in this local setup.

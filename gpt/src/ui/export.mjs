@@ -47,11 +47,27 @@ function excerptLabel(source = {}) {
   return source.adjudication?.verbatim ? 'Exact answer from corpus' : 'Exact cited excerpt';
 }
 
+function splitTableCells(value) {
+  const trimmed = String(value || '').trim().replace(/^\||(?<!\\)\|$/gu, '');
+  return trimmed.split(/(?<!\\)\|/gu).map((cell) => cell.replace(/\\\|/gu, '|').trim());
+}
+
+function isTableSeparator(value) {
+  return /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/u.test(String(value || ''));
+}
+
 function inlineHtml(value) {
-  return escapeHtml(value)
-    .replace(/\*\*([^*\n]+)\*\*/gu, '<strong>$1</strong>')
-    .replace(/`([^`\n]+)`/gu, '<code>$1</code>')
-    .replace(/\[(\d+)\]/gu, '<sup class="citation">[$1]</sup>');
+  // Tokenize inline code first so code spans never have citations or bold markers transformed.
+  return String(value ?? '').split(/(`[^`\n]+`)/gu).map((segment) => {
+    if (/^`[^`\n]+`$/u.test(segment)) {
+      return `<code>${escapeHtml(segment.slice(1, -1))}</code>`;
+    }
+    return escapeHtml(segment)
+      .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/gu, '<a href="$2">$1</a>')
+      .replace(/\*\*([^*\n]+)\*\*/gu, '<strong>$1</strong>')
+      .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/gu, '$1<em>$2</em>')
+      .replace(/\[(\d+)\]/gu, '<sup class="citation">[$1]</sup>');
+  }).join('');
 }
 
 function markdownBlocksHtml(value) {
@@ -61,9 +77,30 @@ function markdownBlocksHtml(value) {
   while (index < lines.length) {
     const line = lines[index];
     if (!line.trim()) { index += 1; continue; }
-    const heading = line.match(/^(#{1,4})\s+(.+)$/u);
+    if (line.trim().startsWith('```')) {
+      const code = [];
+      index += 1;
+      while (index < lines.length && !lines[index].trim().startsWith('```')) code.push(lines[index++]);
+      index += 1;
+      blocks.push(`<pre><code>${escapeHtml(code.join('\n'))}</code></pre>`);
+      continue;
+    }
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/u.test(line)) {
+      blocks.push('<hr>');
+      index += 1;
+      continue;
+    }
+    if (line.includes('|') && isTableSeparator(lines[index + 1] || '')) {
+      const header = splitTableCells(line);
+      index += 2;
+      const rows = [];
+      while (index < lines.length && lines[index].includes('|') && lines[index].trim()) rows.push(splitTableCells(lines[index++]));
+      blocks.push(`<table><thead><tr>${header.map((cell) => `<th>${inlineHtml(cell)}</th>`).join('')}</tr></thead><tbody>${rows.map((row) => `<tr>${row.map((cell) => `<td>${inlineHtml(cell)}</td>`).join('')}</tr>`).join('')}</tbody></table>`);
+      continue;
+    }
+    const heading = line.match(/^(#{1,6})\s+(.+)$/u);
     if (heading) {
-      const level = Math.min(4, heading[1].length + 1);
+      const level = Math.min(6, heading[1].length + 1);
       blocks.push(`<h${level}>${inlineHtml(heading[2])}</h${level}>`); index += 1; continue;
     }
     if (/^\s*[-*]\s+/u.test(line)) {
@@ -82,7 +119,11 @@ function markdownBlocksHtml(value) {
       blocks.push(`<blockquote>${inlineHtml(quote.join('\n')).replace(/\n/gu, '<br>')}</blockquote>`); continue;
     }
     const paragraph = [line]; index += 1;
-    while (index < lines.length && lines[index].trim() && !/^(#{1,4})\s+|^\s*[-*]\s+|^\s*\d+[.)]\s+|^>/u.test(lines[index])) paragraph.push(lines[index++]);
+    while (index < lines.length && lines[index].trim()
+      && !/^(#{1,6})\s+|^\s*[-*]\s+|^\s*\d+[.)]\s+|^>|^```|^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/u.test(lines[index])
+      && !(lines[index].includes('|') && isTableSeparator(lines[index + 1] || ''))) {
+      paragraph.push(lines[index++]);
+    }
     blocks.push(`<p>${inlineHtml(paragraph.join('\n')).replace(/\n/gu, '<br>')}</p>`);
   }
   return blocks.join('\n');
@@ -113,6 +154,12 @@ function documentCss() {
     p { margin: 0 0 12px; }
     ul, ol { margin: 8px 0 14px; padding-left: 24px; }
     code { padding: 1px 4px; border-radius: 3px; background: #f1effa; }
+    pre { margin: 10px 0 14px; padding: 10px 12px; border-radius: 5px; background: #f4f5fa; overflow-x: auto; font-size: 9.5pt; }
+    pre code { padding: 0; background: transparent; }
+    table { width: 100%; border-collapse: collapse; margin: 12px 0 16px; font-size: 10pt; }
+    th, td { padding: 7px 9px; border: 1px solid #d9deea; text-align: left; vertical-align: top; }
+    th { background: #f1effa; color: #20164d; }
+    hr { border: 0; border-top: 1px solid #d9deea; margin: 18px 0; }
     .citation { color: #3b5ccc; font-size: 8.5pt; font-weight: 700; }
     .citation-note { margin: 0 0 18px; color: #687083; font-size: 9.5pt; }
     .chat-turn { margin: 0 0 32px; padding: 0 0 24px; border-bottom: 1px solid #d9deea; }
@@ -165,7 +212,7 @@ export function answerExportMarkdown({ title, message }) {
   const sources = exportSources(message);
   const sections = [`# ${clean(title) || 'GPT corpus answer'}`, '', answer];
   if (sources.length) {
-    sections.push('', '## All relevant citations', '', '_Includes citations used in the answer and additional evidence independently verified as relevant._');
+    sections.push('', '## All relevant citations', '', '_Includes citations referenced in the answer and additional retrieved corpus passages._');
     sources.forEach((source, index) => {
       const number = Number(source.citationNumber) || index + 1;
       const details = sourceDetails(source);
@@ -182,7 +229,7 @@ export function answerExportText({ title, message }) {
   const sections = [heading, '='.repeat(Math.min(heading.length, 80)), '', clean(message?.content)];
   const sources = exportSources(message);
   if (sources.length) {
-    sections.push('', 'ALL RELEVANT CITATIONS', '----------------------', 'Includes citations used in the answer and additional evidence independently verified as relevant.');
+    sections.push('', 'ALL RELEVANT CITATIONS', '----------------------', 'Includes citations referenced in the answer and additional retrieved corpus passages.');
     sources.forEach((source, index) => {
       const number = Number(source.citationNumber) || index + 1;
       const details = sourceDetails(source);
@@ -195,7 +242,7 @@ export function answerExportText({ title, message }) {
 export function answerExportHtml({ title, message, wordCompatible = false }) {
   const heading = clean(title) || 'GPT corpus answer';
   const sources = exportSources(message);
-  const sourceSection = sources.length ? `<section class="citations"><h2>All relevant citations</h2><p class="citation-note">Includes citations used in the answer and additional evidence independently verified as relevant.</p>${sources.map(citationHtml).join('\n')}</section>` : '';
+  const sourceSection = sources.length ? `<section class="citations"><h2>All relevant citations</h2><p class="citation-note">Includes citations referenced in the answer and additional retrieved corpus passages.</p>${sources.map(citationHtml).join('\n')}</section>` : '';
   return `<!doctype html>
 <html lang="en"${wordCompatible ? ' xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"' : ''}>
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(heading)}</title>${wordCompatible ? '<meta name="ProgId" content="Word.Document">' : ''}<style>${documentCss()}</style></head>
@@ -209,7 +256,7 @@ export function conversationExportHtml({ title, messages }) {
   const turnSections = turns.map((turn, turnIndex) => {
     const answers = turn.answers.map((message, answerIndex) => {
       const sources = exportSources(message);
-      const citations = sources.length ? `<section class="answer-citations"><h3>All relevant citations</h3><p class="citation-note">Includes citations used in the answer and additional evidence independently verified as relevant.</p>${sources.map(citationHtml).join('\n')}</section>` : '';
+      const citations = sources.length ? `<section class="answer-citations"><h3>All relevant citations</h3><p class="citation-note">Includes citations referenced in the answer and additional retrieved corpus passages.</p>${sources.map(citationHtml).join('\n')}</section>` : '';
       const version = turn.answers.length > 1 ? `<div class="answer-version">Answer ${answerIndex + 1} of ${turn.answers.length}</div>` : '';
       return `<section class="answer-block"><h2>Answer</h2>${version}${markdownBlocksHtml(message.content)}${citations}</section>`;
     }).join('\n');
@@ -236,7 +283,7 @@ function downloadBlob(content, type, filename) {
   document.body.appendChild(link);
   link.click();
   link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
 export function printAnswerPdf({ title, message }) {
@@ -261,7 +308,7 @@ function printHtmlPdf({ title, html }) {
     printWindow.focus();
     printWindow.print();
   }, 100);
-  window.setTimeout(remove, 60000);
+  window.setTimeout(remove, 5 * 60 * 1000);
 }
 
 export function printConversationPdf({ title, messages }) {

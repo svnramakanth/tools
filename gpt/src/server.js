@@ -15,11 +15,18 @@ const publicDir = path.join(__dirname, '..', 'public');
 const indexPath = path.join(publicDir, 'index.html');
 
 applyLocalApiAuth(app, { apiPrefixes: ['/api'], host, toolName: 'gpt' });
-registerGptRoutes(app, { basePath: '/api' });
-app.use(express.static(publicDir));
+const gptRuntime = registerGptRoutes(app, { basePath: '/api' });
+app.use(express.static(publicDir, {
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith('index.html')) res.setHeader('Cache-Control', 'no-store');
+  },
+}));
 app.get(/.*/, async (_req, res) => {
-  try { await fsp.access(indexPath); res.sendFile(indexPath); }
-  catch { res.status(503).send('GPT UI not built. Run `npm run build:gpt`.'); }
+  try {
+    await fsp.access(indexPath);
+    res.setHeader('Cache-Control', 'no-store');
+    res.sendFile(indexPath);
+  } catch { res.status(503).send('GPT UI not built. Run `npm run build:gpt`.'); }
 });
 
 const server = app.listen(port, host, () => {
@@ -29,7 +36,10 @@ const server = app.listen(port, host, () => {
 
 function shutdown(signal) {
   console.log(`Received ${signal}, shutting down GPT...`);
-  server.close(() => process.exit(0));
+  server.close(async () => {
+    await gptRuntime.close?.().catch(() => undefined);
+    process.exit(0);
+  });
 }
 process.once('SIGINT', () => shutdown('SIGINT'));
 process.once('SIGTERM', () => shutdown('SIGTERM'));

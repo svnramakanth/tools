@@ -11,9 +11,13 @@ const models = ['qwen3:14b-q4_K_M', 'qwen3:14b-q8_0'];
 const seeds = [11, 29, 47];
 const abstentionText = 'I could not find enough directly supporting evidence';
 
+const authToken = String(process.env.TOOLS_AUTH_TOKEN || process.env.TOOL_AUTH_TOKEN || '').trim();
+const authHeaders = authToken ? { 'x-tools-auth': authToken } : {};
+
 async function api(pathname, options = {}) {
   const response = await fetch(`${apiBase}${pathname}`, {
-    ...options, headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(options.headers || {}) },
+    ...options,
+    headers: { ...authHeaders, ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(options.headers || {}) },
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok || payload.ok === false) throw new Error(payload.error || `HTTP ${response.status}`);
@@ -21,7 +25,11 @@ async function api(pathname, options = {}) {
 }
 
 async function stream(pathname, body) {
-  const response = await fetch(`${apiBase}${pathname}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const response = await fetch(`${apiBase}${pathname}`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
   if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `HTTP ${response.status}`);
   const events = (await response.text()).trim().split('\n').filter(Boolean).map(JSON.parse);
   const failure = events.find((event) => event.type === 'error');
@@ -49,6 +57,14 @@ function swapUsedBytes() {
         const match = line.match(/^(SwapTotal|SwapFree):\s+(\d+)\s+kB$/u); return match ? [match[1], Number(match[2]) * 1024] : null;
       }).filter(Boolean));
       return Number.isFinite(fields.SwapTotal) && Number.isFinite(fields.SwapFree) ? fields.SwapTotal - fields.SwapFree : null;
+    }
+    if (process.platform === 'win32') {
+      const output = execFileSync('powershell.exe', [
+        '-NoProfile', '-Command',
+        '(Get-CimInstance Win32_PageFileUsage | Measure-Object -Property CurrentUsage -Sum).Sum',
+      ], { encoding: 'utf8', timeout: 4000 }).trim();
+      const mb = Number(output);
+      return Number.isFinite(mb) ? mb * 1024 * 1024 : null;
     }
   } catch { /* Swap telemetry is diagnostic and must not abort an accuracy run. */ }
   return null;
@@ -129,7 +145,7 @@ async function runModel(model, baseSettings) {
   const results = [];
   const samples = [await memorySample(model)];
   for (const seed of seeds) {
-    await api('/settings', { method: 'PUT', body: JSON.stringify({ ...baseSettings, chatModel: model, benchmarkSeed: seed }) });
+    await api('/settings', { method: 'PUT', body: JSON.stringify({ ...baseSettings, provider: 'ollama', chatModel: model, benchmarkSeed: seed }) });
     for (let index = 0; index < cases.length; index += 1) {
       const entry = cases[index];
       const conversation = await api('/conversations', { method: 'POST', body: JSON.stringify({ title: `Benchmark ${model} ${seed} ${index + 1}` }) });

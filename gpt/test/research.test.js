@@ -7,6 +7,7 @@ const {
   compactAnswerBearingExcerpt, validateExtractiveSelections, validateParagraphSelections, paragraphEvidenceFromBatch, filterVerifiedExtractiveSelections, renderExtractiveAnswer,
   mergeExactEvidence, sourceQuestionEmbeddingText, rerankBySourceQuestion, questionRequestsExamples,
   packCompleteAnswerEvidence, packCompleteAnswerEvidenceBatches, completeAnswerPrompt, completeAnswerParagraphPrompt, chunkItems, mergeSemanticReviewResults,
+  filterRelevantCandidates, pruneDistractorCandidates, finalizeStreamedCitations,
 } = require('../src/research');
 const ollama = require('../src/ollama');
 
@@ -601,4 +602,450 @@ test('citation rendering is deterministic and creates future-compatible locators
   assert.equal(rendered.answer, 'First. [1]\n\nSecond. [2][1]');
   assert.equal(rendered.sources[0].sourceId, 's2');
   assert.deepEqual(rendered.sources[1].locator, { book: 'Book', page: 7 });
+});
+
+
+test('conversational citation finalizer renumbers valid citations and strips hallucinated brackets', () => {
+  const { finalizeStreamedCitations } = require('../src/research');
+  const evidence = [
+    { sourceId: 's1', passageIndex: 0, title: 'Doc 1', excerpt: 'A', metadata: {} },
+    { sourceId: 's2', passageIndex: 1, title: 'Doc 2', excerpt: 'B', metadata: {} },
+    { sourceId: 's3', passageIndex: 0, title: 'Doc 3', excerpt: 'C', metadata: {} },
+  ];
+  const out = finalizeStreamedCitations('Swami explains X [3] and Y [99] alongside Z [1].', evidence);
+  assert.equal(out.answer, 'Swami explains X [1] and Y alongside Z [2].');
+  assert.deepEqual(out.sources.map((s) => [s.sourceId, s.citationNumber, s.cited]), [
+    ['s3', 1, true],
+    ['s1', 2, true],
+    ['s2', 3, false],
+  ]);
+});
+
+test('conversational history and prior evidence carry over across multi-turn prompts', () => {
+  const { isMetaConversationTurn, buildHistoryMessages, mergeConversationEvidence, buildConversationalMessages } = require('../src/research');
+  const context = {
+    messages: [
+      { role: 'user', content: 'What is Pravritti?' },
+      { role: 'assistant', content: 'Pravritti is righteous worldly life [1].' },
+    ],
+    priorEvidence: [
+      { sourceId: 'discourse:1', passageIndex: 0, start: 0, end: 18, excerpt: 'Righteous conduct.', title: 'Pravritti', metadata: {} },
+    ],
+  };
+  assert.equal(isMetaConversationTurn('Summarize what you just explained in bullet points', context), true);
+  assert.equal(isMetaConversationTurn('What did Shankara say about Advaita?', context), false);
+  assert.equal(buildHistoryMessages(context, 4000).length, 2);
+  const merged = mergeConversationEvidence([], context.priorEvidence, 3, 6);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].fromPriorTurn, true);
+  const prompt = buildConversationalMessages({ question: 'Explain point 1', context, evidence: merged });
+  assert.equal(prompt.length, 4);
+  assert.match(prompt[0].content, /Datta Swami GPT/);
+  assert.equal(prompt[1].content, 'What is Pravritti?');
+  assert.match(prompt[3].content, /Righteous conduct/);
+});
+
+test('ResearchEngine streams grounded conversational turns against answer-unit-v7 bge-m3 contracts', async () => {
+  const originalFetch = global.fetch;
+  global.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith('/api/tags')) {
+      return new Response(JSON.stringify({ models: [
+        { name: 'bge-m3:latest', digest: 'bge-digest', size: 1200 },
+        { name: 'qwen3:4b', digest: 'qwen-digest', size: 2500 },
+      ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (u.endsWith('/api/embed')) {
+      const body = JSON.parse(init.body);
+      return new Response(JSON.stringify({ embeddings: body.input.map(() => [0.1, 0.2, 0.3]) }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.endsWith('/api/chat')) {
+      return new Response([
+        JSON.stringify({ message: { content: 'God enters a human body [1].' }, done: true, eval_count: 6 }),
+      ].join('\n') + '\n', { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } });
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+  const corpus = {
+    inspect: async () => ({
+      contract: {
+        retrievalSchemaVersion: 'answer-unit-v7',
+        embeddingFormatVersion: 'generic-contextual-v4',
+        embeddingModel: 'bge-m3',
+        embeddingModelDigest: 'bge-digest',
+        embeddingDimension: 3,
+        recordCount: 6010,
+        lastSyncedAt: '2026-12-03T00:00:00Z',
+      },
+    }),
+    currentContract: async () => ({
+      retrievalSchemaVersion: 'answer-unit-v7',
+      embeddingFormatVersion: 'generic-contextual-v4',
+      embeddingModel: 'bge-m3',
+      embeddingModelDigest: 'bge-digest',
+      embeddingDimension: 3,
+      recordCount: 6010,
+      lastSyncedAt: '2026-12-03T00:00:00Z',
+    }),
+    searchProbe: async () => ([
+      {
+        sourceId: 'discourse:10', sourceGroup: 'discourse:10', passageIndex: 0,
+        start: 0, end: 27, excerpt: 'God enters a human medium.', title: 'Human Incarnation',
+        metadata: { source_type: 'discourse' }, similarity: 0.89, lexicalScore: 0.5, channels: ['dense'],
+      },
+    ]),
+    fuseProbeResults: (rowsList) => rowsList.flatMap((r) => r.rows).map((item, i) => ({ ...item, key: `${item.sourceId}:${item.passageIndex}`, retrievalRank: i + 1 })),
+    expandDistinctSources: async (items) => items,
+    validateEvidence: async () => true,
+  };
+  const events = [];
+  const engine = new ResearchEngine({ corpus, onCheckpoint: async () => {} });
+  try {
+    const out = await engine.run({
+      turnId: 'turn-1',
+      question: 'How does God come in human form?',
+      context: { messages: [], priorEvidence: [], memory: {} },
+      settings: {
+        ollamaBaseUrl: 'http://127.0.0.1:11434',
+        chatModel: 'qwen3:4b',
+        embeddingModel: 'embeddinggemma',
+        contextTokens: 16384,
+        responseTemperature: 0.5,
+        indexConnection: { host: '127.0.0.1', port: 5434, database: 'postgres', user: 'postgres' },
+      },
+      emit: (type, payload) => events.push({ type, payload }),
+    });
+    assert.equal(out.answer, 'God enters a human body [1].');
+    assert.equal(out.sources[0].sourceId, 'discourse:10');
+    assert.equal(out.sources[0].cited, true);
+    assert.ok(events.some((e) => e.type === 'delta'));
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('filterRelevantCandidates drops low-similarity unrelated noise while keeping semantic or lexical matches', () => {
+  const filtered = filterRelevantCandidates([
+    { sourceId: 'noise:1', similarity: 0.48, lexicalScore: 0.01, channels: ['dense'] },
+    { sourceId: 'semantic:2', scores: { denseSimilarity: 0.54, lexical: 0 }, channels: ['dense'] },
+    { sourceId: 'lex:3', similarity: 0.22, lexicalScore: 0.09, channels: ['passage_lexical'] },
+    { sourceId: 'title:4', similarity: 0.15, lexicalScore: 0, channels: ['title_discovery'] },
+  ]);
+  assert.deepEqual(filtered.map((item) => item.sourceId), ['semantic:2', 'lex:3', 'title:4']);
+});
+
+test('simple standalone greetings stream instantly without waiting for cold LLM disk load', async () => {
+  const engine = new ResearchEngine({ corpus: {}, onCheckpoint: async () => {} });
+  const events = [];
+  const t0 = Date.now();
+  const out = await engine.run({
+    turnId: 't-hi',
+    question: 'Hello',
+    context: { messages: [], priorEvidence: [], memory: {} },
+    settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', chatModel: 'qwen3:4b', embeddingModel: 'bge-m3', contextTokens: 8192 },
+    emit: (type, payload) => events.push({ type, payload }),
+  });
+  assert.equal(out.stats.instantGreeting, true);
+  assert.ok(out.answer.includes('Datta Swami GPT'));
+  assert.ok(events.some((e) => e.type === 'delta'));
+  assert.ok(Date.now() - t0 < 500);
+});
+
+test('finalizeStreamedCitations splits comma-separated multi-citations like [1, 3] into clickable badges', () => {
+  const out = finalizeStreamedCitations('See both sources [1, 3].', [
+    { sourceId: 's1', excerpt: 'a', metadata: {} },
+    { sourceId: 's2', excerpt: 'b', metadata: {} },
+    { sourceId: 's3', excerpt: 'c', metadata: {} },
+  ]);
+  assert.equal(out.answer, 'See both sources [1][2].');
+  assert.equal(out.sources.filter((s) => s.cited).length, 2);
+  assert.equal(out.sources[1].sourceId, 's3');
+});
+
+test('pruneDistractorCandidates drops weak dense-only distractors when >= 3 lexical anchors exist', () => {
+  const pruned = pruneDistractorCandidates([
+    { sourceId: 'a', similarity: 0.61, lexicalScore: 0.4, channels: ['dense', 'passage_lexical'] },
+    { sourceId: 'b', similarity: 0.57, lexicalScore: 0.03, channels: ['dense', 'question_discovery_lexical'] },
+    { sourceId: 'c', similarity: 0.52, lexicalScore: 0.1, channels: ['dense', 'passage_lexical'] },
+    { sourceId: 'weakLexNoise', similarity: 0.43, lexicalScore: 0.08, channels: ['passage_lexical'] },
+    { sourceId: 'distractor', similarity: 0.54, lexicalScore: 0, channels: ['dense'] },
+    { sourceId: 'strongDense', similarity: 0.68, lexicalScore: 0, channels: ['dense'] },
+  ]);
+  assert.deepEqual(pruned.map((x) => x.sourceId), ['a', 'b', 'c', 'strongDense']);
+});
+
+test('buildConversationalMessages system prompt stays domain-general without hardcoded topic examples', () => {
+  const { buildConversationalMessages } = require('../src/research');
+  const prompt = buildConversationalMessages({
+    question: 'Explain Pravritti and Nivritti',
+    context: { messages: [], priorEvidence: [] },
+    evidence: [{ sourceId: 's1', passageIndex: 0, start: 0, end: 10, excerpt: 'Text.', title: 'Title', metadata: {} }],
+  });
+  assert.doesNotMatch(prompt[0].content, /Purushasukta|Kakataliyaka|Ganapati as Sadguru/i);
+  assert.match(prompt[0].content, /inline bracketed numbers like \[1\]/);
+});
+
+test('ResearchEngine streams grounded conversational answers via Gemini Cloud while keeping bge-m3 embeddings local', async () => {
+  const originalFetch = global.fetch;
+  const hitUrls = [];
+  global.fetch = async (url, init) => {
+    const u = String(url);
+    hitUrls.push(u);
+    if (u.endsWith('/api/tags')) {
+      return new Response(JSON.stringify({ models: [
+        { name: 'bge-m3:latest', digest: 'bge-digest', size: 1200 },
+      ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (u.endsWith('/api/embed')) {
+      const body = JSON.parse(init.body);
+      return new Response(JSON.stringify({ embeddings: body.input.map(() => [0.1, 0.2, 0.3]) }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.includes('generativelanguage.googleapis.com')) {
+      assert.equal(init.headers['x-goog-api-key'], 'AIzaCloudResearchKey1234567890');
+      if (u.includes(':streamGenerateContent')) {
+        const sse = `data: ${JSON.stringify({
+          candidates: [{ content: { parts: [{ text: 'God incarnates in human form [1].' }] } }],
+          usageMetadata: { promptTokenCount: 800, candidatesTokenCount: 25 },
+        })}\n\n`;
+        return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: '{"standalone_question":"How does God come in human form?","intent":"explanation","needs_retrieval":true,"anchors":["human incarnation"],"probes":[{"text":"How does God come in human form?","channel":"hybrid"}]}' }] } }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+  const corpus = {
+    inspect: async () => ({ contract: {
+      retrievalSchemaVersion: 'answer-unit-v7',
+      embeddingFormatVersion: 'generic-contextual-v4',
+      embeddingModel: 'bge-m3',
+      embeddingModelDigest: 'bge-digest',
+      embeddingDimension: 3,
+      recordCount: 6010,
+    } }),
+    currentContract: async () => ({
+      retrievalSchemaVersion: 'answer-unit-v7',
+      embeddingFormatVersion: 'generic-contextual-v4',
+      embeddingModel: 'bge-m3',
+      embeddingModelDigest: 'bge-digest',
+      embeddingDimension: 3,
+      recordCount: 6010,
+    }),
+    searchProbe: async () => ([
+      {
+        sourceId: 'discourse:10', sourceGroup: 'discourse:10', passageIndex: 0,
+        start: 0, end: 27, excerpt: 'God enters a human medium.', title: 'Human Incarnation',
+        metadata: { source_type: 'discourse' }, similarity: 0.89, lexicalScore: 0.5, channels: ['dense'],
+      },
+    ]),
+    fuseProbeResults: (rowsList) => rowsList.flatMap((r) => r.rows).map((item, i) => ({ ...item, key: `${item.sourceId}:${item.passageIndex}`, retrievalRank: i + 1 })),
+    expandDistinctSources: async (items) => items,
+    validateEvidence: async () => true,
+  };
+  const events = [];
+  const engine = new ResearchEngine({ corpus, onCheckpoint: async () => {} });
+  try {
+    const out = await engine.run({
+      turnId: 'turn-cloud',
+      question: 'How does God come in human form?',
+      context: { messages: [], priorEvidence: [], memory: {} },
+      settings: {
+        provider: 'gemini',
+        cloudModel: 'gemini-2.5-flash',
+        geminiApiKey: 'AIzaCloudResearchKey1234567890',
+        ollamaBaseUrl: 'http://127.0.0.1:11434',
+        embeddingModel: 'bge-m3',
+        contextTokens: 16384,
+        responseTemperature: 0.5,
+      },
+      emit: (type, payload) => events.push({ type, payload }),
+    });
+    assert.equal(out.answer, 'God incarnates in human form [1].');
+    assert.equal(out.stats.provider, 'gemini');
+    assert.equal(out.stats.modelTag, 'gemini-2.5-flash');
+    assert.ok(hitUrls.some((u) => u.endsWith('/api/embed')));
+    assert.ok(hitUrls.some((u) => u.includes(':streamGenerateContent')));
+    assert.ok(!hitUrls.some((u) => u.endsWith('/api/chat')));
+    assert.ok(events.some((e) => e.type === 'delta'));
+    assert.equal(out.stats.promptTokens, 800);
+    assert.equal(out.stats.outputTokens, 25);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('conversational mode abstains when retrieval returns no relevant corpus passages even with prior unrelated context', async () => {
+  const { ABSTENTION } = require('../src/research');
+  const originalFetch = global.fetch;
+  let chatCalled = false;
+  global.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith('/api/tags')) {
+      return new Response(JSON.stringify({ models: [
+        { name: 'bge-m3:latest', digest: 'bge-digest', size: 1200 },
+        { name: 'qwen3:4b', digest: 'qwen-digest', size: 2500 },
+      ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (u.endsWith('/api/embed')) {
+      const body = JSON.parse(init.body);
+      return new Response(JSON.stringify({ embeddings: body.input.map(() => [0.1, 0.2, 0.3]) }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.endsWith('/api/chat')) {
+      chatCalled = true;
+      return new Response(JSON.stringify({ message: { content: 'Paris' }, done: true }), { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+  const corpus = {
+    inspect: async () => ({ contract: {
+      retrievalSchemaVersion: 'answer-unit-v7', embeddingFormatVersion: 'generic-contextual-v4',
+      embeddingModel: 'bge-m3', embeddingModelDigest: 'bge-digest', embeddingDimension: 3, recordCount: 100,
+    } }),
+    currentContract: async () => ({
+      retrievalSchemaVersion: 'answer-unit-v7', embeddingFormatVersion: 'generic-contextual-v4',
+      embeddingModel: 'bge-m3', embeddingModelDigest: 'bge-digest', embeddingDimension: 3, recordCount: 100,
+    }),
+    searchProbe: async () => ([
+      { sourceId: 'noise:1', sourceGroup: 'noise:1', passageIndex: 0, start: 0, end: 10, excerpt: 'Unrelated.', title: 'Noise', metadata: {}, similarity: 0.2, lexicalScore: 0, channels: ['dense'] },
+    ]),
+    fuseProbeResults: (rowsList) => rowsList.flatMap((r) => r.rows),
+    expandDistinctSources: async () => [],
+    validateEvidence: async () => true,
+  };
+  const engine = new ResearchEngine({ corpus, onCheckpoint: async () => {} });
+  try {
+    const out = await engine.run({
+      turnId: 'turn-abstain',
+      question: 'What is the capital of France?',
+      context: {
+        messages: [{ role: 'user', content: 'What is Pravritti?' }, { role: 'assistant', content: 'Pravritti is worldly ethics [1].' }],
+        priorEvidence: [{ sourceId: 'discourse:1', passageIndex: 0, start: 0, end: 18, excerpt: 'Righteous conduct.', title: 'Pravritti', metadata: {} }],
+        memory: { topic: 'Pravritti' },
+      },
+      settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', chatModel: 'qwen3:4b', embeddingModel: 'bge-m3', contextTokens: 16384, responseTemperature: 0.5 },
+    });
+    assert.equal(out.answer, ABSTENTION);
+    assert.equal(out.stats.abstained, true);
+    assert.deepEqual(out.sources, []);
+    assert.equal(chatCalled, false);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('rewriteForConversation honors needs_retrieval=false and specific topic follow-ups are not hijacked into clustering', async () => {
+  const originalChatJson = ollama.chatJson;
+  ollama.chatJson = async () => ({
+    value: { needs_retrieval: false, standalone_question: 'Convert your earlier answer to Telugu', probes: ['Convert to Telugu'] },
+    metrics: {},
+  });
+  try {
+    const engine = new ResearchEngine({ corpus: {} });
+    const rewritten = await engine.rewriteForConversation(
+      'Can you convert that into Telugu?',
+      { messages: [{ role: 'user', content: 'What is devotion?' }, { role: 'assistant', content: 'Devotion is pure love.' }], priorEvidence: [] },
+      { ollamaBaseUrl: 'http://127.0.0.1:11434', chatModel: 'qwen2.5:7b', contextTokens: 8192 },
+    );
+    assert.equal(rewritten.needsRetrieval, false);
+    assert.equal(rewritten.isFollowUp, true);
+  } finally {
+    ollama.chatJson = originalChatJson;
+  }
+
+  let topicClusterCalled = false;
+  let inspectCalled = false;
+  const engine2 = new ResearchEngine({
+    corpus: {
+      inspect: async () => { inspectCalled = true; throw new Error('STOP_AFTER_ROUTING_CHECK'); },
+      topicDocuments: async () => { topicClusterCalled = true; return []; },
+    },
+  });
+  await assert.rejects(
+    () => engine2.run({
+      turnId: 't-topic-followup',
+      question: 'Tell me more about item 3 in detail',
+      context: { messages: [], priorEvidence: [], memory: { topic: 'corpus-wide recurring topics' } },
+      settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', chatModel: 'qwen2.5:7b', contextTokens: 8192 },
+    }),
+    /STOP_AFTER_ROUTING_CHECK/,
+  );
+  assert.equal(inspectCalled, true);
+  assert.equal(topicClusterCalled, false);
+});
+
+test('verbatim mode filters irrelevant candidates and runs verifyExactAnswers on extracted paragraphs', async () => {
+  const originalFetch = global.fetch;
+  let chatCalls = 0;
+  global.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith('/api/tags')) {
+      return new Response(JSON.stringify({ models: [
+        { name: 'bge-m3:latest', digest: 'bge-digest', size: 1200 },
+        { name: 'qwen3:4b', digest: 'qwen-digest', size: 2500 },
+      ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (u.endsWith('/api/embed')) {
+      const body = JSON.parse(init.body);
+      return new Response(JSON.stringify({ embeddings: body.input.map(() => [0.1, 0.2, 0.3]) }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.endsWith('/api/chat')) {
+      chatCalls += 1;
+      const content = chatCalls === 1
+        ? JSON.stringify({ answerable: true, selections: [{ evidence_id: 'P1' }, { evidence_id: 'P2' }] })
+        : JSON.stringify({ judgments: [
+          { evidence_id: 'Q1', support_type: 'direct_answer', reason: 'Directly answers.' },
+          { evidence_id: 'Q2', support_type: 'irrelevant', reason: 'Off-topic.' },
+        ] });
+      return new Response(JSON.stringify({ message: { content }, prompt_eval_count: 100, eval_count: 20 }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+  const p1 = 'Love to God without aspiration for any fruit in return is pure spiritual devotion.';
+  const p2 = 'Unrelated historical mention that does not answer the requested question at all.';
+  const full = `${p1}\n\n${p2}`;
+  const corpus = {
+    inspect: async () => ({ contract: {
+      retrievalSchemaVersion: 'answer-unit-v7', embeddingFormatVersion: 'generic-contextual-v4',
+      embeddingModel: 'bge-m3', embeddingModelDigest: 'bge-digest', embeddingDimension: 3, recordCount: 100,
+    } }),
+    currentContract: async () => ({
+      retrievalSchemaVersion: 'answer-unit-v7', embeddingFormatVersion: 'generic-contextual-v4',
+      embeddingModel: 'bge-m3', embeddingModelDigest: 'bge-digest', embeddingDimension: 3, recordCount: 100,
+    }),
+    searchProbe: async () => ([
+      { sourceId: 's1', sourceGroup: 'g1', passageIndex: 0, start: 0, end: full.length, excerpt: full, title: 'Devotion', metadata: {}, similarity: 0.88, lexicalScore: 0.4, channels: ['dense'] },
+    ]),
+    fuseProbeResults: (rowsList) => rowsList.flatMap((r) => r.rows),
+    readCompleteAnswers: async () => ([{
+      sourceGroup: 'g1', answerUnitId: 'u1', title: 'Devotion', answerBoundary: 'explicit_reply', completeAnswer: full,
+      segments: [{ sourceId: 's1', sourceGroup: 'g1', passageIndex: 0, start: 0, end: full.length, excerpt: full, title: 'Devotion', metadata: {} }],
+    }]),
+    validateEvidence: async () => true,
+  };
+  const engine = new ResearchEngine({ corpus, onCheckpoint: async () => {} });
+  try {
+    const out = await engine.run({
+      turnId: 'turn-verbatim',
+      question: 'What is pure devotion?',
+      context: { messages: [], priorEvidence: [], memory: {} },
+      settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', chatModel: 'qwen3:4b', embeddingModel: 'bge-m3', contextTokens: 16384, responseTemperature: 0.1 },
+    });
+    assert.equal(chatCalls, 2, 'Verbatim mode must run both extractExactAnswers and verifyExactAnswers');
+    assert.equal(out.sources.length, 1);
+    assert.equal(out.answer, `${p1} [1]`);
+    assert.equal(out.stats.abstained, false);
+  } finally {
+    global.fetch = originalFetch;
+  }
 });

@@ -1,6 +1,7 @@
 const os = require('node:os');
 const { requireToolDep } = require('../requireToolDep');
 const { poolConfig } = require('./postgres');
+const { SUPPORTED_SCHEMA_VERSIONS } = require('./config');
 
 const { Client } = requireToolDep('pg');
 
@@ -19,6 +20,14 @@ function identifier(value, label = 'identifier') {
   const text = String(value || '').trim();
   if (!/^[a-z_][a-z0-9_]{0,62}$/u.test(text)) throw Object.assign(new Error(`${label} is not a safe PostgreSQL identifier`), { statusCode: 400 });
   return `"${text}"`;
+}
+
+function quotePgIdent(value, label = 'identifier') {
+  const text = String(value || '').trim();
+  if (!text || text.length > 63 || /[\0\r\n]/u.test(text)) {
+    throw Object.assign(new Error(`${label} is not a safe PostgreSQL identifier`), { statusCode: 400 });
+  }
+  return `"${text.replace(/"/gu, '""')}"`;
 }
 
 function clientConfig(connection, database) {
@@ -71,8 +80,8 @@ async function provisionDatabases({ adminConnection, indexDatabase, indexRolePas
     const missing = REQUIRED_INDEX_TABLES.filter((table) => !contract.rows[0]?.[table]);
     if (missing.length) throw Object.assign(new Error(`The selected index is missing semantic_qa.${missing.join(', semantic_qa.')}.`), { statusCode: 409 });
     const version = await index.query("SELECT retrieval_schema_version AS version FROM semantic_qa.corpus WHERE id = 'default'");
-    if (version.rows[0]?.version !== REQUIRED_RETRIEVAL_VERSION) {
-      throw Object.assign(new Error(`The selected index must be ${REQUIRED_RETRIEVAL_VERSION}; it reports ${version.rows[0]?.version || 'no active version'}. Complete the Search Engine v5 rebuild first.`), { statusCode: 409 });
+    if (!SUPPORTED_SCHEMA_VERSIONS.has(version.rows[0]?.version)) {
+      throw Object.assign(new Error(`The selected index must use a supported answer-unit schema (v5–v8); it reports ${version.rows[0]?.version || 'no active version'}.`), { statusCode: 409 });
     }
 
     await ensureRole(admin, INDEX_READER_ROLE);
@@ -92,7 +101,7 @@ async function provisionDatabases({ adminConnection, indexDatabase, indexRolePas
     const owners = await index.query(`SELECT DISTINCT tableowner FROM pg_tables
       WHERE schemaname = 'semantic_qa' AND tablename = ANY($1::text[])`, [REQUIRED_INDEX_TABLES]);
     for (const row of owners.rows) {
-      await index.query(`ALTER DEFAULT PRIVILEGES FOR ROLE ${identifier(row.tableowner, 'table owner')} IN SCHEMA semantic_qa
+      await index.query(`ALTER DEFAULT PRIVILEGES FOR ROLE ${quotePgIdent(row.tableowner, 'table owner')} IN SCHEMA semantic_qa
         GRANT SELECT ON TABLES TO ${identifier(INDEX_READER_ROLE)}`);
     }
 
@@ -120,7 +129,7 @@ async function provisionDatabases({ adminConnection, indexDatabase, indexRolePas
 
 function statusDefaults(indexDatabase = 'universal_qa_index') {
   return {
-    adminConnection: { connectionString: '', host: '127.0.0.1', port: 5433, user: os.userInfo().username, password: '', database: 'postgres', sslMode: 'disable' },
+    adminConnection: { connectionString: '', host: '127.0.0.1', port: 5433, user: 'postgres', password: '', database: 'postgres', sslMode: 'disable' },
     indexDatabase,
     indexRole: INDEX_READER_ROLE,
     chatDatabase: CHAT_DATABASE,
@@ -129,4 +138,4 @@ function statusDefaults(indexDatabase = 'universal_qa_index') {
   };
 }
 
-module.exports = { provisionDatabases, statusDefaults, isLoopback, identifier, clientConfig };
+module.exports = { provisionDatabases, statusDefaults, isLoopback, identifier, clientConfig, REQUIRED_RETRIEVAL_VERSION };

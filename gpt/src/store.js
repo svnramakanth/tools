@@ -10,85 +10,118 @@ function titleFromMessage(value) {
 class GptStore {
   constructor() {
     this.holder = new ConfigurablePool({ applicationName: 'local-corpus-gpt-chat' });
+    this.initializedFingerprint = '';
+    this.initializing = null;
   }
 
   async configure(connection) { return this.holder.configure(connection); }
 
   async initialize(connection) {
     const pool = await this.configure(connection);
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS gpt.conversations (
-        id text PRIMARY KEY,
-        title text NOT NULL,
-        memory jsonb NOT NULL DEFAULT '{}'::jsonb,
-        model_tag text,
-        created_at timestamptz NOT NULL DEFAULT now(),
-        updated_at timestamptz NOT NULL DEFAULT now()
-      );
-      CREATE TABLE IF NOT EXISTS gpt.turns (
-        id text PRIMARY KEY,
-        conversation_id text NOT NULL REFERENCES gpt.conversations(id) ON DELETE CASCADE,
-        status text NOT NULL,
-        objective jsonb,
-        probes jsonb NOT NULL DEFAULT '[]'::jsonb,
-        model_tag text,
-        model_digest text,
-        model_options jsonb NOT NULL DEFAULT '{}'::jsonb,
-        corpus_fingerprint jsonb,
-        stats jsonb NOT NULL DEFAULT '{}'::jsonb,
-        error text,
-        created_at timestamptz NOT NULL DEFAULT now(),
-        finished_at timestamptz
-      );
-      CREATE TABLE IF NOT EXISTS gpt.messages (
-        id text PRIMARY KEY,
-        conversation_id text NOT NULL REFERENCES gpt.conversations(id) ON DELETE CASCADE,
-        turn_id text REFERENCES gpt.turns(id) ON DELETE CASCADE,
-        role text NOT NULL CHECK (role IN ('user', 'assistant')),
-        content text NOT NULL,
-        status text NOT NULL DEFAULT 'complete',
-        created_at timestamptz NOT NULL DEFAULT now()
-      );
-      CREATE INDEX IF NOT EXISTS gpt_messages_conversation_created
-        ON gpt.messages (conversation_id, created_at, id);
-      CREATE TABLE IF NOT EXISTS gpt.evidence (
-        id text PRIMARY KEY,
-        turn_id text NOT NULL REFERENCES gpt.turns(id) ON DELETE CASCADE,
-        evidence_key text NOT NULL,
-        citation_number integer,
-        source_id text NOT NULL,
-        source_group text,
-        passage_index integer NOT NULL,
-        start_offset integer NOT NULL,
-        end_offset integer NOT NULL,
-        excerpt text NOT NULL,
-        title text,
-        metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
-        locator jsonb NOT NULL DEFAULT '{}'::jsonb,
-        channels jsonb NOT NULL DEFAULT '[]'::jsonb,
-        scores jsonb NOT NULL DEFAULT '{}'::jsonb,
-        adjudication jsonb NOT NULL DEFAULT '{}'::jsonb,
-        cited boolean NOT NULL DEFAULT false,
-        created_at timestamptz NOT NULL DEFAULT now(),
-        UNIQUE (turn_id, evidence_key)
-      );
-      CREATE TABLE IF NOT EXISTS gpt.settings (
-        key text PRIMARY KEY,
-        value jsonb NOT NULL,
-        updated_at timestamptz NOT NULL DEFAULT now()
-      );
-      CREATE TABLE IF NOT EXISTS gpt.benchmark_runs (
-        id text PRIMARY KEY,
-        model_tag text NOT NULL,
-        model_digest text,
-        status text NOT NULL,
-        seeds jsonb NOT NULL DEFAULT '[]'::jsonb,
-        metrics jsonb NOT NULL DEFAULT '{}'::jsonb,
-        recommendation text,
-        created_at timestamptz NOT NULL DEFAULT now(),
-        finished_at timestamptz
-      );
-    `);
+    const fingerprint = this.holder.fingerprint;
+    if (this.initializedFingerprint === fingerprint && fingerprint) {
+      return this.health();
+    }
+    if (!this.initializing) {
+      this.initializing = (async () => {
+        await pool.query(`
+          CREATE TABLE IF NOT EXISTS gpt.conversations (
+            id text PRIMARY KEY,
+            title text NOT NULL,
+            memory jsonb NOT NULL DEFAULT '{}'::jsonb,
+            model_tag text,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+          );
+          CREATE TABLE IF NOT EXISTS gpt.turns (
+            id text PRIMARY KEY,
+            conversation_id text NOT NULL REFERENCES gpt.conversations(id) ON DELETE CASCADE,
+            status text NOT NULL,
+            objective jsonb,
+            probes jsonb NOT NULL DEFAULT '[]'::jsonb,
+            model_tag text,
+            model_digest text,
+            model_options jsonb NOT NULL DEFAULT '{}'::jsonb,
+            corpus_fingerprint jsonb,
+            stats jsonb NOT NULL DEFAULT '{}'::jsonb,
+            error text,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            finished_at timestamptz
+          );
+          CREATE INDEX IF NOT EXISTS gpt_turns_conversation_id
+            ON gpt.turns (conversation_id);
+          CREATE TABLE IF NOT EXISTS gpt.messages (
+            id text PRIMARY KEY,
+            conversation_id text NOT NULL REFERENCES gpt.conversations(id) ON DELETE CASCADE,
+            turn_id text REFERENCES gpt.turns(id) ON DELETE CASCADE,
+            role text NOT NULL CHECK (role IN ('user', 'assistant')),
+            content text NOT NULL,
+            status text NOT NULL DEFAULT 'complete',
+            created_at timestamptz NOT NULL DEFAULT now()
+          );
+          CREATE INDEX IF NOT EXISTS gpt_messages_conversation_created
+            ON gpt.messages (conversation_id, created_at, id);
+          CREATE INDEX IF NOT EXISTS gpt_messages_turn_id
+            ON gpt.messages (turn_id);
+          CREATE TABLE IF NOT EXISTS gpt.evidence (
+            id text PRIMARY KEY,
+            turn_id text NOT NULL REFERENCES gpt.turns(id) ON DELETE CASCADE,
+            evidence_key text NOT NULL,
+            citation_number integer,
+            source_id text NOT NULL,
+            source_group text,
+            passage_index integer NOT NULL,
+            start_offset integer NOT NULL,
+            end_offset integer NOT NULL,
+            excerpt text NOT NULL,
+            title text,
+            metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+            locator jsonb NOT NULL DEFAULT '{}'::jsonb,
+            channels jsonb NOT NULL DEFAULT '[]'::jsonb,
+            scores jsonb NOT NULL DEFAULT '{}'::jsonb,
+            adjudication jsonb NOT NULL DEFAULT '{}'::jsonb,
+            cited boolean NOT NULL DEFAULT false,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE (turn_id, evidence_key)
+          );
+          CREATE TABLE IF NOT EXISTS gpt.settings (
+            key text PRIMARY KEY,
+            value jsonb NOT NULL,
+            updated_at timestamptz NOT NULL DEFAULT now()
+          );
+          CREATE TABLE IF NOT EXISTS gpt.benchmark_runs (
+            id text PRIMARY KEY,
+            model_tag text NOT NULL,
+            model_digest text,
+            status text NOT NULL,
+            seeds jsonb NOT NULL DEFAULT '[]'::jsonb,
+            metrics jsonb NOT NULL DEFAULT '{}'::jsonb,
+            recommendation text,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            finished_at timestamptz
+          );
+          CREATE TABLE IF NOT EXISTS gpt.cloud_usage (
+            id text PRIMARY KEY,
+            turn_id text,
+            model text NOT NULL,
+            kind text NOT NULL DEFAULT 'chat',
+            status_code integer NOT NULL DEFAULT 200,
+            prompt_tokens integer NOT NULL DEFAULT 0,
+            output_tokens integer NOT NULL DEFAULT 0,
+            estimated_cost_usd double precision NOT NULL DEFAULT 0,
+            created_at timestamptz NOT NULL DEFAULT now()
+          );
+          CREATE INDEX IF NOT EXISTS gpt_cloud_usage_created
+            ON gpt.cloud_usage (created_at);
+          CREATE INDEX IF NOT EXISTS gpt_cloud_usage_turn_id
+            ON gpt.cloud_usage (turn_id);
+        `);
+        this.initializedFingerprint = fingerprint;
+      })().finally(() => {
+        this.initializing = null;
+      });
+    }
+    await this.initializing;
     return this.health();
   }
 
@@ -149,15 +182,19 @@ class GptStore {
     if (!conversation.rows[0]) throw Object.assign(new Error('Conversation not found'), { statusCode: 404 });
     const messages = await this.pool().query(`
       SELECT m.id, m.turn_id AS "turnId", m.role, m.content, m.status, m.created_at AS "createdAt",
-             coalesce((SELECT t.stats FROM gpt.turns t WHERE t.id = m.turn_id), '{}'::jsonb) AS "researchDetails",
-             coalesce((SELECT jsonb_agg(jsonb_build_object(
-               'id', e.id, 'key', e.evidence_key, 'citationNumber', e.citation_number,
-               'sourceId', e.source_id, 'sourceGroup', e.source_group, 'passageIndex', e.passage_index,
-               'start', e.start_offset, 'end', e.end_offset, 'excerpt', e.excerpt, 'title', e.title,
-               'metadata', e.metadata, 'locator', e.locator, 'channels', e.channels, 'scores', e.scores,
-               'adjudication', e.adjudication, 'cited', e.cited
-             ) ORDER BY e.citation_number NULLS LAST, e.evidence_key)
-             FROM gpt.evidence e WHERE e.turn_id = m.turn_id), '[]'::jsonb) AS sources
+             CASE WHEN m.role = 'assistant'
+                  THEN coalesce((SELECT t.stats FROM gpt.turns t WHERE t.id = m.turn_id), '{}'::jsonb)
+                  ELSE '{}'::jsonb END AS "researchDetails",
+             CASE WHEN m.role = 'assistant'
+                  THEN coalesce((SELECT jsonb_agg(jsonb_build_object(
+                    'id', e.id, 'key', e.evidence_key, 'citationNumber', e.citation_number,
+                    'sourceId', e.source_id, 'sourceGroup', e.source_group, 'passageIndex', e.passage_index,
+                    'start', e.start_offset, 'end', e.end_offset, 'excerpt', e.excerpt, 'title', e.title,
+                    'metadata', e.metadata, 'locator', e.locator, 'channels', e.channels, 'scores', e.scores,
+                    'adjudication', e.adjudication, 'cited', e.cited
+                  ) ORDER BY e.citation_number NULLS LAST, e.evidence_key)
+                  FROM gpt.evidence e WHERE e.turn_id = m.turn_id), '[]'::jsonb)
+                  ELSE '[]'::jsonb END AS sources
       FROM gpt.messages m WHERE m.conversation_id = $1 ORDER BY m.created_at, m.id
     `, [conversationId]);
     return { ...conversation.rows[0], messages: messages.rows };
@@ -167,9 +204,10 @@ class GptStore {
     const conversation = await this.pool().query('SELECT memory FROM gpt.conversations WHERE id = $1', [conversationId]);
     if (!conversation.rows[0]) throw Object.assign(new Error('Conversation not found'), { statusCode: 404 });
     const messages = await this.pool().query(`SELECT role, content FROM gpt.messages
-      WHERE conversation_id = $1 AND status = 'complete' ORDER BY created_at DESC, id DESC LIMIT 12`, [conversationId]);
+      WHERE conversation_id = $1 AND status = 'complete' ORDER BY created_at DESC, id DESC LIMIT 20`, [conversationId]);
     const evidence = await this.pool().query(`
-      SELECT e.evidence_key AS "key", e.source_id AS "sourceId", e.passage_index AS "passageIndex",
+      SELECT e.evidence_key AS "key", e.source_id AS "sourceId", e.source_group AS "sourceGroup",
+             e.passage_index AS "passageIndex", e.start_offset AS start, e.end_offset AS "end",
              e.excerpt, e.title, e.metadata
       FROM gpt.evidence e JOIN gpt.turns t ON t.id = e.turn_id
       WHERE t.conversation_id = $1 AND e.cited ORDER BY e.created_at DESC LIMIT 12
@@ -177,22 +215,35 @@ class GptStore {
     return { memory: conversation.rows[0].memory || {}, messages: messages.rows.reverse(), priorEvidence: evidence.rows };
   }
 
-  async beginTurn(conversationId, question) {
+  async beginTurn(conversationId, question, { reuseUserMessage = false } = {}) {
     const client = await this.pool().connect();
     const turnId = id();
-    const userMessageId = id();
+    const userMessageId = reuseUserMessage ? null : id();
     try {
       await client.query('BEGIN');
       const conversation = await client.query('SELECT title FROM gpt.conversations WHERE id = $1 FOR UPDATE', [conversationId]);
       if (!conversation.rows[0]) throw Object.assign(new Error('Conversation not found'), { statusCode: 404 });
       await client.query(`INSERT INTO gpt.turns (id, conversation_id, status) VALUES ($1, $2, 'running')`, [turnId, conversationId]);
-      await client.query(`INSERT INTO gpt.messages (id, conversation_id, turn_id, role, content)
-        VALUES ($1, $2, $3, 'user', $4)`, [userMessageId, conversationId, turnId, question]);
-      const count = await client.query(`SELECT count(*)::integer AS count FROM gpt.messages WHERE conversation_id = $1`, [conversationId]);
-      if (Number(count.rows[0].count) === 1) {
-        await client.query('UPDATE gpt.conversations SET title = $2, updated_at = now() WHERE id = $1', [conversationId, titleFromMessage(question)]);
-      } else {
+      if (reuseUserMessage) {
+        // Restore the latest user message status to 'complete' if retrying a previously failed/cancelled turn.
+        await client.query(`
+          UPDATE gpt.messages SET status = 'complete'
+          WHERE id = (
+            SELECT id FROM gpt.messages
+            WHERE conversation_id = $1 AND role = 'user'
+            ORDER BY created_at DESC, id DESC LIMIT 1
+          ) AND status <> 'complete'
+        `, [conversationId]);
         await client.query('UPDATE gpt.conversations SET updated_at = now() WHERE id = $1', [conversationId]);
+      } else {
+        await client.query(`INSERT INTO gpt.messages (id, conversation_id, turn_id, role, content)
+          VALUES ($1, $2, $3, 'user', $4)`, [userMessageId, conversationId, turnId, question]);
+        const count = await client.query(`SELECT count(*)::integer AS count FROM gpt.messages WHERE conversation_id = $1`, [conversationId]);
+        if (Number(count.rows[0].count) === 1) {
+          await client.query('UPDATE gpt.conversations SET title = $2, updated_at = now() WHERE id = $1', [conversationId, titleFromMessage(question)]);
+        } else {
+          await client.query('UPDATE gpt.conversations SET updated_at = now() WHERE id = $1', [conversationId]);
+        }
       }
       await client.query('COMMIT');
       return { turnId, userMessageId };
@@ -254,6 +305,13 @@ class GptStore {
   async failTurn(turnId, status, error) {
     await this.pool().query(`UPDATE gpt.turns SET status = $2, error = $3, finished_at = now() WHERE id = $1`,
       [turnId, status, String(error || '').slice(0, 4000)]);
+    await this.pool().query(`UPDATE gpt.messages SET status = $2 WHERE turn_id = $1 AND role = 'user'`, [turnId, status]);
+  }
+
+  async turnQuestion(turnId, conversationId) {
+    const direct = await this.pool().query(`SELECT content FROM gpt.messages WHERE turn_id = $1 AND role = 'user' LIMIT 1`, [turnId]);
+    if (direct.rows[0]?.content) return direct.rows[0].content;
+    return this.latestUserQuestion(conversationId);
   }
 
   async latestUserQuestion(conversationId) {
@@ -287,7 +345,72 @@ class GptStore {
     return { id: runId };
   }
 
-  async close() { await this.holder.close(); }
+  async recordCloudUsage({ turnId = null, model, kind = 'chat', statusCode = 200, promptTokens = 0, outputTokens = 0, estimatedCostUsd = 0 } = {}) {
+    if (!model) return;
+    await this.pool().query(`INSERT INTO gpt.cloud_usage
+      (id, turn_id, model, kind, status_code, prompt_tokens, output_tokens, estimated_cost_usd)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, [
+      id(), turnId || null, String(model), String(kind || 'chat'),
+      Number(statusCode) || 200, Number(promptTokens) || 0, Number(outputTokens) || 0, Number(estimatedCostUsd) || 0,
+    ]);
+  }
+
+  async getCloudUsageSummary({ windowStartIso, nextResetIso = null, pacificDate = null } = {}) {
+    const since = windowStartIso || new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    const direct = await this.pool().query(`
+      SELECT model,
+             COUNT(*) FILTER (WHERE status_code < 400)::integer AS requests,
+             COUNT(*) FILTER (WHERE status_code = 429)::integer AS "rateLimited",
+             COALESCE(SUM(prompt_tokens), 0)::bigint AS "promptTokens",
+             COALESCE(SUM(output_tokens), 0)::bigint AS "outputTokens",
+             COALESCE(SUM(estimated_cost_usd), 0)::double precision AS "estimatedCostUsd"
+      FROM gpt.cloud_usage
+      WHERE created_at >= $1::timestamptz
+      GROUP BY model
+    `, [since]);
+    const fallback = await this.pool().query(`
+      SELECT COALESCE(stats->>'modelTag', model_tag, 'unknown') AS model,
+             COUNT(*)::integer AS requests,
+             COALESCE(SUM(COALESCE((stats->'generation'->>'promptEvalCount')::bigint, 0)), 0)::bigint AS "promptTokens",
+             COALESCE(SUM(COALESCE((stats->'generation'->>'evalCount')::bigint, 0) + COALESCE((stats->'generation'->>'thoughtsTokenCount')::bigint, 0)), 0)::bigint AS "outputTokens",
+             COALESCE(SUM(COALESCE((stats->'generation'->>'estimatedCostUsd')::double precision, 0)), 0)::double precision AS "estimatedCostUsd"
+      FROM gpt.turns t
+      WHERE created_at >= $1::timestamptz
+        AND stats->>'provider' = 'gemini'
+        AND status = 'complete'
+        AND NOT EXISTS (SELECT 1 FROM gpt.cloud_usage u WHERE u.turn_id = t.id)
+      GROUP BY 1
+    `, [since]);
+    const byModelMap = new Map();
+    const mergeRow = (row, rateLimited = 0) => {
+      const key = String(row.model || 'unknown');
+      const prev = byModelMap.get(key) || { model: key, requests: 0, rateLimited: 0, promptTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0 };
+      prev.requests += Number(row.requests) || 0;
+      prev.rateLimited += Number(row.rateLimited ?? rateLimited) || 0;
+      prev.promptTokens += Number(row.promptTokens) || 0;
+      prev.outputTokens += Number(row.outputTokens) || 0;
+      prev.totalTokens = prev.promptTokens + prev.outputTokens;
+      prev.estimatedCostUsd = Number((prev.estimatedCostUsd + (Number(row.estimatedCostUsd) || 0)).toFixed(6));
+      byModelMap.set(key, prev);
+    };
+    for (const row of direct.rows) mergeRow(row);
+    for (const row of fallback.rows) mergeRow(row, 0);
+    const byModel = [...byModelMap.values()].sort((a, b) => b.requests - a.requests || b.totalTokens - a.totalTokens);
+    const totals = byModel.reduce((acc, item) => ({
+      totalRequests: acc.totalRequests + item.requests,
+      totalRateLimited: acc.totalRateLimited + item.rateLimited,
+      promptTokens: acc.promptTokens + item.promptTokens,
+      outputTokens: acc.outputTokens + item.outputTokens,
+      totalTokens: acc.totalTokens + item.totalTokens,
+      estimatedCostUsd: Number((acc.estimatedCostUsd + item.estimatedCostUsd).toFixed(6)),
+    }), { totalRequests: 0, totalRateLimited: 0, promptTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0 });
+    return { pacificDate, windowStartIso: since, nextResetIso, ...totals, byModel };
+  }
+
+  async close() {
+    this.initializedFingerprint = '';
+    await this.holder.close();
+  }
 }
 
 module.exports = { GptStore, titleFromMessage };

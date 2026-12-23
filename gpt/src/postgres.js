@@ -1,12 +1,25 @@
 const { requireToolDep } = require('../requireToolDep');
 const { Pool } = requireToolDep('pg');
 
+function resolveSsl(connection = {}) {
+  let host = String(connection.host || '').toLowerCase();
+  let sslMode = String(connection.sslMode || '').toLowerCase();
+  if (String(connection.connectionString || '').trim()) {
+    try {
+      const parsed = new URL(String(connection.connectionString).trim());
+      if (parsed.hostname) host = parsed.hostname.toLowerCase();
+      const urlSsl = parsed.searchParams.get('sslmode');
+      if (urlSsl) sslMode = urlSsl.toLowerCase();
+    } catch { /* Fall back to explicit connection fields. */ }
+  }
+  const effectiveSslMode = sslMode || 'prefer';
+  const loopback = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host);
+  if (effectiveSslMode === 'disable' || (effectiveSslMode === 'prefer' && loopback)) return false;
+  return effectiveSslMode === 'verify-full' ? { rejectUnauthorized: true } : { rejectUnauthorized: false };
+}
+
 function poolConfig(connection = {}, { readOnly = false, applicationName = 'local-corpus-gpt' } = {}) {
-  const loopback = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(String(connection.host || '').toLowerCase());
-  const sslMode = String(connection.sslMode || 'prefer');
-  const ssl = sslMode === 'disable' || (sslMode === 'prefer' && loopback)
-    ? false
-    : sslMode === 'verify-full' ? { rejectUnauthorized: true } : { rejectUnauthorized: false };
+  const ssl = resolveSsl(connection);
   const common = {
     max: readOnly ? 4 : 6,
     idleTimeoutMillis: 15000,
@@ -15,7 +28,7 @@ function poolConfig(connection = {}, { readOnly = false, applicationName = 'loca
     ...(readOnly ? { options: '-c default_transaction_read_only=on -c statement_timeout=15000' } : {}),
   };
   if (String(connection.connectionString || '').trim()) {
-    return { ...common, connectionString: String(connection.connectionString).trim() };
+    return { ...common, connectionString: String(connection.connectionString).trim(), ssl };
   }
   return {
     ...common,
@@ -40,19 +53,26 @@ class ConfigurablePool {
     this.options = options;
     this.pool = null;
     this.fingerprint = '';
+    this.configuring = Promise.resolve();
   }
 
   async configure(connection) {
-    const next = connectionFingerprint(connection);
-    if (this.pool && next === this.fingerprint) return this.pool;
-    const previous = this.pool;
-    this.pool = new Pool(poolConfig(connection, this.options));
-    this.fingerprint = next;
-    if (previous) await previous.end().catch(() => undefined);
-    return this.pool;
+    const run = this.configuring.then(async () => {
+      const next = connectionFingerprint(connection);
+      if (this.pool && next === this.fingerprint) return this.pool;
+      const previous = this.pool;
+      const created = new Pool(poolConfig(connection, this.options));
+      this.pool = created;
+      this.fingerprint = next;
+      if (previous) await previous.end().catch(() => undefined);
+      return created;
+    });
+    this.configuring = run.catch(() => undefined);
+    return run;
   }
 
   async close() {
+    await this.configuring.catch(() => undefined);
     const current = this.pool;
     this.pool = null;
     this.fingerprint = '';

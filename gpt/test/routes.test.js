@@ -6,10 +6,12 @@ const { registerGptRoutes, safeError } = require('../src/registerRoutes');
 
 const express = requireToolDep('express');
 
-test('safe errors redact signed model download URLs', () => {
+test('safe errors redact signed model download URLs and explain empty SCRAM passwords', () => {
   const redacted = safeError(new Error('failed https://example.r2.cloudflarestorage.com/blob?X-Amz-Credential=secret&X-Amz-Signature=secret'));
   assert.equal(redacted.includes('X-Amz-Credential'), false);
   assert.match(redacted, /signed download URL removed/);
+  const scram = safeError(new Error('SASL: SCRAM-SERVER-FIRST-MESSAGE: client password must be a string'));
+  assert.match(scram, /PostgreSQL password is required/u);
 });
 
 function fakeDeps() {
@@ -45,6 +47,7 @@ function fakeDeps() {
   const ollamaClient = {
     listModels: async () => [{ name: 'embeddinggemma:latest' }],
     pullModel: async ({ model, onProgress }) => { onProgress({ status: 'downloading', completed: 5, total: 10 }); return { status: 'success', model }; },
+    runtimeHealth: async () => ({ chatModel: { installed: true }, embeddingModel: { installed: true } }),
     unload: async () => {},
   };
   return { store, corpus, research, setupManager, ollamaClient };
@@ -108,3 +111,194 @@ test('guided setup streams allowlisted Ollama model progress', async () => withS
   assert.ok(events.some((event) => event.type === 'progress' && event.percent === 50));
   assert.equal(events.at(-1).type, 'done');
 }));
+
+test('PUT /settings preserves configured connection passwords when omitted on the same target', async () => {
+  let inspectedConn = null;
+  const deps = fakeDeps();
+  deps.corpus.inspect = async (conn) => { inspectedConn = conn; return { contract: { retrievalSchemaVersion: 'answer-unit-v8' } }; };
+  const app = express();
+  registerGptRoutes(app, { basePath: '/api', deps: { ...deps, settings: {
+    chatModel: 'qwen3:4b', embeddingModel: 'bge-m3', ollamaBaseUrl: 'http://127.0.0.1:11434',
+    indexConnection: { host: '127.0.0.1', port: 5434, user: 'postgres', password: 'secret-index-pw', database: 'postgres' },
+    chatConnection: { host: '127.0.0.1', port: 5434, user: 'postgres', password: 'secret-chat-pw', database: 'spiritual_gpt' },
+  } } });
+  const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+  try {
+    const base = 'http://127.0.0.1:' + server.address().port;
+    const res = await fetch(base + '/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contextTokens: 16384,
+        indexConnection: { host: '127.0.0.1', port: 5434, user: 'postgres', password: '', database: 'postgres' },
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(inspectedConn.password, 'secret-index-pw');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('PUT /settings unloads Ollama cache on compute switch and GET /settings & /health report installedChatModels', async () => {
+  const unloadCalls = [];
+  const warmupCalls = [];
+  const deps = fakeDeps();
+  deps.ollamaClient.listModels = async () => [{ name: 'bge-m3:latest' }, { name: 'qwen2.5:7b' }, { name: 'qwen2.5:3b' }];
+  deps.ollamaClient.unload = async ({ baseUrl, model }) => { unloadCalls.push({ baseUrl, model }); };
+  deps.ollamaClient.warmup = async (opts) => { warmupCalls.push(opts); };
+  const app = express();
+  registerGptRoutes(app, { basePath: '/api', deps: { ...deps, settings: {
+    chatModel: 'qwen2.5:7b', embeddingModel: 'bge-m3', ollamaBaseUrl: 'http://127.0.0.1:11434',
+    hardwarePreference: 'auto', contextTokens: 16384,
+    indexConnection: { host: '127.0.0.1', port: 5434, user: 'postgres', password: 'pw', database: 'postgres' },
+    chatConnection: { host: '127.0.0.1', port: 5434, user: 'postgres', password: 'pw', database: 'spiritual_gpt' },
+  } } });
+  const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const settingsPayload = await fetch(`${base}/api/settings`).then((r) => r.json());
+    assert.deepEqual(settingsPayload.installedChatModels, ['qwen2.5:7b', 'qwen2.5:3b']);
+    assert.ok(settingsPayload.chatModels.indexOf('qwen2.5:3b') < settingsPayload.chatModels.indexOf('qwen2.5:7b'));
+    assert.ok(settingsPayload.chatModels.indexOf('qwen2.5:7b') < settingsPayload.chatModels.indexOf('qwen2.5:14b'));
+
+    const healthPayload = await fetch(`${base}/api/health`).then((r) => r.json());
+    assert.equal(healthPayload.ready, true);
+    assert.deepEqual(healthPayload.installedChatModels, ['qwen2.5:7b', 'qwen2.5:3b']);
+
+    const cpuRes = await fetch(`${base}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hardwarePreference: 'cpu' }),
+    });
+    assert.equal(cpuRes.status, 200);
+    const cpuPayload = await cpuRes.json();
+    assert.equal(cpuPayload.settings.hardwarePreference, 'cpu');
+    assert.deepEqual(unloadCalls, [{ baseUrl: 'http://127.0.0.1:11434', model: 'qwen2.5:7b' }]);
+    assert.equal(warmupCalls.at(-1)?.hardwarePreference, 'cpu');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('cloud Gemini verification, provider switching, redaction, and safeError key masking work in routes', async () => {
+  const masked = safeError(new Error('bad request with AIzaSyDemoSecretKey1234567890abcdef and AQ.Ab8RN6DemoKey1234567890abcdef'));
+  assert.equal(masked.includes('AIzaSyDemoSecretKey'), false);
+  assert.equal(masked.includes('AQ.Ab8RN6DemoKey'), false);
+  assert.match(masked, /AIza\*\*\*/);
+  assert.match(masked, /AQ\.A\*\*\*/);
+
+  const unloadCalls = [];
+  const deps = fakeDeps();
+  deps.ollamaClient.listModels = async () => [{ name: 'bge-m3:latest' }, { name: 'qwen2.5:7b' }];
+  deps.ollamaClient.unload = async (opts) => unloadCalls.push(opts);
+  deps.geminiClient = {
+    verifyApiKey: async ({ apiKey }) => ({ available: Boolean(apiKey), modelCount: 12, models: ['gemini-2.5-flash'] }),
+    runtimeHealth: async ({ chatModel }) => ({
+      available: true, provider: 'gemini',
+      chatModel: { installed: true, name: chatModel, provider: 'gemini' },
+      embeddingModel: { installed: true, model: 'bge-m3' },
+      gemini: { available: true, modelCount: 12 },
+    }),
+  };
+  const app = express();
+  registerGptRoutes(app, { basePath: '/api', deps: { ...deps, settings: {
+    chatModel: 'qwen2.5:7b', embeddingModel: 'bge-m3', ollamaBaseUrl: 'http://127.0.0.1:11434',
+    indexConnection: { host: '127.0.0.1', port: 5434, user: 'postgres', password: 'pw', database: 'postgres' },
+    chatConnection: { host: '127.0.0.1', port: 5434, user: 'postgres', password: 'pw', database: 'spiritual_gpt' },
+  } } });
+  const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const verifyRes = await fetch(`${base}/api/setup/gemini/verify`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ apiKey: 'AIzaRouteKey123456789012345' }),
+    });
+    assert.equal(verifyRes.status, 200);
+    const verifyPayload = await verifyRes.json();
+    assert.equal(verifyPayload.valid, true);
+    assert.equal(verifyPayload.modelCount, 12);
+
+    const switchRes = await fetch(`${base}/api/settings`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: 'gemini', cloudModel: 'gemini-3-flash-preview', geminiApiKey: 'AIzaRouteKey123456789012345' }),
+    });
+    assert.equal(switchRes.status, 200);
+    const switched = await switchRes.json();
+    assert.equal(switched.settings.provider, 'gemini');
+    assert.equal(switched.settings.cloudModel, 'gemini-3-flash-preview');
+    assert.equal(switched.settings.hasGeminiApiKey, true);
+    assert.equal(switched.settings.geminiApiKey, '');
+    assert.equal(unloadCalls.length, 1);
+
+    const badCloud = await fetch(`${base}/api/settings`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cloudModel: 'invalid-gemini' }),
+    });
+    assert.equal(badCloud.status, 400);
+
+    const healthPayload = await fetch(`${base}/api/health`).then((r) => r.json());
+    assert.equal(healthPayload.ready, true);
+    assert.equal(healthPayload.checks.gemini.status, 'ready');
+    assert.equal(healthPayload.checks.ollama.status, 'not_configured');
+
+    const usagePayload = await fetch(`${base}/api/usage/cloud`).then((r) => r.json());
+    assert.equal(usagePayload.ok, true);
+    assert.ok(usagePayload.usage.windowStartIso);
+    assert.ok(usagePayload.usage.nextResetIso);
+    assert.equal(usagePayload.usage.totalRequests, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('regenerate reuses user message, routes block non-loopback SSRF/origins, and failed PUT /settings restores pools', async () => {
+  assert.match(safeError(new Error('host=127.0.0.1 password=topsecret dbname=gpt')), /password=\*\*\*/);
+  assert.equal(safeError(new Error('host=127.0.0.1 password=topsecret')).includes('topsecret'), false);
+
+  const beginCalls = [];
+  const configuredIndexConns = [];
+  const deps = fakeDeps();
+  deps.store.beginTurn = async (conversationId, content, opts = {}) => {
+    beginCalls.push({ conversationId, content, opts });
+    return { turnId: 't-regen', userMessageId: opts.reuseUserMessage ? null : 'u2' };
+  };
+  deps.corpus.configure = async (conn) => { configuredIndexConns.push(conn.database); };
+  deps.corpus.inspect = async (conn) => {
+    configuredIndexConns.push(conn.database);
+    if (conn.database === 'broken_db') throw Object.assign(new Error('broken index'), { statusCode: 409 });
+    return { contract: { retrievalSchemaVersion: 'answer-unit-v7' } };
+  };
+  const app = express();
+  registerGptRoutes(app, { basePath: '/api', deps: { ...deps, settings: {
+    chatModel: 'qwen3:4b', embeddingModel: 'bge-m3', ollamaBaseUrl: 'http://127.0.0.1:11434',
+    indexConnection: { host: '127.0.0.1', port: 5433, user: 'reader', database: 'good_index' },
+    chatConnection: { host: '127.0.0.1', port: 5433, user: 'app', database: 'spiritual_gpt' },
+  } } });
+  const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const regen = await fetch(`${base}/api/turns/t1/regenerate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    assert.equal(regen.status, 200);
+    await regen.text();
+    assert.equal(beginCalls.at(-1)?.opts?.reuseUserMessage, true);
+
+    const ssrf = await fetch(`${base}/api/setup/status?ollamaBaseUrl=http://evil.example:11434`);
+    assert.equal(ssrf.status, 400);
+
+    const badOrigin = await fetch(`${base}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: JSON.stringify({ contextTokens: 8192 }),
+    });
+    assert.equal(badOrigin.status, 403);
+
+    const failedPut = await fetch(`${base}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ indexConnection: { host: '127.0.0.1', port: 5433, user: 'reader', database: 'broken_db' } }),
+    });
+    assert.equal(failedPut.status, 409);
+    assert.equal(configuredIndexConns.at(-1), 'good_index', 'Previous corpus connection must be restored after failed PUT /settings');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

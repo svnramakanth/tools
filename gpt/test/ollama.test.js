@@ -68,3 +68,100 @@ test('Ollama pull retries a transient streamed registry error', async () => {
     global.fetch = originalFetch;
   }
 });
+
+
+test('chatStream streams deltas in real time while stripping think blocks', async () => {
+  const { chatStream } = require('../src/ollama');
+  const originalFetch = global.fetch;
+  global.fetch = async () => new Response([
+    JSON.stringify({ message: { content: '<think>reasoning' }, done: false }),
+    JSON.stringify({ message: { content: '</think>Swami ' }, done: false }),
+    JSON.stringify({ message: { content: 'teaches love [1].' }, done: true, eval_count: 5, eval_duration: 100000000 }),
+  ].join('\n') + '\n', { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } });
+  const deltas = [];
+  try {
+    const result = await chatStream({
+      baseUrl: 'http://127.0.0.1:11434',
+      model: 'qwen3:4b',
+      messages: [{ role: 'user', content: 'Hi' }],
+      onDelta: (delta) => deltas.push(delta),
+    });
+    assert.equal(result.content, 'Swami teaches love [1].');
+    assert.deepEqual(deltas, ['Swami ', 'teaches love [1].']);
+    assert.equal(result.metrics.evalCount, 5);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('normalizeBaseUrl accepts IPv6 loopback [::1]', () => {
+  assert.equal(normalizeBaseUrl('http://[::1]:11434/'), 'http://[::1]:11434');
+});
+
+test('GenerationQueue aborting a queued waiter never lets a later waiter run concurrently with the active job', async () => {
+  const { generationQueue } = require('../src/ollama');
+  let active = 0;
+  let maxActive = 0;
+  let releaseFirst;
+  const firstEntered = new Promise((resolve) => {
+    void generationQueue.run(async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      resolve();
+      await new Promise((done) => { releaseFirst = done; });
+      active -= 1;
+      return 'first';
+    });
+  });
+  await firstEntered;
+
+  const abortSecond = new AbortController();
+  const second = generationQueue.run(async () => 'second', abortSecond.signal);
+  const third = generationQueue.run(async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((r) => setTimeout(r, 15));
+    active -= 1;
+    return 'third';
+  });
+
+  abortSecond.abort();
+  await assert.rejects(second, (err) => err?.name === 'AbortError');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(active, 1, 'Third job must still be waiting while first job holds lock');
+  releaseFirst();
+  assert.equal(await third, 'third');
+  assert.equal(maxActive, 1);
+});
+
+test('chatStream handles split <think> tags across chunks and multiple think blocks without stalling', async () => {
+  const { chatStream } = require('../src/ollama');
+  const originalFetch = global.fetch;
+  global.fetch = async () => new Response([
+    JSON.stringify({ message: { content: '<' }, done: false }),
+    JSON.stringify({ message: { content: 'think>secret' }, done: false }),
+    JSON.stringify({ message: { content: ' thought</' }, done: false }),
+    JSON.stringify({ message: { content: 'think>First part ' }, done: false }),
+    JSON.stringify({ message: { content: '<think>second hidden</think>' }, done: false }),
+    JSON.stringify({ message: { content: 'second part.' }, done: true, eval_count: 8 }),
+  ].join('\n') + '\n', { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } });
+  const deltas = [];
+  try {
+    const result = await chatStream({
+      baseUrl: 'http://127.0.0.1:11434',
+      model: 'qwen3:4b',
+      messages: [{ role: 'user', content: 'Hi' }],
+      onDelta: (delta) => deltas.push(delta),
+    });
+    assert.equal(result.content, 'First part second part.');
+    assert.equal(deltas.join(''), 'First part second part.');
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('stripThinkBlocks strips unclosed trailing think blocks truncated at token limit', () => {
+  const { stripThinkBlocks } = require('../src/ollama');
+  assert.equal(stripThinkBlocks('<think>truncated internal reasoning'), '');
+  assert.equal(stripThinkBlocks('Visible answer.<think>unclosed tail'), 'Visible answer.');
+});

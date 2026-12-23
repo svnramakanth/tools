@@ -1,15 +1,33 @@
-function parseVector(value, targetDimensions = 96) {
+function mix32(seed) {
+  let h = seed >>> 0;
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b) >>> 0;
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35) >>> 0;
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
+function parseVector(value, targetDimensions = 128) {
   const parts = String(value || '').replace(/^\[|\]$/gu, '').split(',');
   if (!parts.length || parts.some((part) => !Number.isFinite(Number(part)))) return null;
-  const width = Math.max(1, Math.min(parts.length, Number(targetDimensions) || 96));
+  const width = Math.max(1, Math.min(parts.length, Number(targetDimensions) || 128));
   const vector = new Float32Array(width);
-  let norm = 0;
-  for (let index = 0; index < width; index += 1) {
-    const sourceIndex = Math.min(parts.length - 1, Math.floor(index * parts.length / width));
-    const number = Number(parts[sourceIndex]);
-    vector[index] = number;
-    norm += number * number;
+  if (parts.length <= width) {
+    for (let index = 0; index < parts.length; index += 1) vector[index] = Number(parts[index]);
+  } else {
+    // Deterministic signed feature-hashing (CountSketch) preserves inner products across all input dimensions.
+    for (let index = 0; index < parts.length; index += 1) {
+      const number = Number(parts[index]);
+      const h1 = mix32(index + 1);
+      const h2 = mix32((index + 1) ^ 0x9e3779b9);
+      const target = index < width ? index : h1 % width;
+      const sign = index < width ? 1 : ((h2 & 1) ? 1 : -1);
+      vector[target] += sign * number;
+    }
   }
+  let norm = 0;
+  for (let index = 0; index < vector.length; index += 1) norm += vector[index] * vector[index];
   norm = Math.sqrt(norm) || 1;
   for (let index = 0; index < vector.length; index += 1) vector[index] /= norm;
   return vector;
@@ -31,7 +49,20 @@ function normalized(values) {
 }
 
 function initializeCentroids(documents, count) {
-  const centroids = [documents[0].vector];
+  // Start deterministically from the document closest to the corpus mean rather than arbitrary index 0.
+  const mean = new Float64Array(documents[0].vector.length);
+  for (let i = 0; i < documents.length; i += 1) {
+    const v = documents[i].vector;
+    for (let d = 0; d < v.length; d += 1) mean[d] += v[d];
+  }
+  const meanUnit = normalized(mean);
+  let seedIndex = 0;
+  let bestMeanSim = -Infinity;
+  for (let i = 0; i < documents.length; i += 1) {
+    const sim = dot(documents[i].vector, meanUnit);
+    if (sim > bestMeanSim) { bestMeanSim = sim; seedIndex = i; }
+  }
+  const centroids = [documents[seedIndex].vector];
   const nearest = new Float32Array(documents.length).fill(-Infinity);
   while (centroids.length < count) {
     const newest = centroids[centroids.length - 1];
@@ -75,15 +106,26 @@ function recalculate(documents, assignments, count, previous) {
   return sums.map((sum, index) => sizes[index] ? normalized(sum) : previous[index]);
 }
 
-function clusterTopics(rows, requestedCount = 20, { dimensions = 96, iterations = 5 } = {}) {
+function assignmentsEqual(left, right) {
+  if (!left || !right || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) if (left[i] !== right[i]) return false;
+  return true;
+}
+
+function clusterTopics(rows, requestedCount = 20, { dimensions = 128, iterations = 12 } = {}) {
   const documents = (rows || []).map((row) => ({ ...row, vector: parseVector(row.embedding, dimensions) }))
     .filter((row) => row.vector && String(row.title || '').trim());
   if (!documents.length) return [];
   const count = Math.max(1, Math.min(Number(requestedCount) || 20, 50, documents.length));
   let centroids = initializeCentroids(documents, count);
-  let assignments;
+  let assignments = null;
   for (let iteration = 0; iteration < iterations; iteration += 1) {
-    assignments = assign(documents, centroids);
+    const nextAssignments = assign(documents, centroids);
+    if (assignmentsEqual(assignments, nextAssignments)) {
+      assignments = nextAssignments;
+      break;
+    }
+    assignments = nextAssignments;
     centroids = recalculate(documents, assignments, count, centroids);
   }
   assignments = assign(documents, centroids);

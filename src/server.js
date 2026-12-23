@@ -66,7 +66,7 @@ registerPgBackupRoutes(app, { basePath: pgBackupManifest.apiBasePath });
 registerMysqlToolRoutes(app, { basePath: mysqlToolManifest.apiBasePath });
 registerMysqlPgMigrateRoutes(app, { basePath: mysqlPgMigrateManifest.apiBasePath });
 registerSemanticQaRoutes(app, { basePath: semanticQaManifest.apiBasePath });
-registerGptRoutes(app, { basePath: gptManifest.apiBasePath });
+const gptRuntime = registerGptRoutes(app, { basePath: gptManifest.apiBasePath });
 registerTranscriberRoutes(app, { basePath: transcriberManifest.apiBasePath });
 registerSelfVoiceCloneProxy(app, { basePath: selfVoiceCloneManifest.apiBasePath });
 app.use('/api', (_req, res) => res.status(404).json({ ok: false, error: 'API endpoint not found.' }));
@@ -100,7 +100,10 @@ const server = app.listen(port, host, () => {
 
 function shutdown(signal) {
   console.log(`Received ${signal}, shutting down tools...`);
-  server.close(() => process.exit(0));
+  server.close(async () => {
+    await gptRuntime?.close?.().catch(() => undefined);
+    process.exit(0);
+  });
 }
 
 process.once('SIGINT', () => shutdown('SIGINT'));
