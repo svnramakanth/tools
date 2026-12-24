@@ -397,8 +397,8 @@ function fuseParadeChannels(channels, {
   const isDistance = mode === 'distance';
   const baseLex = isDistance ? 0.62 : 0.54;
   const baseSem = isDistance ? 0.66 : 0.72;
-  const wLex = baseLex + (lexSharpness * 0.55);
-  const wSem = Math.max(0.38, baseSem - (lexSharpness * 0.25)) + (semDominant ? 0.18 : 0);
+  const wLex = baseLex + (lexSharpness * 0.58);
+  const wSem = Math.max(0.38, baseSem - (lexSharpness * 0.26)) + (semDominant ? 0.18 : 0);
 
   const normQ = foldedQuery.replace(/[^a-z0-9\u0900-\u097f\u0b80-\u0bff\u0c00-\u0c7f\u0d00-\u0d7f]+/gu, ' ').trim();
   const allIds = new Set([...zT.keys(), ...zB.keys(), ...zP.keys(), ...zPV.keys(), ...zDV.keys()]);
@@ -411,13 +411,13 @@ function fuseParadeChannels(channels, {
     const pv = zPV.get(id);
     const dv = zDV.get(id);
 
-    // Lucene BestFields DisMax (tie_breaker = 0.32) across Title, Body, and Passage BM25
+    // Lucene BestFields DisMax (tie_breaker = 0.26 / 0.12) across Title, Body, and Passage BM25
     const lexVals = [
       t ? ((t.z * 0.95) + (t.mm * 0.40)) * titleMult : 0,
       b ? ((b.z * 0.92) + (b.mm * 0.38)) * bodyMult : 0,
       p ? ((p.z * 1.00) + (p.mm * 0.42)) * passMult : 0,
     ].sort((x, y) => y - x);
-    const lexDisMax = lexVals[0] + (0.32 * lexVals[1]) + (0.16 * lexVals[2]);
+    const lexDisMax = lexVals[0] + (0.26 * lexVals[1]) + (0.12 * lexVals[2]);
 
     // Clean exact title-containment bonus (e.g. "Book of Spirituality" inside "Book of Spirituality by Datta Swami")
     let titleContainBonus = 0;
@@ -450,15 +450,20 @@ function fuseParadeChannels(channels, {
       continue;
     }
 
-    // Calibrated dense similarity above bge-m3 noise floor (0.48)
-    const pvCal = pv && pv.raw > 0.48 ? (((pv.raw - 0.48) / 0.35) * 1.8) + (pv.z * 0.65) : 0;
-    const dvCal = dv && dv.raw > 0.48 ? ((((dv.raw - 0.48) / 0.35) * 1.65) + (dv.z * 0.55)) * discVecMult : 0;
+    // Calibrated dense similarity above bge-m3 noise floor (0.48).
+    // Dampen discovery/title similarity when actual answer-passage similarity is weak (<0.60)
+    // so superficially similar questions with unrelated answers (e.g. "Where can I meet X?" -> phone number)
+    // cannot outrank documents whose actual answer directly addresses the query.
+    const pvRaw = pv?.raw || 0;
+    const pvCal = pv && pvRaw > 0.48 ? (((pvRaw - 0.48) / 0.35) * 1.85) + (pv.z * 0.65) : 0;
+    const answerSupportFactor = (pv && pvRaw < 0.60) ? 0.72 : 1.0;
+    const dvCal = dv && dv.raw > 0.48 ? ((((dv.raw - 0.48) / 0.35) * 1.60) + (dv.z * 0.52)) * discVecMult * answerSupportFactor : 0;
     const semDisMax = Math.max(pvCal, dvCal) + (0.35 * Math.min(pvCal, dvCal));
 
     // In semantic mode, lightly penalize pure ungrounded lexical hits (not in top-180 vectors) when strong vectors exist
     const ungroundedPenalty = (!isDistance && maxVecSim >= 0.68 && !pv && !dv && titleContainBonus === 0) ? 0.68 : 1.0;
 
-    const samePassage = (p && pv && p.row.passage_index === pv.row.passage_index && pv.raw > 0.50) ? 0.35 : 0;
+    const samePassage = (p && pv && p.row.passage_index === pv.row.passage_index && pvRaw >= 0.62) ? 0.35 : 0;
     const rrfLex = Math.max(
       t ? 1 / (25 + t.rank) : 0,
       b ? 1 / (25 + b.rank) : 0,
