@@ -5,16 +5,23 @@ const { isCitableSwamiUnit } = require('./corpusStructure');
 const NO_MATCH_MESSAGE = 'I could not find a clear answer in the existing data.';
 const IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_$]*$/;
 const LEGACY_EMBEDDING_FORMAT = 'legacy-v1';
-const GENERIC_EMBEDDING_FORMAT = 'generic-contextual-v4';
-const EMBEDDINGGEMMA_FORMAT = 'embeddinggemma-asymmetric-v4';
+const LEGACY_GENERIC_EMBEDDING_FORMAT = 'generic-contextual-v4';
+const GENERIC_EMBEDDING_FORMAT = 'generic-answer-v5';
+const EMBEDDINGGEMMA_FORMAT = 'embeddinggemma-answer-v5';
+const LEGACY_EMBEDDINGGEMMA_V4_FORMAT = 'embeddinggemma-asymmetric-v4';
 const LEGACY_EMBEDDINGGEMMA_FORMAT = 'embeddinggemma-asymmetric-v2';
-const RETRIEVAL_SCHEMA_VERSION = 'answer-unit-v8';
+const RETRIEVAL_SCHEMA_VERSION = 'answer-unit-v9';
+
+function isAnswerUnitSchemaVersion(version) {
+  return version === RETRIEVAL_SCHEMA_VERSION || version === 'answer-unit-v8';
+}
 
 const SEARCH_STOP_WORDS = new Set([
-  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'can', 'could', 'did', 'do', 'does', 'for', 'from',
-  'has', 'have', 'how', 'i', 'in', 'is', 'it', 'me', 'my', 'of', 'on', 'or', 'please', 'should', 'tell', 'that',
-  'the', 'this', 'to', 'was', 'we', 'were', 'what', 'when', 'where', 'which', 'who', 'whom', 'why', 'will', 'with',
-  'would', 'you', 'your',
+  'a', 'about', 'after', 'against', 'an', 'and', 'are', 'as', 'at', 'be', 'before', 'between', 'by',
+  'can', 'could', 'did', 'do', 'does', 'during', 'for', 'from', 'has', 'have', 'how', 'i', 'in', 'into',
+  'is', 'it', 'me', 'my', 'of', 'on', 'or', 'over', 'please', 'should', 'tell', 'that', 'the', 'this',
+  'through', 'to', 'toward', 'towards', 'under', 'until', 'upon', 'was', 'we', 'were', 'what', 'when',
+  'where', 'which', 'who', 'whom', 'why', 'will', 'with', 'within', 'without', 'would', 'you', 'your',
 ]);
 
 function assertIdentifier(value, label = 'identifier') {
@@ -55,13 +62,16 @@ function answerWithContext(answer, context) {
 }
 
 function isEmbeddingGemmaFormat(format) {
-  return format === EMBEDDINGGEMMA_FORMAT || format === LEGACY_EMBEDDINGGEMMA_FORMAT;
+  return format === EMBEDDINGGEMMA_FORMAT
+    || format === LEGACY_EMBEDDINGGEMMA_V4_FORMAT
+    || format === LEGACY_EMBEDDINGGEMMA_FORMAT;
 }
 
 function buildDocumentEmbeddingText(question, answer, { model, formatVersion, context } = {}) {
   const format = formatVersion || embeddingFormatForModel(model);
   const documentText = (
-    format === GENERIC_EMBEDDING_FORMAT || format === EMBEDDINGGEMMA_FORMAT
+    format === GENERIC_EMBEDDING_FORMAT || format === LEGACY_GENERIC_EMBEDDING_FORMAT
+    || format === EMBEDDINGGEMMA_FORMAT || format === LEGACY_EMBEDDINGGEMMA_V4_FORMAT
       ? answerWithContext(answer, context)
       : String(answer)
   );
@@ -74,19 +84,30 @@ function buildDocumentEmbeddingText(question, answer, { model, formatVersion, co
 function buildPassageEmbeddingText(passage, { model, formatVersion, title = '', associatedQuestion = '' } = {}) {
   const format = formatVersion || embeddingFormatForModel(model);
   const text = typeof passage === 'object' && passage !== null ? String(passage.text || '') : String(passage || '');
-  const docTitle = String(title || (typeof passage === 'object' && (passage.title || passage.docTitle)) || '').trim();
-  const rawQ = String(associatedQuestion || (typeof passage === 'object' && passage.associatedQuestion) || '').trim();
-  const question = rawQ.length > 350 ? rawQ.slice(0, 350) + '...' : rawQ;
 
-  if (isEmbeddingGemmaFormat(format)) {
-    const contextPart = question ? ` (Question: ${question})` : '';
-    const titlePart = docTitle ? `${docTitle}${contextPart}` : (question ? `Question: ${question}` : '');
-    return titlePart ? `title: ${titlePart} | text: ${text}` : `title:  | text: ${text}`;
+  // Legacy v4 contextual format (retained only when explicitly requested for older indexes)
+  if (format === LEGACY_GENERIC_EMBEDDING_FORMAT || format === LEGACY_EMBEDDINGGEMMA_V4_FORMAT) {
+    const docTitle = String(title || (typeof passage === 'object' && (passage.title || passage.docTitle)) || '').trim();
+    const rawQ = String(associatedQuestion || (typeof passage === 'object' && passage.associatedQuestion) || '').trim();
+    const question = rawQ.length > 350 ? rawQ.slice(0, 350) + '...' : rawQ;
+    if (isEmbeddingGemmaFormat(format)) {
+      const contextPart = question ? ` (Question: ${question})` : '';
+      const titlePart = docTitle ? `${docTitle}${contextPart}` : (question ? `Question: ${question}` : '');
+      return titlePart ? `title: ${titlePart} | text: ${text}` : `title:  | text: ${text}`;
+    }
+    const header = [docTitle, question].filter(Boolean).join(' — ');
+    return header ? `${header}\n\n${text}` : text;
   }
 
-  // Generic / BGE-M3 format: No empty Question: Answer: header! Inject title — associatedQuestion
-  const header = [docTitle, question].filter(Boolean).join(' — ');
-  return header ? `${header}\n\n${text}` : text;
+  // Answer-unit-v9 (v5 embedding format): embed pure Swami answer text symmetrically
+  // folded for Latin IAST diacritics (preserving Indic scripts in NFC). Titles and
+  // devotee questions live in their own discovery_passages HNSW index so they never
+  // dilute answer-passage vectors.
+  const cleanText = foldDiacritics(text);
+  if (isEmbeddingGemmaFormat(format)) {
+    return `title:  | text: ${cleanText}`;
+  }
+  return cleanText;
 }
 
 function buildQueryEmbeddingText(question, { model, formatVersion } = {}) {
@@ -155,7 +176,7 @@ function requestedTaskEvidence(query, queryTokens = significantTokens(query), re
   if (/\b(?:bla\s+bla|word\s+salad|random\s+text|asdf|qwer|zxcv|gibberish)\b/iu.test(query)) return () => false;
   const literalService = /\b(?:warrant(?:y|ies)|replacement part|timetable|departure time|arrival time)\b/iu.test(query)
     || /\b(?:bus|train|flight|ferry)\b.*\b(?:departs?|arrives?|schedules?)\b/iu.test(query);
-  if (!requireClause && !literalService && !/\b(?:temperature|degrees?|watts?|voltage|lumens|diameter|radius|orbital|dosage|boil|cook|bake|heat|warm|cool|freeze|melt|weld|extinguish|ignite|puncture|tyre|tire|gasoline|battery|effluent|scalpel|tuberculosis|insulin|antibiotic|refrigerator|mileage|engine|sahara|desert|chemical|stadium|arena|illuminate|illumination|lighting|appliance|generator)\b/iu.test(query)) return null;
+  if (!requireClause && !literalService && !/\b(?:temperature|degrees?|watts?|voltage|lumens|diameter|radius|orbital|dosage|boil|cook|bake|heat|warm|cool|freeze|melt|weld|extinguish|ignite|puncture|tyre|tire|gasoline|battery|effluent|scalpel|tuberculosis|insulin|antibiotic|refrigerator|mileage|engine|sahara|desert|chemical|stadium|arena|illuminate|illumination|lighting|appliance|generator|bulbs?|operating\s+theat(?:re|er)|surger(?:y|ies)|hospital|clinic(?:al)?|sunscreen|ultraviolet|radiation|vacuum|meters?|metres?|kilograms?|kilometers?)\b/iu.test(query)) return null;
   const requested = queryTokens.filter(token => !['use', 'using', 'suitable', 'provide', 'based'].includes(token));
   const coverage = conceptCoverageFor(requested);
   return (passage, questions = [], exact = false) => exact
@@ -225,6 +246,52 @@ function definedPracticesFor(query) {
     ? { practices, outcome } : null;
 }
 
+const BROAD_LEXICAL_TERMS = new Set([
+  'god', 'lord', 'swami', 'soul', 'souls', 'mind', 'life', 'world', 'human', 'beings', 'man', 'good', 'bad',
+  'true', 'real', 'spiritual', 'spirituality', 'meaning', 'purpose',
+]);
+
+function buildQuorumTsquery(clusters, clusterTokens = []) {
+  if (clusters.length <= 1) return clusters[0] || '';
+  if (clusters.length === 2) return `${clusters[0]} & ${clusters[1]}`;
+  // Factored quorum: keep each cluster at most twice so PostgreSQL stays on the GIN
+  // bitmap index (< 20 ms) instead of repeating large synonym clusters in DNF and
+  // falling back to a full sequential scan.
+  const indexed = clusters.map((expr, index) => ({
+    expr,
+    index,
+    broad: BROAD_LEXICAL_TERMS.has(clusterTokens[index] || ''),
+    len: (clusterTokens[index] || '').length,
+  }));
+  const specific = indexed.filter((item) => !item.broad);
+  const chosen = (specific.length >= 3 ? specific : indexed)
+    .sort((a, b) => Number(a.broad) - Number(b.broad) || b.len - a.len || a.index - b.index)
+    .slice(0, 8)
+    .map((item) => item.expr);
+
+  if (chosen.length === 2) return `${chosen[0]} & ${chosen[1]}`;
+  if (chosen.length === 3) {
+    return `(${chosen[0]} & (${chosen[1]} | ${chosen[2]})) | (${chosen[1]} & ${chosen[2]})`;
+  }
+  if (chosen.length === 4) {
+    return `((${chosen[0]} | ${chosen[1]}) & (${chosen[2]} | ${chosen[3]})) | (${chosen[0]} & ${chosen[1]}) | (${chosen[2]} & ${chosen[3]})`;
+  }
+  const even = chosen.filter((_, i) => i % 2 === 0);
+  const odd = chosen.filter((_, i) => i % 2 === 1);
+  return `((${even.join(' | ')}) & (${odd.join(' | ')})) | (${even[0]} & ${even[1]}) | (${odd[0]} & ${odd[1]})`;
+}
+
+function buildEnglishLexicalQuery(question) {
+  const cleanQuery = foldDiacritics(String(question || ''));
+  const tokens = significantTokens(cleanQuery)
+    .filter((token) => /^[a-z]{3,}$/u.test(token));
+  if (!tokens.length) return '';
+  if (tokens.length === 1) return formatTsqueryTerm(tokens[0]);
+  const formatted = tokens.map(formatTsqueryTerm).filter(Boolean);
+  if (formatted.length <= 1) return formatted[0] || '';
+  return formatted.length >= 3 ? buildQuorumTsquery(formatted, tokens) : formatted.join(' & ');
+}
+
 function buildLexicalQuery(question, { expandSpiritual = false } = {}) {
   const cleanQuery = foldDiacritics(String(question || ''));
   const tokens = significantTokens(cleanQuery);
@@ -240,6 +307,7 @@ function buildLexicalQuery(question, { expandSpiritual = false } = {}) {
 
   const matchedPhraseWords = new Set();
   const clusters = [];
+  const clusterTokens = [];
   const singleClusterTerms = [];
 
   for (const match of multiWordMatches) {
@@ -258,8 +326,10 @@ function buildLexicalQuery(question, { expandSpiritual = false } = {}) {
     const formatted = [...clusterTerms].map(formatTsqueryTerm).filter(Boolean);
     if (formatted.length > 1) {
       clusters.push(`(${formatted.join(' | ')})`);
+      clusterTokens.push(match.phrase);
     } else if (formatted.length === 1) {
       clusters.push(formatted[0]);
+      clusterTokens.push(match.phrase);
     }
   }
 
@@ -267,12 +337,24 @@ function buildLexicalQuery(question, { expandSpiritual = false } = {}) {
   const rawTokens = tokenizeSearchText(question)
     .filter((token) => !tokens.length || !SEARCH_STOP_WORDS.has(foldDiacritics(token).toLowerCase()))
     .filter((token) => !matchedPhraseWords.has(foldDiacritics(token).toLowerCase()));
-  const inputTokens = [...new Set([...baseTokens.filter((t) => !matchedPhraseWords.has(t.toLowerCase())), ...rawTokens])];
+  const allInputTokens = [...new Set([...baseTokens.filter((t) => !matchedPhraseWords.has(t.toLowerCase())), ...rawTokens])];
+  // Deduplicate tokens that collapse to the same folded ASCII form so diacritic + folded duplicates
+  // don't consume two separate cluster slots.
+  const seenFolded = new Set();
+  const inputTokens = [];
+  for (const token of allInputTokens) {
+    const folded = foldDiacritics(token).toLocaleLowerCase();
+    if (seenFolded.has(folded)) continue;
+    seenFolded.add(folded);
+    inputTokens.push(token);
+  }
 
   for (const token of inputTokens) {
     const clusterTerms = new Set();
     clusterTerms.add(token);
     clusterTerms.add(token.toLocaleLowerCase());
+    const folded = foldDiacritics(token).toLocaleLowerCase();
+    clusterTerms.add(folded);
     const canonical = getCanonicalSpiritualTerm(token);
     if (canonical) {
       clusterTerms.add(canonical);
@@ -289,11 +371,20 @@ function buildLexicalQuery(question, { expandSpiritual = false } = {}) {
       clusterTerms.add(foldDiacritics(v).toLocaleLowerCase());
     }
     singleClusterTerms.push([...clusterTerms]);
-    const formatted = [...clusterTerms].map(formatTsqueryTerm).filter(Boolean);
-    if (formatted.length > 1) {
-      clusters.push(`(${formatted.join(' | ')})`);
-    } else if (formatted.length === 1) {
-      clusters.push(formatted[0]);
+    const multiTerm = inputTokens.length + multiWordMatches.length >= 3;
+    const rawFormatted = [...clusterTerms].map(formatTsqueryTerm).filter(Boolean);
+    // In multi-term quorum queries, exclude multi-word phrase (<->) variants from single-token
+    // synonym clusters so Postgres GIN never rechecks phrase positions across thousands of rows.
+    const formatted = multiTerm
+      ? rawFormatted.filter((expr) => !expr.includes('<->')).slice(0, 8)
+      : rawFormatted;
+    const effective = formatted.length ? formatted : rawFormatted.slice(0, 4);
+    if (effective.length > 1) {
+      clusters.push(`(${effective.join(' | ')})`);
+      clusterTokens.push(folded);
+    } else if (effective.length === 1) {
+      clusters.push(effective[0]);
+      clusterTokens.push(folded);
     }
   }
 
@@ -302,7 +393,7 @@ function buildLexicalQuery(question, { expandSpiritual = false } = {}) {
     // Single concept: keep standard broad OR format for websearch_to_tsquery and regression tests
     return singleClusterTerms[0].join(' OR ');
   }
-  const fullQuery = clusters.join(' & ');
+  const fullQuery = clusters.length >= 3 ? buildQuorumTsquery(clusters, clusterTokens) : clusters.join(' & ');
   const relationship = definedPracticesFor(question);
   if (relationship) {
     const aliases = relationship.practices.map(terms => `(${terms.map(formatTsqueryTerm).join(' | ')})`);
@@ -377,14 +468,14 @@ function namedEventEvidence(event, text) {
   return strength;
 }
 
+// Reserve strict verb-presence gating strictly for concrete physical, mechanical,
+// or commercial actions — never everyday/spiritual verbs like make, clean, walk,
+// feed, build, burn, heal, pay, or convert.
 const CRITICAL_ACTION_VERBS = new Set([
   'heat', 'cook', 'bake', 'warm', 'cool', 'freeze',
-  'burn', 'kill', 'cure', 'heal', 'destroy', 'clean', 'wash',
-  'fly', 'drive', 'swim', 'run', 'walk', 'travel',
-  'eat', 'drink', 'feed', 'grow', 'plant',
-  'buy', 'sell', 'pay', 'charge', 'cost',
-  'build', 'make', 'repair', 'fix',
-  'ignite', 'extinguish', 'power', 'replace', 'increase', 'decrease', 'substitute', 'convert',
+  'ignite', 'extinguish', 'weld', 'boil', 'melt',
+  'drive', 'fly', 'swim', 'repair', 'fix',
+  'buy', 'sell', 'charge', 'cost', 'wash', 'plant',
 ]);
 
 const PASSAGE_FOCUS_FRAMING = new Set([
@@ -566,7 +657,24 @@ function rerankMatches(rows, query, limit = 5) {
     .slice(0, Math.max(1, Number(limit) || 5));
 }
 
+function detectDominantScript(value) {
+  const text = String(value || '');
+  if (!text) return null;
+  const counts = [
+    ['TEL', (text.match(/[\u0C00-\u0C7F]/gu) || []).length],
+    ['MAM', (text.match(/[\u0D00-\u0D7F]/gu) || []).length],
+    ['DEV', (text.match(/[\u0900-\u097F]/gu) || []).length],
+    ['TAM', (text.match(/[\u0B80-\u0BFF]/gu) || []).length],
+    ['LAT', (text.match(/[A-Za-z]/gu) || []).length],
+  ].sort((a, b) => b[1] - a[1]);
+  return counts[0][1] >= 2 ? counts[0][0] : null;
+}
+
 function rerankPassageMatches(rows, query, limit = 5, threshold = null) {
+  const queryScript = detectDominantScript(query);
+  const hasSameScriptCandidate = Boolean(queryScript && rows.some((row) => (
+    Number(row.similarity) >= 0.35 && detectDominantScript(`${row.passageText || ''} ${row.question || ''}`) === queryScript
+  )));
   const explicitPhrases = explicitlyQuotedPhrases(query);
   const literalQuoteLookup = explicitPhrases.length > 0 && requestsLiteralQuote(query);
   const cleanQuery = normalizedComparableText(query).toLocaleLowerCase().replace(/[?.,!;:\s-]+/gu, ' ').trim();
@@ -611,9 +719,9 @@ function rerankPassageMatches(rows, query, limit = 5, threshold = null) {
       // Item 2: Reserve isExact exception for verified question-to-answer-unit match
       const isExact = discoveryExact;
 
-      // Item 10: Real hybrid ranking with lexical score weighting in passage relevance
+      // Bounded monotonic hybrid lexical fusion (calibrated so lexical breaks ties without overriding exact titles or stronger semantics)
       const rawLexicalScore = Math.max(0, Number(row.lexicalScore) || 0);
-      const lexicalBoost = Math.min(0.08, rawLexicalScore * 0.15);
+      const lexicalBoost = rawLexicalScore > 0 ? 0.09 * (1 - Math.exp(-2.4 * rawLexicalScore)) : 0;
 
       // Continuous smoothstep blending without cliff at 0.35:
       let effectiveBaseSimilarity;
@@ -621,7 +729,7 @@ function rerankPassageMatches(rows, query, limit = 5, threshold = null) {
       let passageLexicalBoost = 0;
       if (isExact) {
         effectiveBaseSimilarity = Math.max(semanticSimilarity, discoverySimilarity);
-        passageTitleBoost = 0.10;
+        passageTitleBoost = 0.12;
         passageLexicalBoost = lexicalBoost;
       } else if (semanticSimilarity < 0.20) {
         // When answer similarity is low, non-exact discovery and titles cannot certify off-topic answers
@@ -632,24 +740,41 @@ function rerankPassageMatches(rows, query, limit = 5, threshold = null) {
         // Smoothstep curve between 0.20 and 0.60
         const t = Math.max(0, Math.min(1, (semanticSimilarity - 0.20) / 0.40));
         const smoothWeight = t * t * (3 - 2 * t);
-        const discoveryTarget = discoverySimilarity * 0.90;
-        const discoveryDelta = Math.max(0, discoveryTarget - semanticSimilarity) * smoothWeight * 0.20;
+        // Two-field late fusion: pure-answer embeddings (v9) keep passage similarity
+        // uncontaminated by titles, while strong discovery matches (>= 0.72) recover
+        // question/title relevance once the answer itself is semantically plausible (>= 0.25).
+        const discRamp = Math.max(0, Math.min(1, (semanticSimilarity - 0.25) / 0.25));
+        const discWeight = discRamp * discRamp * (3 - 2 * discRamp);
+        const strongDiscovery = discoverySimilarity >= 0.72;
+        const discoveryTarget = discoverySimilarity * (strongDiscovery ? 0.92 : 0.90);
+        const discoveryDelta = Math.max(0, discoveryTarget - semanticSimilarity)
+          * (strongDiscovery ? discWeight * 0.65 : smoothWeight * 0.20);
         effectiveBaseSimilarity = semanticSimilarity + discoveryDelta;
 
-        const titleCoverageBoost = titleCoverage >= 0.40 ? titleCoverage * 0.06 * smoothWeight : 0;
+        const titleCoverageBoost = titleCoverage >= 0.45 ? titleCoverage * 0.055 * smoothWeight : 0;
         if (exactQuestionMatch) {
-          passageTitleBoost = 0.10 * smoothWeight;
+          passageTitleBoost = 0.14 * Math.max(smoothWeight, discWeight);
         } else if (titlePhraseMatch) {
-          passageTitleBoost = Math.max(0.05 * smoothWeight, titleCoverageBoost);
+          passageTitleBoost = Math.max(0.048 * Math.max(smoothWeight, discWeight), titleCoverageBoost);
         } else if (discoverySimilarity > 0.70) {
-          passageTitleBoost = Math.max(titleCoverageBoost, (discoverySimilarity - 0.70) * 0.08 * smoothWeight);
+          passageTitleBoost = Math.max(titleCoverageBoost, (discoverySimilarity - 0.70) * 0.075 * Math.max(smoothWeight, discWeight));
         } else {
           passageTitleBoost = titleCoverageBoost;
         }
         passageLexicalBoost = lexicalBoost * smoothWeight;
       }
 
-      const initialRelevance = Math.min(1, effectiveBaseSimilarity + passageTitleBoost + passageLexicalBoost);
+      const scriptAdjustment = (() => {
+        if (!queryScript || !hasSameScriptCandidate || semanticSimilarity < 0.20) return 0;
+        const t = Math.max(0, Math.min(1, (semanticSimilarity - 0.20) / 0.40));
+        const smoothWeight = t * t * (3 - 2 * t);
+        const rowScript = detectDominantScript(`${row.passageText || ''} ${row.question || ''}`);
+        if (!rowScript || rowScript === queryScript) return 0;
+        // Penalize cross-script mismatch without inflating same-script scores above abstention thresholds.
+        return -(queryScript === 'LAT' ? 0.03 : 0.08) * smoothWeight;
+      })();
+
+      const initialRelevance = Math.max(0, Math.min(1, effectiveBaseSimilarity + passageTitleBoost + passageLexicalBoost + scriptAdjustment));
 
       return {
         sourceId: row.sourceId,
@@ -729,11 +854,13 @@ function rerankPassageMatches(rows, query, limit = 5, threshold = null) {
       actionCoverage(candidateCorpusText) === 0
     );
 
-    if (!best.isExact && best.semanticSimilarity < 0.65 && (best.discoverySimilarity || 0) < 0.60 && queryTokens.length >= 2 && (best.lexicalScore === 0 || !best.lexicalScore)) {
+    const bestScript = detectDominantScript(`${best.text} ${cleanTitle}`);
+    const isCrossScript = Boolean(queryScript && bestScript && queryScript !== bestScript);
+    if (!best.isExact && !isCrossScript && best.semanticSimilarity < 0.56 && (best.discoverySimilarity || 0) < 0.60 && queryTokens.length >= 2 && (best.lexicalScore === 0 || !best.lexicalScore)) {
       if (decisionActionMissing) {
         unanchoredFactor = 0.15;
-      } else if (substantiveCoverage < 0.35 && !countedSubject && !eventStrength) {
-        unanchoredFactor = Math.pow(Math.max(0.1, substantiveCoverage), 1.5);
+      } else if (substantiveCoverage < 0.30 && !countedSubject && !eventStrength) {
+        unanchoredFactor = Math.pow(Math.max(0.20, substantiveCoverage / 0.30), 1.3);
       }
     } else if (decisionActionMissing && !best.isExact) {
       unanchoredFactor = 0.15;
@@ -764,6 +891,8 @@ function rerankPassageMatches(rows, query, limit = 5, threshold = null) {
         questionWeight: exactQuestionMatch ? 1 : 0,
         exactQaDiscovery: best.isExact,
         substantiveCoverage: Number(substantiveCoverage.toFixed(4)),
+        queryTokenCount: queryTokens.length,
+        isCrossScript,
         decisionActionMissing,
         taskSupported,
         authorSupported,
@@ -941,17 +1070,28 @@ function isAcceptedMatch(match, threshold, explicitPhrases, allowPairedExplanati
   if (match.isExact || signals?.exactQaDiscovery || Number(match.similarity) >= 0.65) return true;
   if ((signals?.countedSubject || signals?.namedEvent || signals?.definedPractices === 2) && Number(match.similarity) >= 0.45) return true;
   const coverage = signals?.substantiveCoverage ?? 1;
-  return ((match.lexicalScore || 0) > 0 && coverage >= 0.35) ||
-    (score >= 0.55 && (coverage >= 0.35 || (match.discoverySimilarity || 0) >= 0.60)) ||
-    (coverage >= 0.35 && (match.similarity || 0) >= 0.50);
+  const minCoverage = (signals?.queryTokenCount || 0) >= 6 ? 0.44 : 0.35;
+  const similarity = Number(match.similarity) || 0;
+  if (signals?.isCrossScript && similarity >= 0.50) return true;
+  const discoverySim = Number(match.discoverySimilarity ?? passage?.discoverySimilarity ?? 0);
+  return ((match.lexicalScore || 0) >= 0.08 && coverage >= minCoverage && similarity >= 0.46) ||
+    ((match.lexicalScore || 0) > 0 && coverage >= 0.50 && similarity >= 0.45) ||
+    (score >= 0.55 && (coverage >= minCoverage || (discoverySim >= 0.60 && similarity >= 0.52))) ||
+    (coverage >= minCoverage && similarity >= 0.50);
+}
+
+function findAcceptedMatch(matches, threshold, query = '') {
+  const numericThreshold = Number(threshold);
+  const explicit = explicitlyQuotedPhrases(query);
+  const allowPairedExplanation = !requestsLiteralQuote(query);
+  return (Array.isArray(matches) ? matches : [])
+    .find(match => isAcceptedMatch(match, numericThreshold, explicit, allowPairedExplanation)) || null;
 }
 
 function buildSearchResponse(rows, threshold, query = '') {
   const numericThreshold = Number(threshold);
   const matches = orderMatches(rows, query, numericThreshold);
-  const explicit = explicitlyQuotedPhrases(query);
-  const allowPairedExplanation = !requestsLiteralQuote(query);
-  const acceptedMatch = matches.find(match => isAcceptedMatch(match, numericThreshold, explicit, allowPairedExplanation)) || null;
+  const acceptedMatch = findAcceptedMatch(matches, numericThreshold, query);
   const strongMatch = Boolean(acceptedMatch);
   return {
     strongMatch,
@@ -973,9 +1113,12 @@ function redactConnection(connection) {
 module.exports = {
   NO_MATCH_MESSAGE,
   LEGACY_EMBEDDING_FORMAT,
+  LEGACY_GENERIC_EMBEDDING_FORMAT,
   GENERIC_EMBEDDING_FORMAT,
   EMBEDDINGGEMMA_FORMAT,
+  LEGACY_EMBEDDINGGEMMA_V4_FORMAT,
   RETRIEVAL_SCHEMA_VERSION,
+  isAnswerUnitSchemaVersion,
   assertIdentifier,
   quoteIdentifier,
   buildEmbeddingText,
@@ -984,6 +1127,8 @@ module.exports = {
   buildPassageEmbeddingText,
   buildQueryEmbeddingText,
   buildLexicalQuery,
+  buildEnglishLexicalQuery,
+  stemToken,
   explicitlyQuotedPhrases,
   requestsLiteralQuote,
   passageContainsPhrases,
@@ -997,6 +1142,7 @@ module.exports = {
   contentHash,
   toVectorLiteral,
   orderMatches,
+  findAcceptedMatch,
   buildSearchResponse,
   redactConnection,
 };

@@ -38,9 +38,33 @@ new model or retrieval schema. The rebuild stages its work before replacing the
 active index. Search results also check the current website row and revision,
 so an unpublished or edited result stops appearing before the next sync.
 
+## Industry-standard ParadeDB (`pg_search` + `pgvector`) hybrid engine
+
+When running PostgreSQL 18 on the `paradedb/paradedb:latest-pg18` image (which bundles
+both Rust Tantivy BM25 `pg_search` and `pgvector` inside the same database container,
+with ~150 MB extra RAM and zero extra servers), both **Distance** and **Semantic** search
+automatically execute through `src/paradeSearch.js`:
+
+1. **ParadeDB Tantivy BM25 (`semantic_qa_records_bm25_idx`):** Multi-field BM25 over
+   `question` (title), `parent_title` (parent Q&A topic), `question_context` (question +
+   `brief_question` + blog excerpt), `answer`, and `meta_text` (`asked_by`, `devotee_name`)
+   with English stemming, ASCII/IAST folding, exact unstemmed aliases, bigram phrase slop,
+   OOV-only fuzzy typo tolerance, and domain synonyms (`public.search_synonyms` +
+   `public.search_concept_graph`).
+2. **ParadeDB Passage BM25 (`semantic_qa_passages_bm25_idx`):** Passage-level BM25 across
+   all verbatim answer passages so long discourses and series chapters match at paragraph
+   granularity without document-length penalty.
+3. **`pgvector` HNSW (`bge-m3`):** Contextual dense passage + discovery retrieval fused
+   via DisMax + score-margin adaptive hybrid combination with grounded abstention.
+
+If `pg_search` is not installed yet on a database, the runtime transparently falls back
+to the legacy Postgres `tsvector` + `pgvector` path.
+
 ## Deployment
 
-1. Provision `usp_search_writer` and `usp_search_reader` as dedicated login
+1. Use `paradedb/paradedb:latest-pg18` as your PostgreSQL 18 container image so both
+   `pg_search` and `vector` extensions are available in one container.
+2. Provision `usp_search_writer` and `usp_search_reader` as dedicated login
    roles. Run `setup.sql` against the application database as its administrator.
 2. Build from the tools repository root using
    `docker build -f semantic-qa/website/Dockerfile -t usp-search-runtime .`.

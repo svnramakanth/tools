@@ -1,5 +1,8 @@
 \set ON_ERROR_STOP on
 BEGIN;
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE EXTENSION IF NOT EXISTS pg_search;
 CREATE SCHEMA IF NOT EXISTS semantic_source AUTHORIZATION usp_search_writer;
 CREATE SCHEMA IF NOT EXISTS semantic_qa AUTHORIZATION usp_search_writer;
 REVOKE ALL ON SCHEMA semantic_source, semantic_qa FROM PUBLIC;
@@ -8,6 +11,15 @@ GRANT USAGE ON SCHEMA public TO usp_search_writer;
 GRANT SELECT ON public.blogs, public.discourses, public.qna, public.qna_questions, public.qna_entries,
   public.series, public.content_parts, public.content_chapters, public.content_verses,
   public.books, public.miracles, public.events, public.songs, public.playlists, public."tblLyrics" TO usp_search_writer;
+DO $$
+BEGIN
+  IF to_regclass('public.search_synonyms') IS NOT NULL THEN
+    GRANT SELECT ON public.search_synonyms TO usp_search_writer, usp_search_reader;
+  END IF;
+  IF to_regclass('public.search_concept_graph') IS NOT NULL THEN
+    GRANT SELECT ON public.search_concept_graph TO usp_search_writer, usp_search_reader;
+  END IF;
+END $$;
 ALTER DEFAULT PRIVILEGES FOR ROLE usp_search_writer IN SCHEMA semantic_qa GRANT SELECT ON TABLES TO usp_search_reader;
 SET ROLE usp_search_writer;
 CREATE TABLE IF NOT EXISTS semantic_source.corpus_documents (

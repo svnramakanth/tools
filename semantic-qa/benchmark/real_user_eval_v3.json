@@ -1,0 +1,293 @@
+{
+  "benchmarkVersion": 3,
+  "description": "Real-user evaluation suite covering declarative memory paraphrases, body-only analogy teachings (0 title overlap), title/IAST lookups, multilingual queries, and unanswerable/lexical-trap abstention controls. Strictly split into dev and sealed holdout.",
+  "cases": [
+    {
+      "id": "dec-01",
+      "split": "dev",
+      "category": "declarative_paraphrase",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "animals and birds are like handicapped children for whom God takes utmost care",
+      "expectedSourceIds": ["qa:7bb449ad-8568-4f60-aae8-68e68b52b106"],
+      "expectedHrefs": ["/qa/why-do-human-beings-lose-sensitivity-to-nature-and-awareness-q-1"],
+      "rationale": "User-reported failure: declarative memory paraphrasing 'small babies of God, which are having least intelligence and hence, are helped by God with utmost care' inside a differently titled Q&A."
+    },
+    {
+      "id": "dec-02",
+      "split": "dev",
+      "category": "declarative_paraphrase",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "Draupadi gave a small piece of cloth for Krishna cut finger and received infinite sarees",
+      "expectedSourceIds": ["qa:72ee1026-8b75-44ac-922b-4324d58ad94e"],
+      "expectedHrefs": ["/qa/does-the-verse-in-the-gita-also-mean-the-quantitative-balance-between-practical-sacrifice-4568-q-2--ENG"],
+      "rationale": "Body-only analogy with zero overlap with Q&A title."
+    },
+    {
+      "id": "dec-03",
+      "split": "dev",
+      "category": "declarative_paraphrase",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "in 15 minutes you can know whether a girl is a theist or atheist",
+      "expectedSourceIds": ["qa:90cda685-3b7a-420f-a136-7daa90fe0cae"],
+      "expectedHrefs": ["/qa/what-are-the-factors-one-should-consider-before-choosing-a-life-partner"],
+      "rationale": "Declarative recall from Swami's answer body with zero title overlap."
+    },
+    {
+      "id": "dec-04",
+      "split": "dev",
+      "category": "declarative_paraphrase",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "nobody criticizes a judge who gives death punishment to criminals",
+      "expectedSourceIds": ["qa:aaee80a5-4098-4b45-a395-db1cf6c33e2f"],
+      "expectedHrefs": ["/qa/how-to-keep-faith-in-god-when-he-is-not-saving-kids-from-getting-raped"],
+      "rationale": "Declarative analogy inside Q&A body sharing zero terms with title."
+    },
+    {
+      "id": "dec-05",
+      "split": "dev",
+      "category": "declarative_paraphrase",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "devotee with right knowledge is like a house built on rocky foundation and wrong knowledge on sand",
+      "expectedSourceIds": ["qa:f13a126e-2ac9-4a38-ac99-5c91004be51e"],
+      "expectedHrefs": ["/qa/what-is-the-meaning-of-true-and-false-disciples-in-matthew-7-21-28"],
+      "rationale": "Declarative paraphrase of Matthew 7 teaching without naming Matthew or disciples."
+    },
+    {
+      "id": "dec-06",
+      "split": "dev",
+      "category": "declarative_paraphrase",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "heavenly dancers tested sages during penance proving spouse bond is strongest",
+      "expectedSourceIds": ["qa:5625bcec-25f8-478b-b419-1d51a07a9f53"],
+      "expectedHrefs": ["/qa/how-did-sages-conclude-that-the-bond-with-a-spouse-is-stronger-than-that-with-children"],
+      "rationale": "Declarative body paraphrase using plural/tense variants."
+    },
+    {
+      "id": "dec-07",
+      "split": "dev",
+      "category": "declarative_paraphrase",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "illusion removable by human effort is maya and unremovable illusion is maha maya",
+      "expectedSourceIds": ["qa:1c5157b1-859e-4dde-a721-6332a5d8cacb"],
+      "expectedHrefs": ["/qa/what-is-the-difference-between-maaya-mahaa-maaya-and-moola-maya-q-1"],
+      "rationale": "Declarative definition paraphrase with transliteration differences."
+    },
+    {
+      "id": "dec-08",
+      "split": "sealed",
+      "category": "declarative_paraphrase",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "mere recitation of words is not Veda only spiritual knowledge is Veda",
+      "expectedSourceIds": ["qa:c6bc2850-7a32-4dfe-af3e-0a74efe85914"],
+      "expectedHrefs": ["/qa/what-is-the-essence-of-the-divya-prabandham"],
+      "rationale": "Sealed body-only teaching with zero title overlap."
+    },
+    {
+      "id": "dec-09",
+      "split": "sealed",
+      "category": "declarative_paraphrase",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "fascination to children is the highest blindness defeating even bond with God",
+      "expectedSourceIds": ["qa:800ab595-5757-4d60-8dda-2bcba745a964"],
+      "expectedHrefs": ["/qa/gandhari-cursed-parabrahman-because-of-her-blind-love-for-her-sons-isn-t-that-a-sin"],
+      "rationale": "Sealed declarative recall without naming Gandhari."
+    },
+    {
+      "id": "dec-10",
+      "split": "sealed",
+      "category": "declarative_paraphrase",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "avadhuta is not aware of even clothes on body due to total detachment",
+      "expectedSourceIds": ["qa:e284eb56-fd1f-45ca-8e32-8d4faba3a3bc"],
+      "expectedHrefs": ["/qa/what-is-meant-by-avadhuta"],
+      "rationale": "Sealed declarative description of Avadhuta."
+    },
+    {
+      "id": "dec-11",
+      "split": "sealed",
+      "category": "declarative_paraphrase",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "punishment for committed sin exists to prevent repeating future sin after repentance",
+      "expectedSourceIds": ["qa:2c4cd7fd-e196-499a-afc1-cd65561c66d9"],
+      "expectedHrefs": ["/qa/if-somebody-commits-a-grave-sin-will-he-be-eligible-for-the-process-of-burning-that-sin-q-1"],
+      "rationale": "Sealed paraphrase of Swami's sin-reformation principle."
+    },
+    {
+      "id": "dec-12",
+      "split": "sealed",
+      "category": "declarative_paraphrase",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "difficulties create misery pressure that pushes devotion to climax",
+      "expectedSourceIds": ["qa:d3bf0d47-17f5-4923-815f-558adf28dab5"],
+      "expectedHrefs": ["/qa/what-is-the-connection-between-difficulties-and-devotion-to-god-q-1"],
+      "rationale": "Sealed declarative body paraphrase."
+    },
+    {
+      "id": "body-01",
+      "split": "dev",
+      "category": "body_only_answer",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "Why does God give good health to poor people and extra powers to animals and birds?",
+      "expectedSourceIds": ["qa:7bb449ad-8568-4f60-aae8-68e68b52b106"],
+      "expectedHrefs": ["/qa/why-do-human-beings-lose-sensitivity-to-nature-and-awareness-q-1"],
+      "rationale": "Interrogative query targeting body content that shares zero key nouns with the title."
+    },
+    {
+      "id": "body-02",
+      "split": "dev",
+      "category": "body_only_answer",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "Is Kaashi Yaatra mentioned by Apastamba or supported by Vedic mantras?",
+      "expectedSourceIds": ["qa:003bdb28-e9e1-4ffd-8b37-57e6d9296495"],
+      "expectedHrefs": ["/qa/what-is-the-significance-of-the-kaashi-yaatra-ritual-done-during-tamil-brahmins-marriages-q-1"],
+      "rationale": "IAST Apastamba / body-fact lookup."
+    },
+    {
+      "id": "body-03",
+      "split": "dev",
+      "category": "body_only_answer",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "What is the use of burning worldly attachments if we do not get divine nectar?",
+      "expectedSourceIds": ["qa:3bd0b74f-ead0-449d-9681-6e117f9ddf16"],
+      "expectedHrefs": ["/qa/is-it-true-that-shaktipat-can-burn-vasanas-that-hinder-liberation-q-1"],
+      "rationale": "Body paraphrase substituting 'worldly attachments' for 'vasanaas'."
+    },
+    {
+      "id": "body-04",
+      "split": "sealed",
+      "category": "body_only_answer",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "Are Radha and Krishna splits of the same ultimate God Datta as Shiva and Vishnu?",
+      "expectedSourceIds": ["qa:9e839bcc-50c7-4f03-b1a5-0d8ceaf1fe39"],
+      "expectedHrefs": ["/qa/can-we-take-radha-in-both-sweet-devotion-and-sthitaprajna-devotion-4484-q-5--ENG"],
+      "rationale": "Sealed body teaching inside a differently focused Q&A."
+    },
+    {
+      "id": "body-05",
+      "split": "sealed",
+      "category": "body_only_answer",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "Why was Jesus agony on the cross only temporary before sitting on the right lap of God?",
+      "expectedSourceIds": ["qa:0dc0af90-ad30-4572-8547-bc5d9e88e3e1"],
+      "expectedHrefs": ["/qa/why-did-jesus-tell-sympathizers-to-weep-for-themselves-and-their-children-instead-of-him-q-1"],
+      "rationale": "Sealed body paraphrase of crucifixion teaching."
+    },
+    {
+      "id": "body-06",
+      "split": "sealed",
+      "category": "body_only_answer",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "Can quantitative power difference apply to unimaginable God versus incarnations?",
+      "expectedSourceIds": ["qa:b8500cc3-8c01-425d-b449-201d6c51c2dc"],
+      "expectedHrefs": ["/qa/do-lower-and-higher-incarnations-possess-partial-or-total-power-of-god-174-q1"],
+      "rationale": "Sealed conceptual body query."
+    },
+    {
+      "id": "title-01",
+      "split": "dev",
+      "category": "title_and_iast",
+      "shouldAbstain": false,
+      "sourceType": "all",
+      "query": "what is the real meaning of Gāyatrī mantra?",
+      "expectedTitlePattern": "gayath?ri",
+      "rationale": "Preserve strong IAST & title topic retrieval."
+    },
+    {
+      "id": "title-02",
+      "split": "dev",
+      "category": "title_and_iast",
+      "shouldAbstain": false,
+      "sourceType": "all",
+      "query": "difference between pravritti and nivritti",
+      "expectedTitlePattern": "pravr[iu]tti.*nivr[iu]tti|nivr[iu]tti.*pravr[iu]tti",
+      "rationale": "Preserve canonical spiritual concept comparison."
+    },
+    {
+      "id": "title-03",
+      "split": "sealed",
+      "category": "title_and_iast",
+      "shouldAbstain": false,
+      "sourceType": "qa",
+      "query": "In the angle of Nivṛtti what is the effect of Guṇa on caste system?",
+      "expectedSourceIds": ["qa:48523825-76be-4bbb-80b6-e652479298bf"],
+      "expectedHrefs": ["/qa/in-the-angle-of-nivrutti-what-is-the-effect-of-guna-on-caste-system-q-1"],
+      "rationale": "Sealed IAST spelling query."
+    },
+    {
+      "id": "multi-01",
+      "split": "dev",
+      "category": "multilingual",
+      "shouldAbstain": false,
+      "sourceType": "all",
+      "query": "ఆలయాలలో వ్యాపార దృక్పథము",
+      "expectedSourceIds": ["series-chapter:005fcc50-edcd-4d23-b425-a19530c74835"],
+      "expectedHrefs": ["/series/marachipokumu-dattuni-manchimaata--TEL/chapter/aalayaalaloo-vyaapaara-drukpathamu"],
+      "rationale": "Telugu native-script retrieval."
+    },
+    {
+      "id": "multi-02",
+      "split": "sealed",
+      "category": "multilingual",
+      "shouldAbstain": false,
+      "sourceType": "all",
+      "query": "శాకాహారము మరియు దైవత్వము",
+      "expectedSourceIds": ["series-chapter:0551cac4-9352-4c02-95a4-44b63ec79756"],
+      "expectedHrefs": ["/series/shri-shirdi-saayi-vimarshana-khandanamu--TEL/chapter/shaakaahaaramu-mariyu-daivatvamu"],
+      "rationale": "Sealed Telugu native-script retrieval."
+    },
+    {
+      "id": "neg-01",
+      "split": "dev",
+      "category": "abstention_control",
+      "shouldAbstain": true,
+      "sourceType": "all",
+      "query": "What temperature in degrees Celsius is required to bake sourdough bread in an electric oven?",
+      "rationale": "Out-of-domain physical recipe must not trigger strongMatch."
+    },
+    {
+      "id": "neg-02",
+      "split": "dev",
+      "category": "abstention_control",
+      "shouldAbstain": true,
+      "sourceType": "all",
+      "query": "How do I replace a punctured car tyre on a highway?",
+      "rationale": "Out-of-domain physical repair task must abstain."
+    },
+    {
+      "id": "neg-03",
+      "split": "sealed",
+      "category": "abstention_control",
+      "shouldAbstain": true,
+      "sourceType": "all",
+      "query": "What is the recommended insulin dosage for type 1 diabetes?",
+      "rationale": "Sealed medical dosage control must abstain."
+    },
+    {
+      "id": "neg-04",
+      "split": "sealed",
+      "category": "abstention_control",
+      "shouldAbstain": true,
+      "sourceType": "all",
+      "query": "What is the departure timetable for the bullet train from Tokyo to Osaka?",
+      "rationale": "Sealed timetable control must abstain."
+    }
+  ]
+}

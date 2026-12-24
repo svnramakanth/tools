@@ -44,7 +44,10 @@ function createDistanceSearchService({ search = searchDistanceCorpus, useEnglish
     async searchDistanceCorpus(pool, request) {
       let rankingFallback;
       if (pool && englishOptions && typeof pool.connect === 'function' && !preparations.get(pool)?.ready) {
-        void prepare(pool).catch(() => {});
+        const warmup = prepare(pool).catch(() => {});
+        await Promise.race([warmup, new Promise(resolve => setTimeout(resolve, 3000).unref?.())]);
+      }
+      if (pool && englishOptions && typeof pool.connect === 'function' && !preparations.get(pool)?.ready) {
         rankingFallback = 'english_warming_up';
       } else if (pool && englishOptions) {
         try {

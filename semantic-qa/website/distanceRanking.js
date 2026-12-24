@@ -81,11 +81,11 @@ function rankWebsiteDistance({ lexical, documents, semantic, vectors, strongMatc
     row.exact ||= item.exactTitle === true;
     buckets.set(item.sourceId, row);
   });
-  add(semantic, 1);
-  add(lexical, 0.3);
-  add(documents, 0.3);
-  add(vectors.answer, 0.25);
-  add(vectors.question, 0.25);
+  add(semantic, 1.00);
+  add(lexical, 0.44);
+  add(documents, 0.28);
+  add(vectors.answer, 0.20);
+  add(vectors.question, 0.12);
 
   const rankedEvidence = [...buckets.values()].sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score);
   const groundedOpening = new Set(semantic.slice(0, 10).map(item => item.sourceId));

@@ -2,6 +2,8 @@ const crypto = require('node:crypto');
 
 const SWAMI_AUTHOR = 'Swami';
 const MAX_RETRIEVAL_CHARACTERS = 1600;
+const RETRIEVAL_WINDOW_MAX = 680;
+const RETRIEVAL_WINDOW_OVERLAP_SENTENCES = 1;
 const TARGET_PASSAGE_MIN = 250;
 const TARGET_PASSAGE_MAX = 800;
 
@@ -286,22 +288,52 @@ function nonCitableContextKind(value) {
   return null;
 }
 
-function retrievalWindows(text, citationSpan, maxCharacters = MAX_RETRIEVAL_CHARACTERS) {
-  if (citationSpan.text.length <= maxCharacters) return [citationSpan];
+function retrievalWindows(text, citationSpan, maxCharacters = MAX_RETRIEVAL_CHARACTERS, { overlap = true } = {}) {
+  const effectiveMax = overlap
+    ? Math.min(maxCharacters, RETRIEVAL_WINDOW_MAX)
+    : maxCharacters;
+  if (citationSpan.text.length <= effectiveMax) return [citationSpan];
   const sentences = sentenceSpans(text, citationSpan.start, citationSpan.end);
   if (sentences.length <= 1) return hardCharacterWindows(text, citationSpan, maxCharacters);
-  const windows = [];
-  let currentStart = sentences[0].start;
-  let currentEnd = sentences[0].end;
-  for (let index = 1; index < sentences.length; index += 1) {
-    const sentence = sentences[index];
-    if (sentence.end - currentStart > maxCharacters) {
-      windows.push(trimRange(text, currentStart, currentEnd));
-      currentStart = sentence.start;
+
+  if (!overlap || sentences.length <= 2) {
+    const windows = [];
+    let currentStart = sentences[0].start;
+    let currentEnd = sentences[0].end;
+    for (let index = 1; index < sentences.length; index += 1) {
+      const sentence = sentences[index];
+      if (sentence.end - currentStart > effectiveMax) {
+        windows.push(trimRange(text, currentStart, currentEnd));
+        currentStart = sentence.start;
+      }
+      currentEnd = sentence.end;
     }
-    currentEnd = sentence.end;
+    windows.push(trimRange(text, currentStart, currentEnd));
+    return windows
+      .filter((window) => window.text)
+      .flatMap((window) => hardCharacterWindows(text, window, maxCharacters));
   }
-  windows.push(trimRange(text, currentStart, currentEnd));
+
+  // Sliding overlapping sentence windows (~2-4 sentences, <= RETRIEVAL_WINDOW_MAX chars)
+  // preserve exact verbatim offsets while preventing multi-topic paragraphs from
+  // diluting dense embeddings. Citations always retain the full logical paragraph.
+  const windows = [];
+  let startIndex = 0;
+  while (startIndex < sentences.length) {
+    let endIndex = startIndex;
+    while (
+      endIndex + 1 < sentences.length &&
+      sentences[endIndex + 1].end - sentences[startIndex].start <= effectiveMax
+    ) {
+      endIndex += 1;
+    }
+    const windowSpan = trimRange(text, sentences[startIndex].start, sentences[endIndex].end);
+    if (windowSpan.text) windows.push(windowSpan);
+    if (endIndex >= sentences.length - 1) break;
+    const windowSentenceCount = endIndex - startIndex + 1;
+    const step = Math.max(1, windowSentenceCount - RETRIEVAL_WINDOW_OVERLAP_SENTENCES);
+    startIndex += step;
+  }
   return windows
     .filter((window) => window.text)
     .flatMap((window) => hardCharacterWindows(text, window, maxCharacters));
@@ -391,10 +423,26 @@ function buildAnswerPassages(text, units, { maxCharacters = MAX_RETRIEVAL_CHARAC
 }
 
 function storyCompleteness(value) {
-  const text = String(value || '');
-  const storySignal = /\b(?:once|story|incident|happened|went to|came to|there lived|there was|one day|one such|a (?:man|person|fellow|devotee)\b)/iu;
-  if (!storySignal.test(text)) return true;
-  return /\b(?:therefore|thus|hence|lesson|moral|so you should|this shows|this means|consequence|result)\b/iu.test(text);
+  const text = String(value || '').trim();
+  const narrativeOpening = /\b(?:once upon a time|once\s+an?\s+(?:man|woman|king|queen|sage|devotee|person|fellow|saint|boy|girl|brahmin|beggar|merchant|scholar)\b|there\s+(?:lived|was)\s+an?\b|one\s+day,?\s+(?:an?|the|he|she)\b|an?\s+(?:man|person|fellow|devotee)\s+(?:went|came|asked|told|lived|saw)\b)/iu;
+  if (!narrativeOpening.test(text)) return true;
+  if (/\b(?:therefore|thus|hence|lesson|moral|so you should|this shows|this means|this proves|similarly|likewise|in the same way|consequence|result|teaches|signifies|should|must)\b/iu.test(text)) {
+    return true;
+  }
+  const sentences = sentenceSpans(text, 0, text.length);
+  return sentences.length >= 3 && text.length >= 260;
+}
+
+function cleanDiscoveryEmbeddingText(value) {
+  let text = String(value || '').trim();
+  if (!text) return '';
+  // Strip devotee salutation/greeting preambles ONLY for embedding discovery questions
+  // so the vector represents the actual question rather than repetitive honorifics.
+  text = text
+    .replace(/^\s*\[?\s*(?:by|asked\s+by)\s+[^\]\r\n]{1,120}\]?\s*/iu, '')
+    .replace(/^\s*(?:(?:shri|sri|śrī)\s+)?(?:padanamaskaram|paadanamaskaram|padanamaskāram|namaskaram|namaste|pranams?|pranaams?|at\s+the\s+lotus\s+feet\s+of\s+(?:shri\s+|sri\s+)?(?:datta\s+)?s[vw][aā]+m[iīy](?:ji)?|dear\s+(?:shri\s+|sri\s+)?(?:datta\s+)?s[vw][aā]+m[iīy](?:ji)?|oh\s+s[vw][aā]+m[iīy](?:ji)?|respected\s+s[vw][aā]+m[iīy](?:ji)?)(?:\s+(?:to\s+)?(?:shri\s+|sri\s+)?(?:datta\s+)?s[vw][aā]+m[iīy](?:ji)?)?[\s,!.:;-]*/giu, '')
+    .trim();
+  return text || String(value || '').trim();
 }
 
 function buildDiscoveryTexts(record, parsed = null) {
@@ -408,6 +456,9 @@ function buildDiscoveryTexts(record, parsed = null) {
   const isMultiUnit = (parsed?.units?.length || 0) > 1;
   const singleUnitId = (!isMultiUnit && parsed?.units?.[0]?.answerUnitId) || null;
   if (record?.question) add(record.question, null, 'title');
+  if (record?.metadata?.parent_title && String(record.metadata.parent_title).trim().toLowerCase() !== String(record.question || '').trim().toLowerCase()) {
+    add(record.metadata.parent_title, null, 'parent_title');
+  }
   if (record?.metadata?.reference_only === true && record.answer !== record.question) {
     add(record.answer, null, 'reference');
   }
@@ -447,7 +498,7 @@ function buildDiscoveryTexts(record, parsed = null) {
   const windows = [];
   for (const item of items) {
     const span = trimRange(item.text, 0, item.text.length);
-    for (const window of retrievalWindows(item.text, span)) {
+    for (const window of retrievalWindows(item.text, span, MAX_RETRIEVAL_CHARACTERS, { overlap: false })) {
       if (window.text) windows.push({ text: window.text, answerUnitId: item.answerUnitId, kind: item.kind });
     }
   }
@@ -471,10 +522,11 @@ function buildDiscoveryTexts(record, parsed = null) {
 function parseRecordAnswerUnits(record) {
   if (record.metadata?.reference_only) return { units: [], ignored: [], ambiguities: [] };
   const context = String(record.metadata?.question_context || record.metadata?.source_context || '').trim();
+  const title = String(record.question || '').trim();
   return parseAnswerUnits({
     sourceId: record.sourceId,
     sourceType: record.metadata?.source_type || '',
-    question: [record.question, context].filter(Boolean).join('\n\n'),
+    question: context || title,
     text: record.answer,
     language: record.metadata?.language || '',
     author: record.metadata?.author || '',
@@ -485,11 +537,13 @@ module.exports = {
   explicitByline,
   isCitableSwamiUnit,
   MAX_RETRIEVAL_CHARACTERS,
+  RETRIEVAL_WINDOW_MAX,
   SWAMI_AUTHOR,
   TARGET_PASSAGE_MIN,
   TARGET_PASSAGE_MAX,
   buildAnswerPassages,
   buildDiscoveryTexts,
+  cleanDiscoveryEmbeddingText,
   hardCharacterWindows,
   markerEvents,
   mergeCohesiveParagraphSpans,

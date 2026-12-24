@@ -13,7 +13,7 @@ const canonicalToVariantsMap = new Map();
 
 function foldDiacritics(str) {
   if (!str || typeof str !== 'string') return '';
-  return str.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  return str.normalize('NFD').replace(/[\u0300-\u036f]/g, '').normalize('NFC');
 }
 
 // Core spiritual canonical roots and known spelling variations (including IAST diacritics)
@@ -39,7 +39,7 @@ const CORE_CANONICAL_CLUSTERS = [
   { canonical: 'vandanam', variants: ['vandanam', 'vandana', 'vandanamu', 'vandanā', 'salutation'] },
   { canonical: 'pravritti', variants: ['pravritti', 'pravrutti', 'pravṛtti', 'worldly life', 'social duty', 'family duty', 'material life', 'morality'] },
   { canonical: 'nivritti', variants: ['nivritti', 'nivrutti', 'nivṛtti', 'spiritual path', 'renunciation', 'detachment', 'devotion'] },
-  { canonical: 'datta', variants: ['datta', 'dattatreya', 'dattunaku', 'dattundu', 'dattu', 'guru datta', 'lord datta'] },
+  { canonical: 'datta', variants: ['datta', 'dattatreya', 'dathatreya', 'datthatreya', 'dattunaku', 'dattundu', 'dattu', 'guru datta', 'lord datta'] },
   { canonical: 'drishti', variants: ['drishti', 'drushti', 'dristi', 'drsti', 'drusti', 'dṛṣṭi', 'vision', 'perspective'] },
   { canonical: 'srishti', variants: ['srishti', 'srusti', 'sristi', 'srsti', 'srustee', 'sṛṣṭi', 'creation', 'universe'] },
   { canonical: 'yajna', variants: ['yajna', 'yagna', 'yajnam', 'yagnam', 'yajña', 'sacrifice'] },
@@ -119,7 +119,9 @@ function registerCluster(canonical, variants) {
     const cleanV = cleanToken(v);
     if (!cleanV || cleanV.length < 2) continue;
     set.add(cleanV);
-    termToCanonicalMap.set(cleanV, cleanCan);
+    if (!termToCanonicalMap.has(cleanV)) {
+      termToCanonicalMap.set(cleanV, cleanCan);
+    }
 
     // If multi-word, also index smushed version
     const smushedV = cleanV.replace(/\s+/g, '');

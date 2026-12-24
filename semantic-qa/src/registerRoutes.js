@@ -14,6 +14,7 @@ const {
 } = require('./deepSummaryManager');
 const { reconstructDocument, mapDocumentHighlights } = require('./documentService');
 const { createDistanceSearchService } = require('./distanceSearchService');
+const { hasParadeSearch, resolveEffectiveLanguages, resolveQueryEmbeddingCached, searchParadeHybrid } = require('./paradeSearch');
 const { LRUCache } = require('./distanceSearch');
 const { mixWebsiteResults, mixDistanceWebsiteResults, mixSemanticWebsiteResults } = require('./websiteResultMixing');
 const { DISCOURSE_ARCHIVE, matchesSourceType } = require('./sourceScope');
@@ -28,6 +29,7 @@ const {
   rerankTextMatches,
   NO_MATCH_MESSAGE,
   RETRIEVAL_SCHEMA_VERSION,
+  isAnswerUnitSchemaVersion,
 } = require('./core');
 const {
   buildSemanticSummary,
@@ -461,8 +463,71 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
     } catch (error) { routeError(res, error); }
   });
 
-  router.get('/sync/:jobId', (req, res) => {
-    const job = syncManager.get(req.params.jobId);
+  async function readExternalSyncJob(jobId) {
+    const connUrl = localIndex ? localIndexUrl : (publicIndexUrl || '');
+    if (!connUrl) return null;
+    try {
+      const conn = { connectionString: connUrl };
+      const run = await db.getIndexRun(conn, jobId);
+      if (!run) return null;
+      let passages = 0;
+      let discoveryPassages = 0;
+      let stageRecords = 0;
+      if (run.mode === 'rebuild' && ['running', 'queued'].includes(run.status)) {
+        await db.withPool(conn, async (pool) => {
+          const { rows: [counts] } = await pool.query(`
+            SELECT
+              CASE WHEN to_regclass('semantic_qa.records_stage_rebuild') IS NOT NULL
+                THEN (SELECT count(*)::int FROM semantic_qa.records_stage_rebuild) ELSE 0 END AS recs,
+              CASE WHEN to_regclass('semantic_qa.passages_stage_rebuild') IS NOT NULL
+                THEN (SELECT count(*)::int FROM semantic_qa.passages_stage_rebuild) ELSE 0 END AS pass,
+              CASE WHEN to_regclass('semantic_qa.discovery_stage_rebuild') IS NOT NULL
+                THEN (SELECT count(*)::int FROM semantic_qa.discovery_stage_rebuild) ELSE 0 END AS disc
+          `);
+          stageRecords = Number(counts?.recs || 0);
+          passages = Number(counts?.pass || 0);
+          discoveryPassages = Number(counts?.disc || 0);
+        });
+      }
+      const total = Number(run.total || 0);
+      const processed = Number(run.processed || 0);
+      const percent = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
+      const externalLogPath = String(process.env.SEMANTIC_QA_EXTERNAL_SYNC_LOG || '').trim();
+      let externalLogs = null;
+      if (externalLogPath) {
+        try {
+          const fsSync = require('node:fs');
+          if (fsSync.existsSync(externalLogPath)) {
+            externalLogs = fsSync.readFileSync(externalLogPath, 'utf8').trim().split(/\r?\n/).slice(-80);
+          }
+        } catch { /* fallback to summary log */ }
+      }
+      return {
+        id: run.id,
+        mode: run.mode,
+        status: run.status,
+        processed,
+        changed: Number(run.changed || 0),
+        total,
+        percent,
+        passages,
+        discoveryPassages,
+        reusedEmbeddings: 0,
+        error: run.error || null,
+        createdAt: run.startedAt,
+        startedAt: run.startedAt,
+        finishedAt: run.finishedAt || null,
+        logs: externalLogs?.length ? externalLogs : [
+          `[${run.startedAt || new Date().toISOString()}] Rebuild running (${processed}/${total} docs committed to stage, ${stageRecords} fetched, ${passages} answer passages embedded, ${discoveryPassages} discovery passages embedded).`,
+        ],
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  router.get('/sync/:jobId', async (req, res) => {
+    const job = syncManager.get(req.params.jobId) || await readExternalSyncJob(req.params.jobId);
     if (!job) return res.status(404).json({ ok: false, error: 'Synchronization job not found' });
     res.json({ ok: true, job });
   });
@@ -510,16 +575,36 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
     res.json({ ok: true, job });
   });
 
-  router.get('/sync/:jobId/events', (req, res) => {
+  router.get('/sync/:jobId/events', async (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
-    if (!syncManager.subscribe(req.params.jobId, res)) {
+    if (syncManager.subscribe(req.params.jobId, res)) {
+      req.on('close', () => syncManager.unsubscribe(req.params.jobId, res));
+      return;
+    }
+    const initial = await readExternalSyncJob(req.params.jobId);
+    if (!initial) {
       res.write(`event: error\ndata: ${JSON.stringify({ error: 'Synchronization job not found' })}\n\n`);
       return res.end();
     }
-    req.on('close', () => syncManager.unsubscribe(req.params.jobId, res));
+    const sendJob = (snapshot) => {
+      const eventName = snapshot.status === 'completed' ? 'completed'
+        : snapshot.status === 'failed' ? 'failed'
+          : snapshot.status === 'cancelled' ? 'cancelled' : 'progress';
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(snapshot)}\n\n`);
+      return eventName !== 'progress';
+    };
+    if (sendJob(initial)) return res.end();
+    const timer = setInterval(async () => {
+      const next = await readExternalSyncJob(req.params.jobId);
+      if (!next || sendJob(next)) {
+        clearInterval(timer);
+        res.end();
+      }
+    }, 5000);
+    req.on('close', () => clearInterval(timer));
   });
 
   router.get('/deep-summary/:jobId', (req, res) => {
@@ -555,6 +640,7 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
       topK: z.coerce.number().int().min(1).max(100).optional(),
       threshold: z.coerce.number().min(-1).max(1).default(0.60),
       sourceType: z.enum(websiteSnapshot ? Object.keys(sourceTypes) : ['all', 'discourse', 'qa']).default('all'),
+      languages: z.array(z.string().max(40)).max(12).optional(),
       summary: z.object({
         enabled: z.boolean().default(false),
         mode: z.enum(['off', 'standard', 'deep']).optional(),
@@ -593,6 +679,7 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
     try {
       const scope = websiteSnapshot && !res.locals.previousIndex && data.sourceType === 'discourse'
         ? DISCOURSE_ARCHIVE : data.sourceType;
+      const effectiveLanguages = resolveEffectiveLanguages(data.languages, { defaultEnglish: Boolean(websiteSnapshot), query: data.question });
       const inSourceScope = (row) => matchesSourceType(scope, row);
       if (data.searchMode === 'distance') {
         const startedAt = performance.now();
@@ -601,7 +688,7 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
         const includeReferences = websiteSnapshot && !res.locals.previousIndex;
         const search = async (pool) => {
           const corpus = res.locals.searchIndexStatus?.corpus || (pool && await db.getCorpus?.(pool).catch(() => null));
-          if (corpus?.recordCount && corpus.retrievalSchemaVersion !== RETRIEVAL_SCHEMA_VERSION) {
+          if (corpus?.recordCount && !isAnswerUnitSchemaVersion(corpus.retrievalSchemaVersion)) {
             throw Object.assign(new Error('The search index is outdated. Run a full rebuild to update speaker attribution.'), { code: 'REBUILD_REQUIRED' });
           }
           const version = corpus?.updatedAt && JSON.stringify([corpus.updatedAt, corpus.lastSyncedAt, corpus.recordCount]);
@@ -610,14 +697,50 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
             entry = { version, results: new LRUCache(48) };
             distanceResults.set(pool, entry);
           }
-          const key = JSON.stringify([data.question, targetLimit, scope, includeReferences]);
+          const key = JSON.stringify([data.question, targetLimit, scope, effectiveLanguages, includeReferences]);
           const cached = version && entry?.results.get(key);
           if (cached?.expiresAt > Date.now()) return cached.payload;
 
-          const [result, references] = await Promise.all([
-            distanceEngine.searchDistanceCorpus(pool, { query: data.question, limit: targetLimit, sourceType: scope }),
-            includeReferences ? db.searchReferenceIndex(data.indexConnection, data.question, null, targetLimit, scope) : [],
-          ]);
+          const paradeAvailable = pool && await hasParadeSearch(pool).catch(() => false);
+          let result;
+          let references;
+          if (paradeAvailable) {
+            let vectorPromise = null;
+            if (corpus?.embeddingModel && corpus?.embeddingDimension) {
+              const embedText = buildQueryEmbeddingText(data.question, {
+                model: corpus.embeddingModel,
+                formatVersion: corpus.embeddingFormatVersion,
+              });
+              const embedCacheKey = `${corpus.embeddingModel}:${corpus.embeddingModelDigest || ''}:${corpus.embeddingFormatVersion || ''}:${embedText}`;
+              vectorPromise = resolveQueryEmbeddingCached(embedCacheKey, () => embedding.embedTexts({
+                baseUrl: data.ollamaBaseUrl,
+                model: corpus.embeddingModel,
+                texts: [embedText],
+                timeoutMs: 4000,
+                maxAttempts: 1,
+                keepAlive: SEMANTIC_MODEL_KEEP_ALIVE,
+              }).then((vecs) => (vecs?.[0]?.length === Number(corpus.embeddingDimension) ? vecs[0] : null))).catch(() => null);
+            }
+            [result, references] = await Promise.all([
+              searchParadeHybrid(pool, {
+                question: data.question,
+                mode: 'distance',
+                vectorPromise,
+                sourceType: scope,
+                languages: effectiveLanguages,
+                defaultEnglish: Boolean(websiteSnapshot),
+                publishedOnly: websiteSnapshot && !res.locals.previousIndex,
+                limit: targetLimit,
+                threshold: 0.49,
+              }),
+              includeReferences ? db.searchReferenceIndex(data.indexConnection, data.question, null, targetLimit, scope) : [],
+            ]);
+          } else {
+            [result, references] = await Promise.all([
+              distanceEngine.searchDistanceCorpus(pool, { query: data.question, limit: targetLimit, sourceType: scope }),
+              includeReferences ? db.searchReferenceIndex(data.indexConnection, data.question, null, targetLimit, scope) : [],
+            ]);
+          }
           const scopedMatches = (result?.matches || []).filter(inSourceScope);
           const matches = includeReferences
             ? mixDistanceWebsiteResults(scopedMatches, references, data.question, targetLimit) : scopedMatches;
@@ -682,8 +805,11 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
       }
       const compatibility = indexCompatibility(status);
       const v4Available = status.corpus.retrievalSchemaVersion === 'passage-v4';
+      const v8Available = status.corpus.retrievalSchemaVersion === 'answer-unit-v8'
+        && Boolean(status.corpus.embeddingModelDigest)
+        && Number(status.passageCount || 1) > 0;
       const roleAwareSelectionRequested = summaryMode === 'standard' || summaryMode === 'deep';
-      if (compatibility.requiresRebuild && (!v4Available || roleAwareSelectionRequested)) {
+      if (compatibility.requiresRebuild && !v8Available && (!v4Available || roleAwareSelectionRequested)) {
         return res.status(409).json({
           ok: false,
           error: roleAwareSelectionRequested && v4Available
@@ -726,17 +852,25 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
       }
       let vectors = null;
       if (needsSemanticVector) {
-        vectors = await embedding.embedTexts({
-          baseUrl: data.ollamaBaseUrl,
+        const embedText = buildQueryEmbeddingText(data.question, {
           model: status.corpus.embeddingModel,
-          texts: [buildQueryEmbeddingText(data.question, {
-            model: status.corpus.embeddingModel,
-            formatVersion: status.corpus.embeddingFormatVersion,
-          })],
-          timeoutMs: 30000,
-          maxAttempts: 1,
-          keepAlive: SEMANTIC_MODEL_KEEP_ALIVE,
+          formatVersion: status.corpus.embeddingFormatVersion,
         });
+        const embedCacheKey = !deps.ollama
+          ? `${status.corpus.embeddingModel}:${status.corpus.embeddingModelDigest || ''}:${status.corpus.embeddingFormatVersion || ''}:${status.corpus.updatedAt || ''}:${embedText}`
+          : '';
+        const cachedOrFresh = await resolveQueryEmbeddingCached(embedCacheKey, async () => {
+          const embedded = await embedding.embedTexts({
+            baseUrl: data.ollamaBaseUrl,
+            model: status.corpus.embeddingModel,
+            texts: [embedText],
+            timeoutMs: 30000,
+            maxAttempts: 1,
+            keepAlive: SEMANTIC_MODEL_KEEP_ALIVE,
+          });
+          return embedded[0];
+        });
+        vectors = [cachedOrFresh];
         if (vectors[0].length !== Number(status.corpus.embeddingDimension)) {
           return res.status(409).json({ ok: false, error: 'Embedding dimension changed; run a full rebuild.' });
         }
@@ -754,38 +888,62 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
       const useDeepRetrieval = summaryMode === 'deep'
         && needsSemanticVector
         && typeof db.searchAllPassageIndex === 'function';
-      const passages = useDeepRetrieval
-        ? await db.searchAllPassageIndex(
-          data.indexConnection,
-          vectors[0],
-          buildLexicalQuery(data.question, { expandSpiritual: true }),
-          Math.max(0.25, data.threshold - 0.18),
-          rankedRecordLimit * 3,
-          data.question,
-          scope,
-        )
-        : needsSemanticVector
-          ? await db.searchPassageIndex(
+      const includeReferences = websiteSnapshot && !res.locals.previousIndex;
+      const effectiveThreshold = needsSemanticVector ? data.threshold : SEARCH_THRESHOLD;
+      const withSearchPool = db.withDistancePool || db.withPool;
+      const paradeSemanticResponse = (!useDeepRetrieval && needsSemanticVector && typeof withSearchPool === 'function')
+        ? await withSearchPool.call(db, data.indexConnection, async (pool) => {
+          if (!(await hasParadeSearch(pool).catch(() => false))) return null;
+          return searchParadeHybrid(pool, {
+            question: data.question,
+            mode: 'semantic',
+            vector: vectors[0],
+            sourceType: scope,
+            languages: effectiveLanguages,
+            defaultEnglish: Boolean(websiteSnapshot),
+            publishedOnly: websiteSnapshot && !res.locals.previousIndex,
+            limit: rankedRecordLimit,
+            threshold: effectiveThreshold,
+          });
+        }).catch(() => null)
+        : null;
+      let result = { rows: [], hybrid: true };
+      let candidateRows = [];
+      let rankedResponse;
+      if (paradeSemanticResponse) {
+        rankedResponse = paradeSemanticResponse;
+      } else {
+        const passages = useDeepRetrieval
+          ? await db.searchAllPassageIndex(
             data.indexConnection,
             vectors[0],
             buildLexicalQuery(data.question, { expandSpiritual: true }),
-            candidateLimit,
+            Math.max(0.25, data.threshold - 0.18),
+            rankedRecordLimit * 3,
             data.question,
             scope,
           )
-        : await db.searchTextIndex(data.indexConnection, data.question, rankedRecordLimit, scope);
-      const includeReferences = websiteSnapshot && !res.locals.previousIndex;
-      const result = await passages;
-      const candidateRows = (result.rows || []).filter(inSourceScope);
-      const rerankLimit = rankedRecordLimit;
-      const effectiveThreshold = needsSemanticVector ? data.threshold : SEARCH_THRESHOLD;
-      const rankedResponse = buildSearchResponse(
-        needsSemanticVector
-          ? rerankPassageMatches(candidateRows, data.question, rerankLimit, effectiveThreshold)
-          : rerankTextMatches(candidateRows, candidateRows.length),
-        effectiveThreshold,
-        data.question,
-      );
+          : needsSemanticVector
+            ? await db.searchPassageIndex(
+              data.indexConnection,
+              vectors[0],
+              buildLexicalQuery(data.question, { expandSpiritual: true }),
+              candidateLimit,
+              data.question,
+              scope,
+            )
+          : await db.searchTextIndex(data.indexConnection, data.question, rankedRecordLimit, scope);
+        result = await passages;
+        candidateRows = (result.rows || []).filter(inSourceScope);
+        const rerankLimit = rankedRecordLimit;
+        rankedResponse = buildSearchResponse(
+          needsSemanticVector
+            ? rerankPassageMatches(candidateRows, data.question, rerankLimit, effectiveThreshold)
+            : rerankTextMatches(candidateRows, candidateRows.length),
+          effectiveThreshold,
+          data.question,
+        );
+      }
       const rankedMatches = rankedResponse.matches;
       const stripRankingSignals = ({ rankingSignals: _rankingSignals, ...match }) => ({
         ...match,
@@ -950,7 +1108,9 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
         ok: true,
         searchMode: data.searchMode,
         effectiveThreshold,
-        retrieval: data.searchMode === 'search' ? 'text-rrf' : (result.hybrid ? 'passage-hybrid' : 'passage-dense'),
+        retrieval: paradeSemanticResponse
+          ? 'paradedb-hybrid'
+          : (data.searchMode === 'search' ? 'text-rrf' : (result.hybrid ? 'passage-hybrid' : 'passage-dense')),
         ...response,
         ...summaryResult,
         ...(deepSummaryJob ? { deepSummaryJob } : {}),
@@ -963,6 +1123,7 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
       return res.type('json').send(body);
     } catch (error) {
       if (error.code === 'REBUILD_REQUIRED') return res.status(409).json({ ok: false, requiresRebuild: true, error: error.message });
+      if (error.code === 'DEEP_SEARCH_QUEUE_FULL') return res.status(429).json({ ok: false, error: error.message });
       routeError(res, error);
     }
   });

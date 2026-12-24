@@ -281,9 +281,11 @@ function hasLocalAnchor(index, terms) {
 function hasCorpusQuestionSupport(index, variants, hasDomainWord) {
   return variants.some(({ vector }) => {
     const terms = [...lexicalTerms(vector).keys()];
+    if (!terms.length) return false;
     const supported = terms.filter(term => index.postings.has(term));
     const informative = supported.filter(term => index.postings.get(term).frequency <= index.documents.length * 0.35);
-    if (informative.length < 2 || supported.length / terms.length < 0.70) return false;
+    const minRatio = informative.length >= 3 ? 0.50 : 0.70;
+    if (informative.length < 2 || supported.length / terms.length < minRatio) return false;
     return hasDomainWord || hasLocalAnchor(index, informative);
   });
 }
@@ -295,7 +297,9 @@ function conversationalVariant(query) {
 }
 
 async function prepareEnglishPassageSearch(pool, original, repaired, { grounded = false, normalized } = {}) {
-  if (!QUESTION.test(original) && !(grounded && /\?\s*$/u.test(original))) return null;
+  const wordCount = (String(original || '').match(/[\p{L}\p{N}]+/gu) || []).length;
+  const isDeclarativeGrounded = grounded && wordCount >= 4;
+  if (!QUESTION.test(original) && !(grounded && /\?\s*$/u.test(original)) && !isDeclarativeGrounded) return null;
   if (grounded && (NON_LATIN_LETTER.test(original)
       || [...original.matchAll(SOURCE_IDENTIFIER)].some(([token]) => !/^\d+(?:st|nd|rd|th)$/iu.test(token)))) return null;
   const cleaned = cleanQuery(original);
@@ -303,7 +307,7 @@ async function prepareEnglishPassageSearch(pool, original, repaired, { grounded 
     .filter(Boolean);
   const clauses = relationParts(original);
   const repairedWords = new Set(repaired?.toLowerCase().match(/[\p{L}\p{M}]+/gu) || []);
-  const names = grounded ? [...new Set([...original.matchAll(CAPITALIZED_WORD)]
+  const names = grounded && wordCount <= 6 ? [...new Set([...original.matchAll(CAPITALIZED_WORD)]
     .filter(match => match.index > 0).map(match => match[0])
     .filter(name => !repaired || repairedWords.has(name.toLowerCase())))].slice(0, 12) : [];
   const [index, { rows: queries }] = await Promise.all([

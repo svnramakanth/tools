@@ -438,6 +438,7 @@ function createDeepSummaryManager({
         continue;
       }
       activeJobId = job.id;
+      job.status = 'running';
       job.startedRunningAtMs = Date.now();
       job.metrics.queueDurationMs = Math.max(0, job.startedRunningAtMs - job.startedAtMs);
       queueMicrotask(() => void run(job, { ...next.config, hardwarePreference: job.hardwarePreference }));
@@ -989,6 +990,7 @@ function createDeepSummaryManager({
   }
 
   const MAX_STORED_JOBS = 20;
+  const MAX_QUEUED_JOBS = 10;
   const JOB_TTL_MS = 30 * 60 * 1000;
 
   function pruneJobs() {
@@ -1015,6 +1017,11 @@ function createDeepSummaryManager({
 
   function start(config) {
     pruneJobs();
+    if (queue.length >= MAX_QUEUED_JOBS) {
+      const error = new Error('Deep Search queue is full. Please try again shortly.');
+      error.code = 'DEEP_SEARCH_QUEUE_FULL';
+      throw error;
+    }
     const id = `deep_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
     const job = {
       id, status: 'queued', phase: 'queued', currentOperation: 'Queued', processed: 0, total: 1,

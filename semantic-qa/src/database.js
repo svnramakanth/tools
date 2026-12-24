@@ -4,14 +4,17 @@ const { useLocalDistanceCorpusStorage } = require('./distanceCorpusCache');
 const { ensureEnglishBodyIndex } = require('./distanceEnglishBody');
 const { sourceTypePredicate, passageSourceTypePredicate } = require('./sourceScope');
 const { sha256 } = require('./corpusStructure');
+const { ensureParadeSearchIndexes } = require('./paradeSearch');
 const {
   quoteIdentifier,
   assertIdentifier,
   toVectorLiteral,
   buildLexicalQuery,
+  buildEnglishLexicalQuery,
   explicitlyQuotedPhrases,
   embeddingFormatForModel,
   RETRIEVAL_SCHEMA_VERSION,
+  isAnswerUnitSchemaVersion,
   rankPassageRows,
 } = require('./core');
 
@@ -20,6 +23,12 @@ const { Pool } = requireToolDep('pg');
 function semanticTsquery(parameter) {
   return `CASE WHEN ${parameter} ~ '[&|<>]' THEN to_tsquery('simple'::regconfig, ${parameter})
     ELSE websearch_to_tsquery('simple'::regconfig, ${parameter}) END`;
+}
+
+function englishTsquery(parameter) {
+  return `CASE WHEN ${parameter} = '' THEN ''::tsquery
+    WHEN ${parameter} ~ '[&|<>]' THEN to_tsquery('english'::regconfig, ${parameter})
+    ELSE websearch_to_tsquery('english'::regconfig, ${parameter}) END`;
 }
 
 function normalizedSql(text) {
@@ -347,6 +356,11 @@ async function createRecordsTable(client, tableName, dimension, { unlogged = fal
         setweight(to_tsvector('simple'::regconfig, coalesce(metadata->>'question_context', metadata->>'source_context', '')), 'B') ||
         setweight(to_tsvector('simple'::regconfig, answer), 'D')
       ) STORED,
+      search_vector_en tsvector GENERATED ALWAYS AS (
+        setweight(to_tsvector('english'::regconfig, question), 'A') ||
+        setweight(to_tsvector('english'::regconfig, coalesce(metadata->>'question_context', metadata->>'source_context', '')), 'B') ||
+        setweight(to_tsvector('english'::regconfig, answer), 'D')
+      ) STORED,
       updated_at timestamptz NOT NULL DEFAULT now()
     )
   `);
@@ -374,6 +388,9 @@ async function createPassagesTable(client, tableName, dimension, { unlogged = fa
       embedding vector(${dim}) NOT NULL,
       search_vector tsvector GENERATED ALWAYS AS (
         to_tsvector('simple'::regconfig, passage_text)
+      ) STORED,
+      search_vector_en tsvector GENERATED ALWAYS AS (
+        to_tsvector('english'::regconfig, passage_text)
       ) STORED,
       PRIMARY KEY (source_id, passage_index),
       CHECK (start_offset >= 0 AND end_offset > start_offset),
@@ -417,6 +434,7 @@ async function createDiscoveryPassagesTable(client, tableName, dimension, { unlo
       discovery_text text NOT NULL,
       embedding vector(${dim}) NOT NULL,
       search_vector tsvector GENERATED ALWAYS AS (to_tsvector('simple'::regconfig, discovery_text)) STORED,
+      search_vector_en tsvector GENERATED ALWAYS AS (to_tsvector('english'::regconfig, discovery_text)) STORED,
       PRIMARY KEY (source_id, discovery_index)
     )
   `);
@@ -442,12 +460,22 @@ async function createHnswIndex(client) {
 
 async function createPassageIndexes(client) {
   await client.query(`
+    ALTER TABLE semantic_qa.passages
+    ADD COLUMN IF NOT EXISTS search_vector_en tsvector GENERATED ALWAYS AS (
+      to_tsvector('english'::regconfig, passage_text)
+    ) STORED
+  `);
+  await client.query(`
     CREATE INDEX IF NOT EXISTS semantic_qa_passages_embedding_hnsw
       ON semantic_qa.passages USING hnsw (embedding vector_cosine_ops)
   `);
   await client.query(`
     CREATE INDEX IF NOT EXISTS semantic_qa_passages_search_gin
       ON semantic_qa.passages USING gin (search_vector)
+  `);
+  await client.query(`
+    CREATE INDEX IF NOT EXISTS semantic_qa_passages_search_en_gin
+      ON semantic_qa.passages USING gin (search_vector_en)
   `);
   await client.query(`
     CREATE INDEX IF NOT EXISTS semantic_qa_passages_source_id
@@ -478,10 +506,14 @@ async function createV5Indexes(client) {
     await client.query(`
       ALTER TABLE semantic_qa.discovery_passages
       ADD COLUMN IF NOT EXISTS answer_unit_id text,
-      ADD COLUMN IF NOT EXISTS discovery_kind text NOT NULL DEFAULT 'context'
+      ADD COLUMN IF NOT EXISTS discovery_kind text NOT NULL DEFAULT 'context',
+      ADD COLUMN IF NOT EXISTS search_vector_en tsvector GENERATED ALWAYS AS (
+        to_tsvector('english'::regconfig, discovery_text)
+      ) STORED
     `);
     await client.query('CREATE INDEX IF NOT EXISTS semantic_qa_discovery_embedding_hnsw ON semantic_qa.discovery_passages USING hnsw (embedding vector_cosine_ops)');
     await client.query('CREATE INDEX IF NOT EXISTS semantic_qa_discovery_search_gin ON semantic_qa.discovery_passages USING gin (search_vector)');
+    await client.query('CREATE INDEX IF NOT EXISTS semantic_qa_discovery_search_en_gin ON semantic_qa.discovery_passages USING gin (search_vector_en)');
     await client.query('CREATE INDEX IF NOT EXISTS semantic_qa_discovery_text_trgm ON semantic_qa.discovery_passages USING gin (discovery_text gin_trgm_ops)');
     await client.query(pairedQuestionIndexSql());
   }
@@ -527,8 +559,20 @@ async function searchVectorExists(client) {
 async function createSearchIndex(client) {
   if (!(await searchVectorExists(client))) return;
   await client.query(`
+    ALTER TABLE semantic_qa.records
+    ADD COLUMN IF NOT EXISTS search_vector_en tsvector GENERATED ALWAYS AS (
+      setweight(to_tsvector('english'::regconfig, question), 'A') ||
+      setweight(to_tsvector('english'::regconfig, coalesce(metadata->>'question_context', metadata->>'source_context', '')), 'B') ||
+      setweight(to_tsvector('english'::regconfig, answer), 'D')
+    ) STORED
+  `);
+  await client.query(`
     CREATE INDEX IF NOT EXISTS semantic_qa_records_search_gin
       ON semantic_qa.records USING gin (search_vector)
+  `);
+  await client.query(`
+    CREATE INDEX IF NOT EXISTS semantic_qa_records_search_en_gin
+      ON semantic_qa.records USING gin (search_vector_en)
   `);
   await client.query(`
     CREATE INDEX IF NOT EXISTS semantic_qa_records_question_trgm
@@ -606,6 +650,9 @@ async function initializeIndex(connection, { model, modelDigest = null, dimensio
           await client.query('ROLLBACK').catch(() => undefined);
           throw error;
         }
+      }
+      if (exists && (await passagesTableExists(client))) {
+        await ensureParadeSearchIndexes(client).catch(() => undefined);
       }
       await grantV5ReadAccess(client);
       if (!existingCorpus) {
@@ -1059,6 +1106,13 @@ async function commitIncremental(client, {
     const invalidPassages = await countInvalidVerbatimPassages(client);
     if (invalidPassages) throw new Error(`Verbatim offset validation failed for ${invalidPassages} passages`);
     await createV5Indexes(client);
+    await client.query('SAVEPOINT parade_idx_sync').catch(() => undefined);
+    try {
+      await ensureParadeSearchIndexes(client);
+      await client.query('RELEASE SAVEPOINT parade_idx_sync').catch(() => undefined);
+    } catch {
+      await client.query('ROLLBACK TO SAVEPOINT parade_idx_sync').catch(() => undefined);
+    }
     await refreshSearchLexemes(client);
     await grantV5ReadAccess(client);
     await client.query(`
@@ -1128,10 +1182,18 @@ async function commitRebuild(client, {
     await client.query(`DROP TABLE IF EXISTS semantic_qa.${quoteIdentifier(names.seen)}`);
     const invalidPassages = await countInvalidVerbatimPassages(client);
     if (invalidPassages) throw new Error(`Verbatim offset validation failed for ${invalidPassages} passages`);
+    await client.query("SET LOCAL maintenance_work_mem = '512MB'").catch(() => undefined);
     await createHnswIndex(client);
     await createSearchIndex(client);
     await createPassageIndexes(client);
     await createV5Indexes(client);
+    await client.query('SAVEPOINT parade_idx_sync').catch(() => undefined);
+    try {
+      await ensureParadeSearchIndexes(client);
+      await client.query('RELEASE SAVEPOINT parade_idx_sync').catch(() => undefined);
+    } catch {
+      await client.query('ROLLBACK TO SAVEPOINT parade_idx_sync').catch(() => undefined);
+    }
     await refreshSearchLexemes(client);
     await grantV5ReadAccess(client);
     await client.query(`
@@ -1223,7 +1285,7 @@ function groupExpansionPriority(row) {
 }
 
 function passageMetadataColumns(corpus, alias = 'p') {
-  if (corpus?.retrievalSchemaVersion === RETRIEVAL_SCHEMA_VERSION) {
+  if (isAnswerUnitSchemaVersion(corpus?.retrievalSchemaVersion)) {
     return `${alias}.answer_unit_id AS "answerUnitId", ${alias}.author, ${alias}.unit_kind AS "unitKind",
             ${alias}.associated_question AS "associatedQuestion",
             ${alias}.citation_start_offset AS "citationStart", ${alias}.citation_end_offset AS "citationEnd",
@@ -1446,11 +1508,33 @@ async function searchIndex(connection, vector, queryText, limit) {
   });
 }
 
-async function searchDiscoveryCandidates(client, vectorLiteral, queryText, limit, discoveryQuestion, sourceType) {
+async function searchDiscoveryCandidates(client, vectorLiteral, queryText, limit, discoveryQuestion, sourceType, { useEnglishVector = false, languages = [] } = {}) {
   if (!(await relationExists(client, 'discovery_passages'))) return [];
   const boundedLimit = Math.max(1, Math.min(200, Number(limit) || 60));
+  const englishQuery = useEnglishVector ? buildEnglishLexicalQuery(discoveryQuestion) : '';
+  const langList = [...new Set((languages || []).map((l) => String(l || '').trim().toLowerCase()).filter(Boolean))];
+  const queryCte = useEnglishVector
+    ? `SELECT ${semanticTsquery('$2')} AS terms, ${englishTsquery('$5')} AS terms_en`
+    : `SELECT ${semanticTsquery('$2')} AS terms`;
+  const discoveryLexicalMatch = useEnglishVector
+    ? `((q.terms::text <> '' AND d.search_vector @@ q.terms) OR (q.terms_en::text <> '' AND d.search_vector_en @@ q.terms_en))`
+    : `(q.terms::text <> '' AND d.search_vector @@ q.terms)`;
+  const discoveryLexicalRank = useEnglishVector
+    ? `GREATEST(CASE WHEN q.terms::text <> '' THEN ts_rank_cd(d.search_vector, q.terms) ELSE 0::real END, CASE WHEN q.terms_en::text <> '' THEN ts_rank_cd(d.search_vector_en, q.terms_en) ELSE 0::real END)`
+    : `ts_rank_cd(d.search_vector, q.terms)`;
+  const passageLexicalRank = useEnglishVector
+    ? `GREATEST(CASE WHEN q.terms::text <> '' THEN ts_rank_cd(p.search_vector, q.terms) ELSE 0::real END, CASE WHEN q.terms_en::text <> '' THEN ts_rank_cd(p.search_vector_en, q.terms_en) ELSE 0::real END)`
+    : `ts_rank_cd(p.search_vector, q.terms)`;
+  const params = useEnglishVector
+    ? [vectorLiteral, queryText, boundedLimit, discoveryQuestion, englishQuery]
+    : [vectorLiteral, queryText, boundedLimit, discoveryQuestion];
+  let languageFilter = '';
+  if (langList.length) {
+    params.push(langList);
+    languageFilter = `AND EXISTS (SELECT 1 FROM semantic_qa.records rf WHERE rf.source_id = d.source_id AND lower(rf.metadata->>'language') = ANY($${params.length}::text[]))`;
+  }
   const result = await client.query(`
-    WITH query AS MATERIALIZED (SELECT ${semanticTsquery('$2')} AS terms),
+    WITH query AS MATERIALIZED (${queryCte}),
     exact AS MATERIALIZED (
       SELECT d.source_id, d.answer_unit_id,
              1 - (d.embedding <=> $1::vector) AS discovery_similarity,
@@ -1460,6 +1544,7 @@ async function searchDiscoveryCandidates(client, vectorLiteral, queryText, limit
         AND md5(${pairedQuestionKeySql('d.discovery_text')}) = md5(${pairedQuestionKeySql('$4::text')})
         AND ${pairedQuestionKeySql('d.discovery_text')} = ${pairedQuestionKeySql('$4::text')}
         AND ${passageSourceTypePredicate('d', sourceType)}
+        ${languageFilter}
       ORDER BY discovery_similarity DESC, d.source_id, d.discovery_index
       LIMIT $3
     ),
@@ -1468,14 +1553,16 @@ async function searchDiscoveryCandidates(client, vectorLiteral, queryText, limit
              0::float AS discovery_lexical, false AS discovery_exact
       FROM semantic_qa.discovery_passages d
       WHERE ${passageSourceTypePredicate('d', sourceType)}
+        ${languageFilter}
       ORDER BY d.embedding <=> $1::vector LIMIT $3 * 4
     ),
     lexical AS MATERIALIZED (
       SELECT d.source_id, d.answer_unit_id, 0::float AS discovery_similarity,
-             ts_rank_cd(d.search_vector, q.terms) AS discovery_lexical, false AS discovery_exact
+             ${discoveryLexicalRank} AS discovery_lexical, false AS discovery_exact
       FROM semantic_qa.discovery_passages d CROSS JOIN query q
-      WHERE q.terms::text <> '' AND d.search_vector @@ q.terms
+      WHERE ${discoveryLexicalMatch}
         AND ${passageSourceTypePredicate('d', sourceType)}
+        ${languageFilter}
       ORDER BY discovery_lexical DESC, d.source_id, d.discovery_index
       LIMIT $3 * 4
     ),
@@ -1498,7 +1585,7 @@ async function searchDiscoveryCandidates(client, vectorLiteral, queryText, limit
            p.citation_text AS "citationText", p.context_complete AS "contextComplete",
            p.story_complete AS "storyComplete",
            1 - (p.embedding <=> $1::vector) AS similarity,
-           ts_rank_cd(p.search_vector, q.terms) AS "lexicalScore",
+           ${passageLexicalRank} AS "lexicalScore",
            s.discovery_similarity AS "discoverySimilarity",
            s.discovery_lexical AS "discoveryLexicalScore",
            s.discovery_exact AS "discoveryExact",
@@ -1514,7 +1601,7 @@ async function searchDiscoveryCandidates(client, vectorLiteral, queryText, limit
       LIMIT 3
     ) p ON true
     CROSS JOIN query q
-  `, [vectorLiteral, queryText, boundedLimit, discoveryQuestion]);
+  `, params);
   return result.rows;
 }
 
@@ -1551,19 +1638,40 @@ async function searchDiscoveryInSnapshot(client, snapshot, efSearch, search) {
   }
 }
 
-async function searchPassages(client, corpus, vector, queryText, limit, discoveryQuestion = queryText, sourceType = 'all', discoveryClient = null) {
+async function searchPassages(client, corpus, vector, queryText, limit, discoveryQuestion = queryText, sourceType = 'all', discoveryClient = null, { languages = [] } = {}) {
   const vectorLiteral = toVectorLiteral(vector);
   const limits = searchLimits(limit);
   const phrases = explicitlyQuotedPhrases(discoveryQuestion);
   const longestPhrase = phrases.reduce((longest, phrase) => phrase.length > longest.length ? phrase : longest, '');
   const literalPattern = `%${longestPhrase.replace(/[\\%_]/g, '\\$&')}%`;
+  const hasAnswerUnits = isAnswerUnitSchemaVersion(corpus?.retrievalSchemaVersion);
+  const useEnglishVector = corpus?.retrievalSchemaVersion === RETRIEVAL_SCHEMA_VERSION;
+  const englishQuery = useEnglishVector ? buildEnglishLexicalQuery(discoveryQuestion) : '';
+  const langList = [...new Set((languages || []).map((l) => String(l || '').trim().toLowerCase()).filter(Boolean))];
+  const queryCte = useEnglishVector
+    ? `SELECT ${semanticTsquery('$2')} AS terms, ${englishTsquery('$7')} AS terms_en`
+    : `SELECT ${semanticTsquery('$2')} AS terms`;
+  const lexicalMatchPredicate = useEnglishVector
+    ? `((q.terms::text <> '' AND p.search_vector @@ q.terms) OR (q.terms_en::text <> '' AND p.search_vector_en @@ q.terms_en))`
+    : `(q.terms::text <> '' AND p.search_vector @@ q.terms)`;
+  const lexicalRankExpr = useEnglishVector
+    ? `GREATEST(CASE WHEN q.terms::text <> '' THEN ts_rank_cd(p.search_vector, q.terms) ELSE 0::real END, CASE WHEN q.terms_en::text <> '' THEN ts_rank_cd(p.search_vector_en, q.terms_en) ELSE 0::real END)`
+    : `ts_rank_cd(p.search_vector, q.terms)`;
+  const passageParams = useEnglishVector
+    ? [vectorLiteral, queryText, limits.candidateLimit, limits.rawCandidateLimit, phrases, literalPattern, englishQuery]
+    : [vectorLiteral, queryText, limits.candidateLimit, limits.rawCandidateLimit, phrases, literalPattern];
+  let languageFilter = '';
+  if (langList.length) {
+    passageParams.push(langList);
+    languageFilter = `AND EXISTS (SELECT 1 FROM semantic_qa.records rf WHERE rf.source_id = p.source_id AND lower(rf.metadata->>'language') = ANY($${passageParams.length}::text[]))`;
+  }
   await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
   try {
     await client.query("SET LOCAL statement_timeout = '15s'");
     await configureHnswSearch(client, limits.efSearch);
-    const discover = (connection) => searchDiscoveryCandidates(connection, vectorLiteral, queryText, limits.candidateLimit, discoveryQuestion, sourceType);
+    const discover = (connection) => searchDiscoveryCandidates(connection, vectorLiteral, queryText, limits.candidateLimit, discoveryQuestion, sourceType, { useEnglishVector, languages: langList });
     let discovery = null;
-    if (discoveryClient && corpus.retrievalSchemaVersion === RETRIEVAL_SCHEMA_VERSION) {
+    if (discoveryClient && hasAnswerUnits) {
       let snapshot;
       try {
         const { rows: [exported] } = await client.query('SELECT pg_export_snapshot() AS snapshot');
@@ -1571,18 +1679,19 @@ async function searchPassages(client, corpus, vector, queryText, limit, discover
       } catch (error) {
         if (!['0A000', '42501', '42883', '55000'].includes(error.code)) throw error;
         await client.query('ROLLBACK');
-        return searchPassages(client, corpus, vector, queryText, limit, discoveryQuestion, sourceType);
+        return searchPassages(client, corpus, vector, queryText, limit, discoveryQuestion, sourceType, null, { languages: langList });
       }
       // Keep both retrieval channels on exactly the same committed corpus.
       discovery = searchDiscoveryInSnapshot(discoveryClient, snapshot, limits.efSearch, discover)
         .catch(() => null);
     }
     const passages = client.query(`
-      WITH query AS (SELECT ${semanticTsquery('$2')} AS terms),
+      WITH query AS (${queryCte}),
       dense_raw AS MATERIALIZED (
         SELECT p.source_id, p.passage_index, p.embedding <=> $1::vector AS distance
         FROM semantic_qa.passages p
         WHERE ${passageSourceTypePredicate('p', sourceType)}
+          ${languageFilter}
         ORDER BY p.embedding <=> $1::vector
         LIMIT $4
       ),
@@ -1600,11 +1709,12 @@ async function searchPassages(client, corpus, vector, queryText, limit, discover
       ),
       lexical_raw AS MATERIALIZED (
         SELECT p.source_id, p.passage_index,
-               ts_rank_cd(p.search_vector, q.terms) AS lexical_score
+               ${lexicalRankExpr} AS lexical_score
         FROM semantic_qa.passages p CROSS JOIN query q
-        WHERE q.terms::text <> '' AND p.search_vector @@ q.terms
+        WHERE ${lexicalMatchPredicate}
           AND ${passageSourceTypePredicate('p', sourceType)}
-        ORDER BY ts_rank_cd(p.search_vector, q.terms) DESC, p.source_id, p.passage_index
+          ${languageFilter}
+        ORDER BY lexical_score DESC, p.source_id, p.passage_index
         LIMIT $4
       ),
       lexical_ranked AS MATERIALIZED (
@@ -1626,12 +1736,13 @@ async function searchPassages(client, corpus, vector, queryText, limit, discover
         FROM semantic_qa.passages p
         WHERE cardinality($5::text[]) > 0
           AND ${passageSourceTypePredicate('p', sourceType)}
+          ${languageFilter}
           AND ${normalizedSql('p.passage_text')} LIKE $6
           AND NOT EXISTS (
             SELECT 1 FROM unnest($5::text[]) AS phrases(phrase)
             WHERE strpos(${normalizedSql('p.passage_text')}, phrases.phrase) = 0
           )
-        ORDER BY ${corpus.retrievalSchemaVersion === RETRIEVAL_SCHEMA_VERSION ? 'p.context_complete DESC, p.story_complete DESC,' : ''}
+        ORDER BY ${hasAnswerUnits ? 'p.context_complete DESC, p.story_complete DESC,' : ''}
                  p.embedding <=> $1::vector, p.source_id, p.passage_index
         LIMIT $3
       ),
@@ -1647,7 +1758,7 @@ async function searchPassages(client, corpus, vector, queryText, limit, discover
              p.start_offset AS "passageStart", p.end_offset AS "passageEnd",
              ${passageMetadataColumns(corpus, 'p')},
              1 - (p.embedding <=> $1::vector) AS similarity,
-             ts_rank_cd(p.search_vector, q.terms) AS "lexicalScore",
+             ${lexicalRankExpr} AS "lexicalScore",
              ARRAY_REMOVE(ARRAY[
                CASE WHEN ROW(c.source_id, c.passage_index) IN (SELECT source_id, passage_index FROM dense) THEN 'dense' END,
                CASE WHEN ROW(c.source_id, c.passage_index) IN (SELECT source_id, passage_index FROM lexical) THEN 'lexical' END,
@@ -1656,10 +1767,10 @@ async function searchPassages(client, corpus, vector, queryText, limit, discover
       FROM candidates c
       JOIN semantic_qa.passages p USING (source_id, passage_index)
       CROSS JOIN query q
-    `, [vectorLiteral, queryText, limits.candidateLimit, limits.rawCandidateLimit, phrases, literalPattern]);
+    `, passageParams);
     const [answerResult, discoveryResult] = await Promise.allSettled([passages, discovery]);
     if (answerResult.status === 'rejected') throw answerResult.reason;
-    const discoveryRows = discoveryResult.value ?? (corpus.retrievalSchemaVersion === RETRIEVAL_SCHEMA_VERSION
+    const discoveryRows = discoveryResult.value ?? (hasAnswerUnits
       ? await discover(client) : []);
     const result = answerResult.value;
     const candidates = mergePassageCandidates(result.rows, discoveryRows);
@@ -1684,7 +1795,7 @@ async function searchPassages(client, corpus, vector, queryText, limit, discover
   }
 }
 
-async function searchPassageIndex(connection, vector, queryText, limit, discoveryQuestion = queryText, sourceType = 'all') {
+async function searchPassageIndex(connection, vector, queryText, limit, discoveryQuestion = queryText, sourceType = 'all', { languages = [] } = {}) {
   return withDistancePool(connection, async (pool) => {
     const client = await pool.connect();
     let discoveryClient;
@@ -1695,11 +1806,11 @@ async function searchPassageIndex(connection, vector, queryText, limit, discover
       }
       // Avoid waiting for a second lease on a busy pool. The sequential path
       // uses the same candidate queries and ranking with one connection.
-      if (corpus.retrievalSchemaVersion === RETRIEVAL_SCHEMA_VERSION && !pool.waitingCount
+      if (isAnswerUnitSchemaVersion(corpus.retrievalSchemaVersion) && !pool.waitingCount
         && (pool.idleCount > 0 || pool.totalCount < pool.options.max - 1)) {
         discoveryClient = await pool.connect().catch(() => null);
       }
-      return await searchPassages(client, corpus, vector, queryText, limit, discoveryQuestion, sourceType, discoveryClient);
+      return await searchPassages(client, corpus, vector, queryText, limit, discoveryQuestion, sourceType, discoveryClient, { languages });
     } finally {
       discoveryClient?.release();
       client.release();
@@ -1752,7 +1863,27 @@ async function searchTextRecords(client, corpus, queryText, limit, sourceType = 
   const query = String(queryText || '').trim();
   if (!query) return { corpus, rows: [], hybrid: true, unit: 'text_passage' };
   const boundedLimit = Math.max(1, Math.min(100, Number(limit) || 20));
-  const hasDiscovery = corpus.retrievalSchemaVersion === RETRIEVAL_SCHEMA_VERSION && await relationExists(client, 'discovery_passages');
+  const hasDiscovery = isAnswerUnitSchemaVersion(corpus.retrievalSchemaVersion) && await relationExists(client, 'discovery_passages');
+  const useEnglishVector = corpus?.retrievalSchemaVersion === RETRIEVAL_SCHEMA_VERSION;
+  const englishQuery = useEnglishVector ? buildEnglishLexicalQuery(query) : '';
+  const inputSelect = useEnglishVector
+    ? `SELECT $1::text AS text, websearch_to_tsquery('simple'::regconfig, $3) AS terms, ${englishTsquery('$5')} AS terms_en, $4::text[] AS phrases`
+    : `SELECT $1::text AS text, websearch_to_tsquery('simple'::regconfig, $3) AS terms, $4::text[] AS phrases`;
+  const passageMatch = useEnglishVector
+    ? `((q.terms::text <> '' AND p.search_vector @@ q.terms) OR (q.terms_en::text <> '' AND p.search_vector_en @@ q.terms_en))`
+    : `(q.terms::text <> '' AND p.search_vector @@ q.terms)`;
+  const passageRank = useEnglishVector
+    ? `GREATEST(CASE WHEN q.terms::text <> '' THEN ts_rank_cd(p.search_vector, q.terms) ELSE 0::real END, CASE WHEN q.terms_en::text <> '' THEN ts_rank_cd(p.search_vector_en, q.terms_en) ELSE 0::real END)`
+    : `ts_rank_cd(p.search_vector, q.terms)`;
+  const discoveryMatch = useEnglishVector
+    ? `((q.terms::text <> '' AND d.search_vector @@ q.terms) OR (q.terms_en::text <> '' AND d.search_vector_en @@ q.terms_en))`
+    : `(q.terms::text <> '' AND d.search_vector @@ q.terms)`;
+  const discoveryRank = useEnglishVector
+    ? `GREATEST(CASE WHEN q.terms::text <> '' THEN ts_rank_cd(d.search_vector, q.terms) ELSE 0::real END, CASE WHEN q.terms_en::text <> '' THEN ts_rank_cd(d.search_vector_en, q.terms_en) ELSE 0::real END)`
+    : `ts_rank_cd(d.search_vector, q.terms)`;
+  const textParams = useEnglishVector
+    ? [query, boundedLimit, buildLexicalQuery(query), buildTextPhraseQueries(query), englishQuery]
+    : [query, boundedLimit, buildLexicalQuery(query), buildTextPhraseQueries(query)];
   const discoveryPrimaryCtes = hasDiscovery ? `
       exact_discovery AS MATERIALIZED (
         SELECT d.source_id, min(p.passage_index) AS passage_index,
@@ -1772,14 +1903,14 @@ async function searchTextRecords(client, corpus, queryText, limit, sourceType = 
       ),
       full_text_discovery AS MATERIALIZED (
         SELECT d.source_id, min(p.passage_index) AS passage_index,
-               row_number() OVER (ORDER BY max(ts_rank_cd(d.search_vector, q.terms)) DESC, d.source_id) AS rank,
+               row_number() OVER (ORDER BY max(${discoveryRank}) DESC, d.source_id) AS rank,
                'discovery full text'::text AS channel, 1.9::float8 AS weight
         FROM semantic_qa.discovery_passages d CROSS JOIN input q
         JOIN semantic_qa.passages p USING (source_id)
-        WHERE q.terms::text <> '' AND d.search_vector @@ q.terms
+        WHERE ${discoveryMatch}
           AND ${passageSourceTypePredicate('d', sourceType)}
         GROUP BY d.source_id
-        ORDER BY max(ts_rank_cd(d.search_vector, q.terms)) DESC, d.source_id
+        ORDER BY max(${discoveryRank}) DESC, d.source_id
         LIMIT $2 * 5
       ),` : `
       exact_discovery AS MATERIALIZED (
@@ -1813,7 +1944,7 @@ async function searchTextRecords(client, corpus, queryText, limit, sourceType = 
     await client.query(`SET LOCAL pg_trgm.word_similarity_threshold = 0.22`);
     const result = await client.query(`
       WITH input AS MATERIALIZED (
-        SELECT $1::text AS text, websearch_to_tsquery('simple'::regconfig, $3) AS terms, $4::text[] AS phrases
+        ${inputSelect}
       ),
       exact_passage AS MATERIALIZED (
         SELECT p.source_id, p.passage_index,
@@ -1832,12 +1963,12 @@ async function searchTextRecords(client, corpus, queryText, limit, sourceType = 
       ),
       full_text_passage AS MATERIALIZED (
         SELECT p.source_id, p.passage_index,
-               row_number() OVER (ORDER BY ts_rank_cd(p.search_vector, q.terms) DESC, p.source_id, p.passage_index) AS rank,
+               row_number() OVER (ORDER BY ${passageRank} DESC, p.source_id, p.passage_index) AS rank,
                'full text'::text AS channel, 2.2::float8 AS weight
         FROM semantic_qa.passages p CROSS JOIN input q
-        WHERE q.terms::text <> '' AND p.search_vector @@ q.terms
+        WHERE ${passageMatch}
           AND ${passageSourceTypePredicate('p', sourceType)}
-        ORDER BY ts_rank_cd(p.search_vector, q.terms) DESC, p.source_id, p.passage_index
+        ORDER BY ${passageRank} DESC, p.source_id, p.passage_index
         LIMIT $2 * 6
       ),
       exact_title AS MATERIALIZED (
@@ -1926,7 +2057,7 @@ async function searchTextRecords(client, corpus, queryText, limit, sourceType = 
              ${passageMetadataColumns(corpus, 'p')},
              least(1, ranked.rrf_score / 0.10) AS "searchScore",
              ranked.channels AS "matchChannels",
-             ts_rank_cd(p.search_vector, q.terms) AS "lexicalScore",
+             ${passageRank} AS "lexicalScore",
              word_similarity(q.text, p.passage_text) AS "trigramSimilarity"
       FROM ranked
       JOIN semantic_qa.records r USING (source_id)
@@ -1935,7 +2066,7 @@ async function searchTextRecords(client, corpus, queryText, limit, sourceType = 
       WHERE ranked.source_rank <= 3
       ORDER BY ranked.rrf_score DESC, r.source_id, p.passage_index
       LIMIT $2 * 3
-    `, [query, boundedLimit, buildLexicalQuery(query), buildTextPhraseQueries(query)]);
+    `, textParams);
     await client.query('COMMIT');
     return { corpus, rows: result.rows, hybrid: true, unit: 'text_passage' };
   } catch (error) {

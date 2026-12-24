@@ -3,8 +3,10 @@ const express = require('express');
 const { z } = require('zod');
 const db = require('../src/database');
 const ollama = require('../src/ollama');
-const { buildLexicalQuery, buildQueryEmbeddingText, rerankPassageMatches, buildSearchResponse, contentHash, RETRIEVAL_SCHEMA_VERSION } = require('../src/core');
+const { buildLexicalQuery, buildQueryEmbeddingText, rerankPassageMatches, findAcceptedMatch, buildSearchResponse, contentHash, RETRIEVAL_SCHEMA_VERSION, isAnswerUnitSchemaVersion } = require('../src/core');
 const { createDistanceSearchService } = require('../src/distanceSearchService');
+const { extractMultiSentenceSnippet, normalizeSpiritual } = require('../src/distanceSearch');
+const { hasParadeSearch, invalidateParadeCache, resolveEffectiveLanguages, resolveQueryEmbeddingCached, searchParadeHybrid } = require('../src/paradeSearch');
 const { WEBSITE_DISCOURSES, matchesSourceType } = require('../src/sourceScope');
 const { mixDistanceWebsiteResults, mixSemanticWebsiteResults } = require('../src/websiteResultMixing');
 const { mergeWebsiteDocumentResults, searchWebsiteDocuments } = require('./documentSearch');
@@ -27,7 +29,10 @@ const getIastVocabulary = createIastVocabularyCache(() =>
 const indexRevision = corpus => String(corpus.lastSyncedAt?.getTime() ?? corpus.updatedAt?.getTime() ?? 0);
 const sync = createSyncManager({ onIndexCommitted: () => {
   distance.invalidate();
-  void db.withDistancePool(reader, pool => distance.prepare(pool), { keepWarm: true }).catch(console.error);
+  void db.withDistancePool(reader, pool => {
+    invalidateParadeCache(pool);
+    return distance.prepare(pool);
+  }, { keepWarm: true }).catch(console.error);
 } });
 let job = null;
 let operationRunning = false;
@@ -152,11 +157,12 @@ const searchRequest = z.object({
 async function searchSemanticEvidence(question, scope, corpus, limit, { includeDistances = false, languages = new Set() } = {}) {
   const identity = await ollama.getModelIdentity({ baseUrl: ollamaBaseUrl, model, timeoutMs: includeDistances ? 3000 : 30000 });
   if (!corpus.embeddingModelDigest || identity.digest !== corpus.embeddingModelDigest) throw new Error('The embedding model has changed. Rebuild the index.');
-  const [vector] = await ollama.embedTexts({ baseUrl: ollamaBaseUrl, model, keepAlive: '30m', timeoutMs: includeDistances ? 8500 : 20000, maxAttempts: 1,
+  const [vector] = await ollama.embedTexts({ baseUrl: ollamaBaseUrl, model, keepAlive: -1, timeoutMs: includeDistances ? 8500 : 20000, maxAttempts: 1,
     texts: [buildQueryEmbeddingText(question, { model, formatVersion: corpus.embeddingFormatVersion })] });
   if (vector.length !== Number(corpus.embeddingDimension)) throw new Error('Search embedding dimension mismatch');
-  const index = await db.searchPassageIndex(reader, vector, buildLexicalQuery(question, { expandSpiritual: true }), limit * 12, question, scope);
+  const index = await db.searchPassageIndex(reader, vector, buildLexicalQuery(question, { expandSpiritual: true }), limit * 12, question, scope, { languages: [...languages] });
   const scoped = index.rows.filter(item => matchesSourceType(scope, item)
+    && item.metadata?.published_on_website !== false
     && (!languages.size || languages.has(String(item.metadata?.language || '').toLowerCase())));
   const response = buildSearchResponse(rerankPassageMatches(scoped, question, limit, 0.49), 0.49, question);
   const references = !includeDistances && (!response.strongMatch || response.matches.length < limit)
@@ -167,12 +173,20 @@ async function searchSemanticEvidence(question, scope, corpus, limit, { includeD
 
 async function search({ question, mode, type, languages, sort, dateFrom, dateTo }) {
   const status = await db.getSearchIndexStatus(reader);
-  if (!status.recordCount || status.corpus?.retrievalSchemaVersion !== RETRIEVAL_SCHEMA_VERSION) {
+  if (!status.recordCount || !isAnswerUnitSchemaVersion(status.corpus?.retrievalSchemaVersion)) {
     return { ready: false };
   }
   const scope = type === 'discourse' ? WEBSITE_DISCOURSES : type;
   const limit = 100;
-  const allowedLanguages = new Set(languages.map(language => language.toLowerCase()));
+  // Default to English ('ENG') when no language override is selected (auto-detecting native Telugu/Malayalam/Devanagari/Tamil scripts);
+  // passing ['all'] or ['*'] searches all languages.
+  const effectiveLanguages = resolveEffectiveLanguages(languages, { defaultEnglish: true, query: question });
+  const allowedLanguages = new Set(effectiveLanguages.map(language => language.toLowerCase()));
+  const matchesAllowedLanguage = (lang) => {
+    if (!allowedLanguages.size) return true;
+    const norm = String(lang || '').trim().toLowerCase();
+    return allowedLanguages.has(norm) || (!norm && allowedLanguages.has('eng'));
+  };
   let response;
   let candidates;
   let documents = [];
@@ -193,34 +207,96 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
   if (directIastHits.length) {
     response = { acceptedMatch: directIastHits[0], rankingProfile: 'iast-lexical' };
     candidates = directIastHits;
-  } else if (mode === 'distance') {
-    const chapter = ['all', 'series'].includes(type) && sort === 'relevance' ? parseChapterReference(question) : null;
-    const [retrieval, references, lexicalDocuments, evidence, chapterHits] = await Promise.all([
-      db.withDistancePool(reader, pool => distance.searchDistanceCorpus(pool, { query: question, limit, sourceType: scope }), { keepWarm: true }),
-      db.searchReferenceIndex(reader, question, null, limit, scope),
-      sort === 'relevance' ? db.withDistancePool(reader, pool => searchWebsiteDocuments(pool, {
-        question, sourceType: scope, languages: [...allowedLanguages],
-      }), { keepWarm: true }).catch(error => {
-        console.warn('Website document search unavailable', sanitizeError(error));
-        return [];
-      }) : [],
-      sort === 'relevance' && canUseVectorDistance(question)
-        ? searchSemanticEvidence(question, scope, status.corpus, limit, { includeDistances: true, languages: allowedLanguages }).catch(error => {
-          console.warn('Website distance evidence unavailable', sanitizeError(error));
-          return null;
-        }) : null,
-      chapter ? db.withDistancePool(reader, pool => searchWebsiteChapterReference(pool, chapter, [...allowedLanguages]),
-        { keepWarm: true }).catch(error => {
-        console.warn('Website chapter lookup unavailable', sanitizeError(error));
-        return [];
-      }) : [],
-    ]);
-    response = retrieval;
-    candidates = mixDistanceWebsiteResults(response.matches.filter(item => matchesSourceType(scope, item)), references, question, limit);
-    documents = [...chapterHits, ...lexicalDocuments];
-    distanceEvidence = evidence;
   } else {
-    ({ response, candidates } = await searchSemanticEvidence(question, scope, status.corpus, limit));
+    const paradeAvailable = await db.withDistancePool(reader, pool => hasParadeSearch(pool), { keepWarm: true }).catch(() => false);
+    if (paradeAvailable) {
+      const chapter = mode === 'distance' && ['all', 'series'].includes(type) && sort === 'relevance'
+        ? parseChapterReference(question) : null;
+      const shouldEmbed = mode === 'semantic' || (sort === 'relevance' && canUseVectorDistance(question));
+      const embedText = shouldEmbed
+        ? buildQueryEmbeddingText(question, { model, formatVersion: status.corpus.embeddingFormatVersion })
+        : '';
+      const embedCacheKey = shouldEmbed
+        ? `${model}:${status.corpus.embeddingModelDigest || ''}:${status.corpus.embeddingFormatVersion || ''}:${embedText}`
+        : '';
+      // Launch embedding in parallel with ParadeDB BM25 SQL queries + reuse 256-entry LRU cache!
+      const vectorPromise = shouldEmbed
+        ? resolveQueryEmbeddingCached(embedCacheKey, async () => {
+          const identity = await ollama.getModelIdentity({ baseUrl: ollamaBaseUrl, model, timeoutMs: mode === 'distance' ? 3000 : 30000 });
+          if (!status.corpus.embeddingModelDigest || identity.digest !== status.corpus.embeddingModelDigest) {
+            throw new Error('The embedding model has changed. Rebuild the index.');
+          }
+          const [vector] = await ollama.embedTexts({
+            baseUrl: ollamaBaseUrl, model, keepAlive: -1,
+            timeoutMs: mode === 'distance' ? 6000 : 20000, maxAttempts: 1,
+            texts: [embedText],
+          });
+          if (vector.length !== Number(status.corpus.embeddingDimension)) throw new Error('Search embedding dimension mismatch');
+          return vector;
+        }).catch(error => {
+          if (String(error?.message || '').includes('embedding model has changed')) throw error;
+          console.warn(`Website ParadeDB vector embedding fallback to pure BM25 (${mode}):`, sanitizeError(error));
+          return null;
+        })
+        : null;
+      const paradeLanguages = effectiveLanguages.length ? effectiveLanguages : ['all'];
+      const [paradeRes, chapterHits] = await Promise.all([
+        db.withDistancePool(reader, pool => searchParadeHybrid(pool, {
+          question,
+          mode,
+          vectorPromise,
+          sourceType: scope,
+          languages: paradeLanguages,
+          publishedOnly: true,
+          limit,
+          threshold: 0.49,
+        }), { keepWarm: true }),
+        chapter ? db.withDistancePool(reader, pool => searchWebsiteChapterReference(pool, chapter, [...allowedLanguages]), { keepWarm: true }).catch(error => {
+          console.warn('Website chapter lookup unavailable', sanitizeError(error));
+          return [];
+        }) : [],
+      ]);
+      const resolvedVector = vectorPromise ? await vectorPromise.catch(() => null) : null;
+      const references = (!paradeRes.strongMatch || paradeRes.matches.length < limit)
+        ? await db.searchReferenceIndex(reader, question, mode === 'semantic' ? resolvedVector : null, limit, scope)
+        : [];
+      response = paradeRes;
+      // Preserve ParadeDB's fused hybrid ranking order; only append non-duplicate reference fallbacks at the end.
+      const paradeSeen = new Set(paradeRes.matches.map(item => item.sourceId));
+      const extraRefs = references.filter(item => !paradeSeen.has(item.sourceId));
+      candidates = [...paradeRes.matches, ...extraRefs].slice(0, limit);
+      documents = chapterHits;
+      distanceEvidence = null;
+    } else if (mode === 'distance') {
+      const chapter = ['all', 'series'].includes(type) && sort === 'relevance' ? parseChapterReference(question) : null;
+      const [retrieval, references, lexicalDocuments, evidence, chapterHits] = await Promise.all([
+        db.withDistancePool(reader, pool => distance.searchDistanceCorpus(pool, { query: question, limit, sourceType: scope, includeHighlights: false }), { keepWarm: true }),
+        db.searchReferenceIndex(reader, question, null, limit, scope),
+        sort === 'relevance' ? db.withDistancePool(reader, pool => searchWebsiteDocuments(pool, {
+          question, sourceType: scope, languages: [...allowedLanguages],
+          useEnglishVector: status.corpus?.retrievalSchemaVersion === RETRIEVAL_SCHEMA_VERSION,
+        }), { keepWarm: true }).catch(error => {
+          console.warn('Website document search unavailable', sanitizeError(error));
+          return [];
+        }) : [],
+        sort === 'relevance' && canUseVectorDistance(question)
+          ? searchSemanticEvidence(question, scope, status.corpus, limit, { includeDistances: true, languages: allowedLanguages }).catch(error => {
+            console.warn('Website distance evidence unavailable', sanitizeError(error));
+            return null;
+          }) : null,
+        chapter ? db.withDistancePool(reader, pool => searchWebsiteChapterReference(pool, chapter, [...allowedLanguages]),
+          { keepWarm: true }).catch(error => {
+          console.warn('Website chapter lookup unavailable', sanitizeError(error));
+          return [];
+        }) : [],
+      ]);
+      response = retrieval;
+      candidates = mixDistanceWebsiteResults(response.matches.filter(item => matchesSourceType(scope, item)), references, question, limit);
+      documents = [...chapterHits, ...lexicalDocuments];
+      distanceEvidence = evidence;
+    } else {
+      ({ response, candidates } = await searchSemanticEvidence(question, scope, status.corpus, limit, { languages: allowedLanguages }));
+    }
   }
   const iastHits = await iastLookup;
   const additional = distanceEvidence ? [...distanceEvidence.candidates, ...distanceEvidence.vectors.answer, ...distanceEvidence.vectors.question] : [];
@@ -238,7 +314,7 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
     const metadata = source.metadata;
     const displayType = metadata.source_type === 'blog' ? 'discourse' : metadata.source_type;
     if (type !== 'all' && type !== displayType) continue;
-    if (allowedLanguages.size && !allowedLanguages.has(String(metadata.language || '').toLowerCase())) continue;
+    if (!matchesAllowedLanguage(metadata.language)) continue;
     const date = metadata.record_date?.slice(0, 10);
     if ((dateFrom && (!date || date < dateFrom)) || (dateTo && (!date || date > dateTo))) continue;
     sources.set(source.source_id, { source, displayType, date });
@@ -247,7 +323,12 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
   const eligible = item => sources.has(item.sourceId);
   const lexical = candidates.filter(eligible);
   const lexicalDocuments = documents.filter(eligible);
-  const supportedDistance = distanceEvidence?.response.acceptedMatch && eligible(distanceEvidence.response.acceptedMatch);
+  const eligibleSemanticAccepted = distanceEvidence
+    ? (distanceEvidence.response.acceptedMatch && eligible(distanceEvidence.response.acceptedMatch)
+      ? distanceEvidence.response.acceptedMatch
+      : findAcceptedMatch(distanceEvidence.response.matches.filter(eligible), 0.49, question))
+    : null;
+  const supportedDistance = Boolean(eligibleSemanticAccepted);
   const ranked = distanceEvidence ? rankWebsiteDistance({
     lexical, documents: lexicalDocuments, semantic: distanceEvidence.candidates.filter(eligible),
     vectors: { answer: distanceEvidence.vectors.answer.filter(eligible), question: distanceEvidence.vectors.question.filter(eligible) },
@@ -255,23 +336,50 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
   }) : mergeWebsiteDocumentResults(lexical, lexicalDocuments, limit);
   const withIastEvidence = !directIastHits.length && iastHits.length
     ? mergeIastEvidence(ranked, iastHits.filter(eligible), limit, sort === 'relevance' && transliteration.coversQuery) : ranked;
-  const results = withIastEvidence.map(item => {
+  const snippetTerms = [...new Set(normalizeSpiritual(question).split(/\s+/u).filter(word => word.length > 2))];
+  const extractCenteredExcerpt = (text) => {
+    if (!text || text.length <= 320 || !snippetTerms.length) return text;
+    const { snippetText } = extractMultiSentenceSnippet(text, snippetTerms, [], text);
+    return snippetText && snippetText.length >= 24 ? snippetText : text;
+  };
+  const results = withIastEvidence.map((item, idx) => {
     const { source, displayType, date } = sources.get(item.sourceId);
     const metadata = source.metadata;
     const passage = item.passageOffset || item.matchedPassages?.[0];
     const literalStart = item.nativeLiteral ? source.answer.indexOf(item.nativeLiteral) : -1;
     let excerpt = item.matchingPassages?.[0] || null;
-    if (!excerpt && passage && source.answer.slice(passage.start, passage.end) === passage.text) excerpt = passage.text;
-    else if (literalStart >= 0) excerpt = source.answer.slice(Math.max(0, literalStart - 120), literalStart + 330);
-    else if (item.referenceOnly || item.documentLexical) excerpt = source.answer.slice(0, 450);
+    if (!excerpt && passage && source.answer.slice(passage.start, passage.end) === passage.text) {
+      excerpt = item.passageOffset ? passage.text : extractCenteredExcerpt(passage.text);
+    } else if (literalStart >= 0) {
+      excerpt = source.answer.slice(Math.max(0, literalStart - 120), literalStart + 330);
+    } else if (item.referenceOnly || item.documentLexical) {
+      excerpt = extractCenteredExcerpt(source.answer) || source.answer.slice(0, 450);
+    }
+    const rawScore = Number(item.relevanceScore ?? item.score ?? 0);
+    const normalizedRank = supportedDistance
+      ? Number((1 / (1 + idx * 0.08)).toFixed(4))
+      : rawScore;
     return { id: metadata.original_record_id, parentId: metadata.parent_id, sourceId: item.sourceId,
       title: source.question, href: source.href, slug: source.href.split('/').at(-1), type: displayType, excerpt,
       ...(item.highlightTerms && { highlightTerms: item.highlightTerms, matchingPassages: item.matchingPassages }),
-      match_location: excerpt ? 'content' : 'title', date, rank: item.score || item.relevanceScore || 0 };
+      match_location: excerpt ? 'content' : 'title', date, rank: normalizedRank };
   });
-  if (sort !== 'relevance') results.sort((a, b) => ((a.date || '').localeCompare(b.date || '')) * (sort === 'newest' ? -1 : 1));
+  if (sort !== 'relevance') {
+    results.sort((a, b) => {
+      if (!a.date && !b.date) return 0;
+      if (!a.date) return 1;
+      if (!b.date) return -1;
+      return a.date.localeCompare(b.date) * (sort === 'newest' ? -1 : 1);
+    });
+  }
+  const eligiblePrimaryAccepted = response.acceptedMatch && eligible(response.acceptedMatch)
+    ? response.acceptedMatch
+    : (!response.paradeSearch && mode === 'semantic' && Array.isArray(response.matches)
+      ? findAcceptedMatch(response.matches.filter(eligible), 0.49, question)
+      : null);
+  const acceptedId = eligiblePrimaryAccepted?.sourceId || eligibleSemanticAccepted?.sourceId || null;
   return { ready: true, results: results.slice(0, limit), rankingProfile: supportedDistance ? 'distance-hybrid' : response.rankingProfile,
-    strongMatch: results.some(item => item.sourceId === response.acceptedMatch?.sourceId && item.excerpt) };
+    strongMatch: Boolean(acceptedId && results.some(item => item.sourceId === acceptedId && item.excerpt)) };
 }
 
 const app = express();
@@ -319,7 +427,12 @@ async function start() {
   await mutablePool.query('GRANT SELECT ON semantic_source.usp_live_documents TO usp_search_reader');
   app.listen(Number(process.env.PORT || 8790), '0.0.0.0', () => {
     console.log('USP search is listening on the private container network');
+    void ollama.embedTexts({
+      baseUrl: ollamaBaseUrl, model, keepAlive: -1, timeoutMs: 120000, maxAttempts: 1, texts: ['warmup'],
+    }).then(() => console.log(`Ollama model ${model} warmed in RAM (keepAlive=-1)`))
+      .catch(error => console.warn('Ollama startup warmup deferred:', sanitizeError(error)));
     void db.getSearchIndexStatus(reader).then(status => status.recordCount && Promise.all([
+      db.withDistancePool(reader, pool => hasParadeSearch(pool), { keepWarm: true }),
       db.withDistancePool(reader, pool => distance.prepare(pool), { keepWarm: true }),
       getIastVocabulary(indexRevision(status.corpus)),
     ])).catch(console.error);

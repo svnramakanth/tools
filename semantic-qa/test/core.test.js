@@ -169,9 +169,9 @@ test('the final response order preserves an explicit quote identity constraint',
 });
 
 test('current embedding formats include distinct source context and retain the EmbeddingGemma prompts', () => {
-  assert.equal(GENERIC_EMBEDDING_FORMAT, 'generic-contextual-v4');
-  assert.equal(EMBEDDINGGEMMA_FORMAT, 'embeddinggemma-asymmetric-v4');
-  assert.equal(RETRIEVAL_SCHEMA_VERSION, 'answer-unit-v8');
+  assert.equal(GENERIC_EMBEDDING_FORMAT, 'generic-answer-v5');
+  assert.equal(EMBEDDINGGEMMA_FORMAT, 'embeddinggemma-answer-v5');
+  assert.equal(RETRIEVAL_SCHEMA_VERSION, 'answer-unit-v9');
   assert.equal(
     buildDocumentEmbeddingText('Who is Ada?', 'Ada was a mathematician.', {
       model: 'embeddinggemma',
@@ -483,20 +483,29 @@ test('Phase 2 validation: buildPassageEmbeddingText with bge-m3 does not prepend
   assert.doesNotMatch(result, /Answer:/);
 });
 
-test('Phase 2 validation: buildPassageEmbeddingText injects title and associated question context', () => {
-  const resultBge = buildPassageEmbeddingText('Work without fruit.', {
+test('Phase 2 validation: buildPassageEmbeddingText embeds pure Swami answer text by default and retains legacy v4 contextual format when requested', () => {
+  const resultBge = buildPassageEmbeddingText('Work without fruit in Gāyatrī meditation.', {
     model: 'bge-m3',
     title: 'Gita Chapter 2',
     associatedQuestion: 'What is Nishkama Karma?',
   });
-  assert.equal(resultBge, 'Gita Chapter 2 — What is Nishkama Karma?\n\nWork without fruit.');
+  assert.equal(resultBge, 'Work without fruit in Gayatri meditation.');
 
   const resultGemma = buildPassageEmbeddingText('Work without fruit.', {
     model: 'embeddinggemma',
     title: 'Gita Chapter 2',
     associatedQuestion: 'What is Nishkama Karma?',
   });
-  assert.equal(resultGemma, 'title: Gita Chapter 2 (Question: What is Nishkama Karma?) | text: Work without fruit.');
+  assert.equal(resultGemma, 'title:  | text: Work without fruit.');
+
+  // Legacy v4 contextual format remains available when explicitly requested
+  const legacyBge = buildPassageEmbeddingText('Work without fruit.', {
+    model: 'bge-m3',
+    formatVersion: 'generic-contextual-v4',
+    title: 'Gita Chapter 2',
+    associatedQuestion: 'What is Nishkama Karma?',
+  });
+  assert.equal(legacyBge, 'Gita Chapter 2 — What is Nishkama Karma?\n\nWork without fruit.');
 });
 
 test('Phase 3 validation: buildLexicalQuery expands spiritual transliterations when expandSpiritual is true', () => {

@@ -23,7 +23,7 @@
 
 const { foldDiacritics, getCanonicalSpiritualTerm, getSpiritualVariants } = require('./spiritualEquivalents.js');
 const { parseAnswerUnits, isCitableSwamiUnit } = require('./corpusStructure');
-const { extractRequestedPhrases, passageContainsPhrases, requestedTaskEvidence, requestsLiteralQuote } = require('./core');
+const { extractRequestedPhrases, passageContainsPhrases, requestedTaskEvidence, requestsLiteralQuote, stemToken } = require('./core');
 const { domainConcepts, domainEvidence, domainQueryPhrases } = require('./distanceDomainPhrases');
 const { isDiscourseSource, sourceTypeOf, sourceTypePredicate } = require('./sourceScope');
 const { addSingleUnitTitles, retrieveSingleUnitTitles } = require('./distanceTitleShortlist.js');
@@ -452,6 +452,14 @@ function singleEditCorpusCandidates(token) {
   const alphabet = 'abcdefghijklmnopqrstuvwxyz';
   for (let index = 1; index <= value.length; index++) {
     for (const letter of alphabet) candidates.add(`${value.slice(0, index)}${letter}${value.slice(index)}`);
+  }
+  // Single-character substitutions for longer unknown tokens (e.g. dathatreya -> dattatreya)
+  if (value.length >= 6) {
+    for (let index = 1; index < value.length; index++) {
+      for (const letter of alphabet) {
+        if (letter !== value[index]) candidates.add(`${value.slice(0, index)}${letter}${value.slice(index + 1)}`);
+      }
+    }
   }
   candidates.delete(value);
   return [...candidates];
@@ -989,62 +997,61 @@ function computeRollingProximity(tokens, contentWords, idfMap) {
  * Combines Title Authority with Swami's Direct Answer Teaching Density.
  */
 function prepareScoringDocument(doc) {
-  const cacheKey = JSON.stringify([
+  const origTitle = doc.question || '';
+  const origDiscovery = doc.matched_discovery_text || '';
+  const bodyCacheKey = JSON.stringify([
     doc.source_id,
     doc.matched_answer_unit_id || 'record',
     doc.matched_answer_unit_hash || doc.matched_answer_unit_text || '',
     doc.content_hash || doc.answer || '',
-    doc.question || '',
-    doc.matched_discovery_text || '',
-  ]);
-  const cached = scoringDocumentCache.get(cacheKey);
-  if (cached) return cached;
-
-  const origTitle = doc.question || '';
-  const normTitle = normalizeSpiritual(origTitle);
-  const titleWords = normTitle.split(' ').filter(Boolean);
-  const titleContentWords = titleWords.filter((word) => !GENERIC_WORDS.has(word));
-  const origBody = doc.answer || '';
-  const origDiscovery = doc.matched_discovery_text || '';
-  const origAnswerUnit = doc.matched_answer_unit_text || '';
-  const scoringAnswer = origAnswerUnit || origBody;
-  const normDiscovery = normalizeSpiritual(origDiscovery);
-  const discoveryWords = normDiscovery.split(' ').filter(Boolean);
-
-  let swamiSpeech = scoringAnswer;
-  const repliedIdx = swamiSpeech.indexOf('Swami replied:-');
-  if (repliedIdx !== -1) {
-    swamiSpeech = swamiSpeech.slice(repliedIdx + 'Swami replied:-'.length);
-  } else {
-    swamiSpeech = swamiSpeech.replace(/^\[[^\]]+\]\s*/, '');
-  }
-  const normSwamiSpeech = normalizeSpiritual(swamiSpeech);
-  const normIntentAnswer = swamiSpeech === scoringAnswer ? normSwamiSpeech : normalizeSpiritual(scoringAnswer);
-  const speechTokens = normSwamiSpeech.split(' ').filter(Boolean);
-  const bodyLines = scoringAnswer.split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line.length >= 6 && line.length <= 80)
-    .map((line) => {
-      const normalized = normalizeSpiritual(line);
-      return { line, normalized, words: normalized.split(' ').filter(Boolean) };
-    });
-
-  const prepared = {
     origTitle,
-    normTitle,
-    titleWords,
-    titleContentWords,
-    origBody,
-    origAnswerUnit,
-    normDiscovery,
-    discoveryWords,
-    normSwamiSpeech,
-    normIntentAnswer,
-    speechTokens,
-    bodyLines,
-  };
-  scoringDocumentCache.set(cacheKey, prepared);
-  return prepared;
+  ]);
+  let base = scoringDocumentCache.get(bodyCacheKey);
+  if (!base) {
+    const normTitle = normalizeSpiritual(origTitle);
+    const titleWords = normTitle.split(' ').filter(Boolean);
+    const titleContentWords = titleWords.filter((word) => !GENERIC_WORDS.has(word));
+    const origBody = doc.answer || '';
+    const origAnswerUnit = doc.matched_answer_unit_text || '';
+    const scoringAnswer = origAnswerUnit || origBody;
+
+    let swamiSpeech = scoringAnswer;
+    const repliedIdx = swamiSpeech.indexOf('Swami replied:-');
+    if (repliedIdx !== -1) {
+      swamiSpeech = swamiSpeech.slice(repliedIdx + 'Swami replied:-'.length);
+    } else {
+      swamiSpeech = swamiSpeech.replace(/^\[[^\]]+\]\s*/, '');
+    }
+    const normSwamiSpeech = normalizeSpiritual(swamiSpeech);
+    const normIntentAnswer = swamiSpeech === scoringAnswer ? normSwamiSpeech : normalizeSpiritual(scoringAnswer);
+    const speechTokens = normSwamiSpeech.split(' ').filter(Boolean);
+    const speechStems = speechTokens.map(stemToken);
+    const bodyLines = scoringAnswer.split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length >= 6 && line.length <= 80)
+      .map((line) => {
+        const normalized = normalizeSpiritual(line);
+        return { line, normalized, words: normalized.split(' ').filter(Boolean) };
+      });
+
+    base = {
+      origTitle,
+      normTitle,
+      titleWords,
+      titleContentWords,
+      origBody,
+      origAnswerUnit,
+      normSwamiSpeech,
+      normIntentAnswer,
+      speechTokens,
+      speechStems,
+      bodyLines,
+    };
+    scoringDocumentCache.set(bodyCacheKey, base);
+  }
+  const normDiscovery = origDiscovery ? normalizeSpiritual(origDiscovery) : '';
+  const discoveryWords = normDiscovery ? normDiscovery.split(' ').filter(Boolean) : [];
+  return { ...base, normDiscovery, discoveryWords };
 }
 
 function classifySearchIntent(value) {
@@ -1189,14 +1196,148 @@ function computeMinimalCoveringSpan(tokens, conceptGroups) {
   return best;
 }
 
-function scoreMinimalCoveringSpan(tokens, subjects, minimumConcepts = 2) {
-  const groups = buildConceptGroups(subjects);
+function lightStem(word) {
+  return stemToken(word);
+}
+
+function computeBestSubsetSpan(tokens, conceptGroups, maxWindow = 45, precomputedStems = null) {
+  const words = Array.isArray(tokens) ? tokens : [];
+  const groups = (conceptGroups || []).filter((group) => group?.size);
+  if (words.length === 0 || groups.length < 2) return null;
+
+  const conceptByWord = new Map();
+  const conceptByStem = new Map();
+  for (const [index, variants] of groups.entries()) {
+    for (const variant of variants) {
+      let hits = conceptByWord.get(variant);
+      if (!hits) conceptByWord.set(variant, hits = []);
+      if (!hits.includes(index)) hits.push(index);
+      const stem = lightStem(variant);
+      if (stem && stem.length >= 3) {
+        let stemHits = conceptByStem.get(stem);
+        if (!stemHits) conceptByStem.set(stem, stemHits = []);
+        if (!stemHits.includes(index)) stemHits.push(index);
+      }
+    }
+  }
+  const hits = [];
+  for (let pos = 0; pos < words.length; pos++) {
+    const matched = conceptByWord.get(words[pos]) || conceptByStem.get(precomputedStems ? precomputedStems[pos] : lightStem(words[pos]));
+    if (matched) hits.push({ position: pos, groups: matched });
+  }
+  if (hits.length < 2) return null;
+
+  const counts = Array(groups.length).fill(0);
+  let covered = 0;
+  let left = 0;
+  let best = null;
+  for (let right = 0; right < hits.length; right++) {
+    for (const g of hits[right].groups) {
+      if (counts[g]++ === 0) covered++;
+    }
+    while (hits[right].position - hits[left].position > maxWindow) {
+      for (const g of hits[left].groups) {
+        if (--counts[g] === 0) covered--;
+      }
+      left++;
+    }
+    if (covered >= 2) {
+      const spanLength = hits[right].position - hits[left].position + 1;
+      if (!best || covered > best.covered || (covered === best.covered && spanLength < best.spanLength)) {
+        best = {
+          start: hits[left].position,
+          end: hits[right].position + 1,
+          spanLength,
+          covered,
+          requiredConcepts: groups.length,
+          density: covered / spanLength,
+        };
+      }
+    }
+  }
+  return best;
+}
+
+function computeBodyWindowCoverage(tokens, contentWords, idfMap, maxWindow = 45, precomputedStems = null) {
+  if (!tokens?.length || !contentWords?.length) return { score: 0, ratio: 0, coveredCount: 0 };
+  const uniqueWords = [...new Set(contentWords.filter((w) => w && w.length > 1 && !GENERIC_WORDS.has(w)))];
+  if (uniqueWords.length < 2) return { score: 0, ratio: 0, coveredCount: 0 };
+  const wordIndex = new Map();
+  const stemIndex = new Map();
+  const weights = uniqueWords.map((w) => Math.max(0.2, Number(idfMap[w]) || 1.0));
+  const totalWeight = weights.reduce((s, v) => s + v, 0);
+  uniqueWords.forEach((w, idx) => {
+    wordIndex.set(w, idx);
+    const stem = lightStem(w);
+    if (stem.length >= 3 && !stemIndex.has(stem)) stemIndex.set(stem, idx);
+  });
+
+  const hits = [];
+  for (let pos = 0; pos < tokens.length; pos++) {
+    const t = tokens[pos];
+    let idx = wordIndex.get(t);
+    if (idx === undefined) idx = stemIndex.get(precomputedStems ? precomputedStems[pos] : lightStem(t));
+    if (idx !== undefined) hits.push({ pos, idx });
+  }
+  if (hits.length < 2) return { score: 0, ratio: 0, coveredCount: 0 };
+
+  const counts = new Uint16Array(uniqueWords.length);
+  let activeWeight = 0;
+  let activeCount = 0;
+  let left = 0;
+  let bestWeight = 0;
+  let bestCount = 0;
+  let bestSpan = maxWindow + 1;
+  for (let right = 0; right < hits.length; right++) {
+    const r = hits[right];
+    if (counts[r.idx]++ === 0) {
+      activeWeight += weights[r.idx];
+      activeCount++;
+    }
+    while (r.pos - hits[left].pos > maxWindow) {
+      const l = hits[left++];
+      if (--counts[l.idx] === 0) {
+        activeWeight -= weights[l.idx];
+        activeCount--;
+      }
+    }
+    if (activeCount >= 2) {
+      const span = r.pos - hits[left].pos + 1;
+      if (activeWeight > bestWeight || (activeWeight === bestWeight && span < bestSpan)) {
+        bestWeight = activeWeight;
+        bestCount = activeCount;
+        bestSpan = span;
+      }
+    }
+  }
+  const ratio = totalWeight > 0 ? bestWeight / totalWeight : 0;
+  const countRatio = bestCount / uniqueWords.length;
+  const effectiveRatio = 0.65 * ratio + 0.35 * countRatio;
+  if (bestCount < 2 || effectiveRatio < 0.30) return { score: 0, ratio: effectiveRatio, coveredCount: bestCount };
+  const compactness = Math.max(0.25, 1 - Math.max(0, bestSpan - bestCount) / (maxWindow * 1.3));
+  const score = Math.round(240000 * effectiveRatio * effectiveRatio * (0.65 + 0.35 * compactness));
+  return { score, ratio: effectiveRatio, coveredCount: bestCount };
+}
+
+function scoreMinimalCoveringSpan(tokens, subjects, minimumConcepts = 2, precomputedStems = null) {
+  const groups = buildConceptGroups(subjects, 6);
   if (groups.length < minimumConcepts) return { score: 0, span: null };
   const span = computeMinimalCoveringSpan(tokens, groups);
-  if (!span) return { score: 0, span: null };
-  const compactness = Math.max(0, 1 - ((span.spanLength - span.requiredConcepts) / 60));
-  const score = Math.round(30000 + (span.requiredConcepts * 10000) + (compactness * 60000));
-  return { score, span };
+  if (span) {
+    const compactness = Math.max(0, 1 - ((span.spanLength - span.requiredConcepts) / 60));
+    const score = Math.round(30000 + (span.requiredConcepts * 10000) + (compactness * 60000));
+    return { score, span };
+  }
+  if (groups.length >= 3) {
+    const partial = computeBestSubsetSpan(tokens, groups, 45, precomputedStems);
+    if (partial && partial.covered >= 2) {
+      const ratio = partial.covered / groups.length;
+      const compactness = Math.max(0, 1 - ((partial.spanLength - partial.covered) / 50));
+      const score = Math.round((25000 + partial.covered * 12000 + compactness * 55000) * ratio * ratio);
+      return { score, span: partial };
+    }
+  }
+  return { score: 0, span: null };
 }
 
 function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, idfMap, subjects = [], intents = [], evidence = distanceEvidence(query)) {
@@ -1215,6 +1356,7 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
     normSwamiSpeech,
     normIntentAnswer,
     speechTokens,
+    speechStems,
     bodyLines,
   } = prepared;
 
@@ -1373,6 +1515,12 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
 
   // Crucial IR principle: A title can ONLY be in Title Tiers if it contains the Subject Entity!
   // Prevents "Meaning of Guru Dakshina" getting tier bonus for "Gayatri Mantra".
+  // Also scale partial title matches by query contentCoverage so matching 2 of 9 words in an
+  // unrelated title cannot bury an answer body that matches 8 of 9 query concepts tightly.
+  const partialTitleScale = contentWords.length >= 5 && contentCoverage < 0.50
+    ? Math.max(0.18, contentCoverage * 1.25)
+    : 1.0;
+
   if (titleHasSubject) {
     if (titleHasExactQuery) {
       titleTier = 1;
@@ -1380,11 +1528,13 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
       titleMatchKind = 'Exact query in title';
     } else if (uniqueTitleContentHits.length >= 3 || (uniqueTitleContentHits.length >= 2 && contentCoverage >= 0.5)) {
       titleTier = 1;
-      titleTierScore = uniqueTitleSubjectHits.length >= 2 ? 360000 : 330000;
+      const baseTier = uniqueTitleSubjectHits.length >= 2 ? 360000 : 330000;
+      titleTierScore = Math.round(baseTier * partialTitleScale);
       titleMatchKind = `High query-term title intersection (${uniqueTitleContentHits.join(' + ')})`;
     } else if (uniqueTitleSubjectHits.length >= 2) {
-      titleTier = 1;
-      titleTierScore = titleIntentHits.length >= 1 ? 350000 : 320000;
+      titleTier = contentCoverage >= 0.45 ? 1 : 2;
+      const baseTier = titleIntentHits.length >= 1 ? 350000 : 320000;
+      titleTierScore = Math.round(baseTier * partialTitleScale);
       titleMatchKind = titleIntentHits.length >= 1
         ? 'Core subjects & intent in title'
         : `Multi-subject intersection in title (${uniqueTitleSubjectHits.join(' + ')})`;
@@ -1392,20 +1542,20 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
       const topP = titleMatchedPhrases.find(p => p.hasRareEntity && p.tokens.length >= 2) || titleMatchedPhrases[0];
       if (titleIntentHits.length >= 1 || (userRequestedDefinition && directDefBoost >= 70000)) {
         titleTier = 1;
-        titleTierScore = 280000;
+        titleTierScore = Math.round(280000 * partialTitleScale);
         titleMatchKind = `Title topic phrase "${topP.text}"`;
       } else {
         titleTier = 2;
-        titleTierScore = 200000;
+        titleTierScore = Math.round(200000 * partialTitleScale);
         titleMatchKind = `Title topic phrase "${topP.text}"`;
       }
     } else if (uniqueTitleContentHits.length >= 2) {
       titleTier = 2;
-      titleTierScore = 200000;
+      titleTierScore = Math.round(200000 * partialTitleScale);
       titleMatchKind = `Title topic match "${uniqueTitleSubjectHits[0] || 'query'}"`;
     } else {
       titleTier = 3;
-      titleTierScore = 120000;
+      titleTierScore = Math.round(120000 * partialTitleScale);
       titleMatchKind = `Title topic entity "${uniqueTitleSubjectHits[0] || primarySubject}"`;
     }
   } else {
@@ -1418,7 +1568,7 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
   // Title Purity: ratio of query content words to total content words in title
   // Concise focused titles ("MEANING OF THE GAYATRI MANTRA" = 100%) outrank conversational noise
   const titlePurity = titleContentHits.length / Math.max(1, titleContentWords.length);
-  const titlePurityScore = titleTierScore > 0 ? (titlePurity * 50000) : 0;
+  const titlePurityScore = titleTierScore > 0 ? Math.round(titlePurity * 50000 * partialTitleScale) : 0;
 
   let titleWordScore = 0;
   for (const cw of titleContentHits) {
@@ -1478,11 +1628,12 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
     }
   }
 
-  // E. Continuous Token Window Proximity in Swami's Teaching
+  // E. Continuous Token Window Proximity & Local Concept Coverage in Swami's Teaching
   const { proximityScore, minObservedDistance } = computeRollingProximity(speechTokens, contentWords, idfMap);
-  const minimalCovering = isMultiConceptQuery || !rankingIntentEligible
+  const minimalCovering = isMultiConceptQuery
     ? { score: 0, span: null }
-    : scoreMinimalCoveringSpan(speechTokens, effectiveSubjects);
+    : scoreMinimalCoveringSpan(speechTokens, effectiveSubjects, 2, speechStems);
+  const bodyWindow = computeBodyWindowCoverage(speechTokens, contentWords, idfMap, 45, speechStems);
 
   // F. Substantive Subject Density (Rewards comprehensive discourses with 20-35+ mentions)
   const primaryCount = speechTokens.filter(t => t === primarySubject).length;
@@ -1490,7 +1641,7 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
   const densityScore = (Math.min(10, primaryCount) * 3000) + (Math.min(8, secondaryCount) * 1500);
 
   const bodyTotal = sectionHeadingScore + directDefBoost + openingScore + bodyPhraseScore
-    + (proximityScore * 1.5) + densityScore + minimalCovering.score + intentAlignment.score
+    + (proximityScore * 1.5) + densityScore + minimalCovering.score + bodyWindow.score + intentAlignment.score
     + (identifiesSubject ? 200000 : 0);
 
   // TOTAL SCORE: Blends Title Authority, Section Headings, and Content Depth!
@@ -1599,11 +1750,23 @@ function selectMinimalCoveringSentenceRange(fullText, sentences, contentWords, m
   if (!fullText || !sentences?.length || required.length < 2) return null;
 
   const requiredSet = new Set(required);
-  const sentenceHits = sentences.map((sentence) => new Set(
-    normalizeSpiritual(sentence.text).split(/\s+/u)
-      .map((word) => canonicalizeSpiritualTerm(word))
-      .filter((word) => requiredSet.has(word))
-  ));
+  const requiredStems = new Map();
+  for (const word of required) {
+    const stem = lightStem(word);
+    if (stem.length >= 3 && !requiredStems.has(stem)) requiredStems.set(stem, word);
+  }
+  const sentenceHits = sentences.map((sentence) => {
+    const hits = new Set();
+    for (const rawWord of normalizeSpiritual(sentence.text).split(/\s+/u)) {
+      const word = canonicalizeSpiritualTerm(rawWord);
+      if (requiredSet.has(word)) hits.add(word);
+      else {
+        const stemMatch = requiredStems.get(lightStem(word));
+        if (stemMatch) hits.add(stemMatch);
+      }
+    }
+    return hits;
+  });
   let best = null;
   for (let start = 0; start < sentences.length; start++) {
     const covered = new Set();
@@ -1948,7 +2111,7 @@ async function searchDistanceCorpus(pool, {
   query, limit = 35, searchMode = 'normal', sourceType = 'all', experimentalSingleUnitTitles: enableSingleUnitTitles = false,
   experimentalEnglishBodies: enableEnglishBodies = false, englishBodyWeight = 600000,
   experimentalEnglishPassages: enableEnglishPassages = false, englishPassageWeight = 900000,
-  lexicalRanker = null, corpusGroundedEnglish = false,
+  lexicalRanker = null, corpusGroundedEnglish = false, includeHighlights = true,
 }) {
   const totalStartedAt = performance.now();
   const evidence = distanceEvidence(query);
@@ -2046,8 +2209,11 @@ async function searchDistanceCorpus(pool, {
   const idfMap = await resolveCorpusIDF(pool, qWords);
   timings.idfMs = performance.now() - idfStartedAt;
 
-  // Sort subjects: substantive entities first over author/speaker tokens, priority spiritual entities, then by dynamic IDF
+  // Sort subjects: substantive entities first over author/speaker tokens, then corpus-attested canonical
+  // spiritual roots, then dynamic IDF. Never let an unattested (df=0, idf<=0.25) word become the sole anchor,
+  // and do not let ultra-common words like "god" override genuinely discriminative query terms.
   const hasSubstantiveSubject = subjects.some(s => !SPEAKER_TOKENS.has(s));
+  const isAttested = (word) => (idfMap[word] ?? 1.2) > 0.25;
   subjects.sort((a, b) => {
     if (hasSubstantiveSubject) {
       const aSpeaker = SPEAKER_TOKENS.has(a);
@@ -2055,10 +2221,17 @@ async function searchDistanceCorpus(pool, {
       if (aSpeaker && !bSpeaker) return 1;
       if (!aSpeaker && bSpeaker) return -1;
     }
-    const aPri = PRIORITY_SPIRITUAL_ENTITIES.has(a) || Boolean(getCanonicalSpiritualTerm(a));
-    const bPri = PRIORITY_SPIRITUAL_ENTITIES.has(b) || Boolean(getCanonicalSpiritualTerm(b));
-    if (aPri && !bPri) return -1;
-    if (!aPri && bPri) return 1;
+    const aAttested = isAttested(a);
+    const bAttested = isAttested(b);
+    if (aAttested !== bAttested) return aAttested ? -1 : 1;
+    const aCan = Boolean(getCanonicalSpiritualTerm(a));
+    const bCan = Boolean(getCanonicalSpiritualTerm(b));
+    if (aCan && !bCan) return -1;
+    if (!aCan && bCan) return 1;
+    const aRarePri = PRIORITY_SPIRITUAL_ENTITIES.has(a) && (idfMap[a] || 1) >= 2.2;
+    const bRarePri = PRIORITY_SPIRITUAL_ENTITIES.has(b) && (idfMap[b] || 1) >= 2.2;
+    if (aRarePri && !bRarePri) return -1;
+    if (!aRarePri && bRarePri) return 1;
     return (idfMap[b] || 1) - (idfMap[a] || 1);
   });
   const primarySubject = subjects[0] || contentWords[0] || qWords[0];
@@ -2125,8 +2298,25 @@ async function searchDistanceCorpus(pool, {
     }
   }
 
+  function buildQuorumPairsQuery(exprs) {
+    const unique = [...new Set(exprs.filter(Boolean))];
+    if (unique.length <= 1) return unique[0] || '';
+    if (unique.length === 2) return `${unique[0]} & ${unique[1]}`;
+    if (unique.length === 3) {
+      return `(${unique[0]} & (${unique[1]} | ${unique[2]})) | (${unique[1]} & ${unique[2]})`;
+    }
+    const capped = unique.slice(0, 6);
+    const even = capped.filter((_, i) => i % 2 === 0);
+    const odd = capped.filter((_, i) => i % 2 === 1);
+    return `((${even.join(' | ')}) & (${odd.join(' | ')})) | (${even[0]} & ${even[1]})`
+      + (odd.length >= 2 ? ` | (${odd[0]} & ${odd[1]})` : '');
+  }
+
   if (primarySubject && secondaryExprs.length) {
-    tsQueryStr = `${primaryTermExpr} & (${secondaryExprs.join(' | ')})`;
+    const primaryIsCanonical = Boolean(getCanonicalSpiritualTerm(primarySubject));
+    tsQueryStr = (!primaryIsCanonical && secondaryExprs.length >= 2)
+      ? buildQuorumPairsQuery([primaryTermExpr, ...secondaryExprs.slice(0, 3)])
+      : `${primaryTermExpr} & (${secondaryExprs.join(' | ')})`;
   } else if (primarySubject) {
     tsQueryStr = primaryTermExpr;
   } else {
@@ -2143,9 +2333,13 @@ async function searchDistanceCorpus(pool, {
     primaryPrefix = primarySubject.slice(0, 7);
   }
 
-  const discoveryTerms = [...new Set([...contentWords, ...subjects, ...intents])]
-    .filter((word) => word && word.length >= 3)
-    .slice(0, 12);
+  const discriminativeTerms = [...new Set([...subjects, ...contentWords, ...intents])]
+    .filter((word) => word && word.length >= 3 && (idfMap[word] ?? 1.2) > 0.40)
+    .sort((left, right) => (idfMap[right] || 1) - (idfMap[left] || 1));
+  const discoveryTerms = (discriminativeTerms.length >= 2
+    ? discriminativeTerms
+    : [...new Set([...contentWords, ...subjects, ...intents])].filter((word) => word && word.length >= 3)
+  ).slice(0, 8);
   const discoveryTsQuery = discoveryTerms.length ? discoveryTerms.join(' | ') : primaryTermExpr;
   const quoteNeedle = evidence.phrases.find(phrase => phrase.length >= 3);
   const discoveryPhrases = [quoteNeedle || retrievalSurfaceQuery, ...evidence.aliases];
@@ -2159,20 +2353,39 @@ async function searchDistanceCorpus(pool, {
     try {
       try {
         return await pool.query(`
-          SELECT r.source_id, r.question, r.answer, r.metadata, r.content_hash
-          FROM semantic_qa.records r
-          WHERE ${eligibleSource('r')}
-            AND (r.search_vector @@ to_tsquery('simple', $1) OR r.question ILIKE $2 OR r.question ILIKE $4)
-          ORDER BY (
-            CASE
-              WHEN r.question ILIKE $4 THEN 0
-              WHEN r.question ILIKE $3 THEN 1
-              WHEN r.question ILIKE $2 THEN 2
-              ELSE 3
-            END
+          WITH title_hits AS (
+            SELECT r.source_id, r.question, r.answer, r.metadata, r.content_hash,
+                   CASE
+                     WHEN r.question ILIKE $4 THEN 0
+                     WHEN r.question ILIKE $3 THEN 1
+                     ELSE 2
+                   END AS title_tier,
+                   ts_rank_cd(r.search_vector, to_tsquery('simple', $1), 33) AS rank_score
+            FROM semantic_qa.records r
+            WHERE ${eligibleSource('r')}
+              AND (r.question ILIKE $4 OR r.question ILIKE $3 OR r.question ILIKE $2)
+            ORDER BY title_tier ASC, rank_score DESC, r.source_id ASC
+            LIMIT 50
           ),
-          ts_rank_cd(r.search_vector, to_tsquery('simple', $1)) DESC
-          LIMIT 100
+          body_hits AS (
+            SELECT r.source_id, r.question, r.answer, r.metadata, r.content_hash,
+                   3 AS title_tier,
+                   ts_rank_cd(r.search_vector, to_tsquery('simple', $1), 33) AS rank_score
+            FROM semantic_qa.records r
+            WHERE ${eligibleSource('r')}
+              AND r.search_vector @@ to_tsquery('simple', $1)
+            ORDER BY rank_score DESC, r.source_id ASC
+            LIMIT 100
+          ),
+          merged AS (
+            SELECT DISTINCT ON (source_id) source_id, question, answer, metadata, content_hash, title_tier, rank_score
+            FROM (SELECT * FROM title_hits UNION ALL SELECT * FROM body_hits) combined
+            ORDER BY source_id, title_tier ASC, rank_score DESC
+          )
+          SELECT source_id, question, answer, metadata, content_hash
+          FROM merged
+          ORDER BY title_tier ASC, rank_score DESC, source_id ASC
+          LIMIT 120
         `, [tsQueryStr, `%${primaryPrefix}%`, `%${primaryPrefix}%${secondarySubject}%`, `%${titleNgramFilter}%`]);
       } catch {
         return await pool.query(`
@@ -2280,23 +2493,24 @@ async function searchDistanceCorpus(pool, {
           ORDER BY length(u.associated_question), u.source_id, u.unit_index
           LIMIT 60
         ),
-        lexical_matches AS MATERIALIZED (
-          SELECT u.source_id, u.answer_unit_id,
+        lexical_scored AS MATERIALIZED (
+          SELECT u.source_id, u.answer_unit_id, u.unit_index,
                  (position(lower($2) in lower(u.associated_question)) > 0) AS exact_match,
-                 'answer full text'::text AS channel,
-                 row_number() OVER (
-                   ORDER BY ts_rank_cd(u.search_vector, to_tsquery('simple', $1)) DESC,
-                            u.source_id, u.unit_index
-                 ) AS channel_rank,
-                 1.2::double precision AS channel_weight
+                 ts_rank_cd(u.search_vector, to_tsquery('simple', $1), 33) AS rank_score
           FROM semantic_qa.answer_units u
           JOIN semantic_qa.records eligible ON eligible.source_id = u.source_id
           WHERE ${eligibleSource('eligible')}
             AND u.context_complete = true
-            AND u.search_vector @@ to_tsquery('simple', $5)
-          ORDER BY ts_rank_cd(u.search_vector, to_tsquery('simple', $1)) DESC,
-                   u.source_id, u.unit_index
+            AND u.search_vector @@ to_tsquery('simple', $6)
+          ORDER BY rank_score DESC, u.source_id, u.unit_index
           LIMIT 500
+        ),
+        lexical_matches AS MATERIALIZED (
+          SELECT source_id, answer_unit_id, exact_match,
+                 'answer full text'::text AS channel,
+                 row_number() OVER (ORDER BY rank_score DESC, source_id, unit_index) AS channel_rank,
+                 1.2::double precision AS channel_weight
+          FROM lexical_scored
         ),
         fuzzy_matches AS MATERIALIZED (
           SELECT u.source_id, u.answer_unit_id,
@@ -2373,7 +2587,7 @@ async function searchDistanceCorpus(pool, {
         JOIN semantic_qa.answer_units u ON u.answer_unit_id = fused.answer_unit_id
         JOIN semantic_qa.records r ON r.source_id = fused.source_id
         ORDER BY fused.exact_match DESC, fused.rrf_score DESC, r.source_id, fused.answer_unit_id
-      `, [discoveryTsQuery, retrievalSurfaceQuery, `%${retrievalSurfaceQuery}%`, fuzzyQuestionSearch, fuzzyAnchorQuery]);
+      `, [discoveryTsQuery, retrievalSurfaceQuery, `%${retrievalSurfaceQuery}%`, fuzzyQuestionSearch, fuzzyAnchorQuery, tsQueryStr || fuzzyAnchorQuery]);
       return result.rows;
     } catch {
       return [];
@@ -2385,17 +2599,23 @@ async function searchDistanceCorpus(pool, {
   const passageCandidatesPromise = exactNumberedOnly ? Promise.resolve([]) : (async () => {
     const startedAt = performance.now();
     const passagePhrase = quoteNeedle || topTitlePhrase?.text || primarySubject || '';
-    const needsFullTextPassage = focusedTopics.length >= 2 || /\bcompare\b|\bproof\s+that\b/u.test(normQuery);
-    const passageAnchors = focusedTopics.length >= 2 ? focusedTopics : [...subjects]
-      .filter((word) => word && word.length >= 3)
-      .sort((left, right) => (idfMap[right] || 1) - (idfMap[left] || 1))
-      .slice(0, 1);
+    const attestedSubjects = [...subjects]
+      .filter((word) => word && word.length >= 3 && (idfMap[word] ?? 1.2) > 0.40)
+      .sort((left, right) => (idfMap[right] || 1) - (idfMap[left] || 1));
+    const needsFullTextPassage = focusedTopics.length >= 2
+      || /\bcompare\b|\bproof\s+that\b/u.test(normQuery)
+      || attestedSubjects.length >= 2;
+    const passageAnchors = focusedTopics.length >= 2
+      ? focusedTopics
+      : attestedSubjects.slice(0, 4);
     if (!passageAnchors.length && primarySubject) passageAnchors.push(primarySubject);
     const passageAnchorExpressions = passageAnchors.map((anchor) => {
       const variants = getSpiritualVariants(anchor).map(formatTsQueryVariant).slice(0, 14);
       return variants.length > 1 ? `(${variants.join(' | ')})` : anchor;
     });
-    const passageTsQuery = passageAnchorExpressions.join(' & ');
+    const passageTsQuery = focusedTopics.length >= 2
+      ? passageAnchorExpressions.join(' & ')
+      : buildQuorumPairsQuery(passageAnchorExpressions);
     try {
       const result = await queryDistancePassages(pool, `
         WITH exact_passage AS MATERIALIZED (
@@ -2415,7 +2635,7 @@ async function searchDistanceCorpus(pool, {
           SELECT p.source_id, p.answer_unit_id, p.passage_index, p.passage_text,
                  p.start_offset, false AS exact_match, 'full text passage'::text AS channel,
                  row_number() OVER (
-                   ORDER BY ts_rank_cd(p.search_vector, to_tsquery('simple', $1)) DESC,
+                   ORDER BY ts_rank_cd(p.search_vector, to_tsquery('simple', $1), 33) DESC,
                             p.source_id, p.passage_index
                  ) AS channel_rank,
                  1.2::double precision AS channel_weight
@@ -2425,7 +2645,7 @@ async function searchDistanceCorpus(pool, {
             AND ${eligibleSource('eligible')}
             AND p.context_complete = true AND p.story_complete = true
             AND p.search_vector @@ to_tsquery('simple', $1)
-          ORDER BY ts_rank_cd(p.search_vector, to_tsquery('simple', $1)) DESC,
+          ORDER BY ts_rank_cd(p.search_vector, to_tsquery('simple', $1), 33) DESC,
                    p.source_id, p.passage_index
           LIMIT 600
         ),
@@ -2562,7 +2782,15 @@ async function searchDistanceCorpus(pool, {
     if (rightRrf !== leftRrf) return rightRrf - leftRrf;
     return distanceCandidateKey(left).localeCompare(distanceCandidateKey(right));
   });
-  candidates = candidates.slice(0, scoringLimit);
+  const shortlist = candidates.slice(0, scoringLimit);
+  const shortlistKeys = new Set(shortlist.map(distanceCandidateKey));
+  // Guarantee top body-passage matches survive into scoring even when 100+ title-only
+  // candidates dominate the title/discovery/record channels.
+  const topPassageSurvivors = candidates
+    .filter((row) => row.passage_retrieval_rank && !shortlistKeys.has(distanceCandidateKey(row)))
+    .sort((left, right) => left.passage_retrieval_rank - right.passage_retrieval_rank)
+    .slice(0, 35);
+  candidates = shortlist.concat(topPassageSurvivors);
   const incumbentUnits = groundedPassageSearch
     ? new Set(candidates.map(row => row.matched_answer_unit_id).filter(Boolean)) : null;
   if (experimentalSingleUnitTitles) {
@@ -2696,7 +2924,9 @@ async function searchDistanceCorpus(pool, {
     match.snippet = snippetText;
     match.targetPassage = targetPassage;
     match.passageOffset = adjusted;
-    match.highlightedSnippet = highlightSnippet(snippetText, evidence.phrases.length ? query : normQuery, passageTerms);
+    if (includeHighlights) {
+      match.highlightedSnippet = highlightSnippet(snippetText, evidence.phrases.length ? query : normQuery, passageTerms);
+    }
     delete match.answer;
     delete match.answerUnitText;
     delete match.answerUnitStart;

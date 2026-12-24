@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createSyncManager } = require('../src/syncManager');
-const { contentHash, RETRIEVAL_SCHEMA_VERSION } = require('../src/core');
+const { contentHash, EMBEDDINGGEMMA_FORMAT, RETRIEVAL_SCHEMA_VERSION } = require('../src/core');
 
 async function waitForTerminal(manager, id) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
@@ -37,7 +37,7 @@ function makeDb({ existingHashes = new Map(), corpusOverrides = {}, recordsOverr
       getCorpus: async () => ({
         embeddingModel: 'embeddinggemma',
         embeddingDimension: 3,
-        embeddingFormatVersion: 'embeddinggemma-asymmetric-v4',
+        embeddingFormatVersion: EMBEDDINGGEMMA_FORMAT,
         retrievalSchemaVersion: RETRIEVAL_SCHEMA_VERSION,
         embeddingModelDigest: null,
         ...corpusOverrides,
@@ -100,12 +100,12 @@ test('incremental sync embeds answer passages once and commits only after a comp
   assert.equal(state.staged.length, 2);
   assert.equal(state.stagedPassages.length, 2);
   assert.equal(state.stagedUnits.length, 2);
-  assert.equal(state.stagedDiscovery.length, 5);
+  assert.equal(state.stagedDiscovery.length, 4);
   assert.equal(state.stagedAliases.length, 2);
   assert.equal(state.committed, 'incremental');
   assert.equal(state.dropped, false);
   assert.match(embeddedTexts[0], /Answer one/);
-  assert.match(embeddedTexts[0], /Question one/);
+  assert.doesNotMatch(embeddedTexts[0], /Question one/);
 });
 
 test('embedding failure drops staging and never commits', async () => {
@@ -138,7 +138,7 @@ test('transient embedding timeouts are retried as smaller batches', async () => 
   const started = manager.start(config());
   const finished = await waitForTerminal(manager, started.id);
   assert.equal(finished.status, 'completed');
-  assert.equal(calls, 6);
+  assert.equal(calls, 5);
   assert.equal(state.stagedPassages.length, 2);
   assert.equal(state.committed, 'incremental');
   assert.match(finished.logs.join('\n'), /retrying it as 1 \+ 1 passages/);

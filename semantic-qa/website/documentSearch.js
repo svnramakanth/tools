@@ -26,7 +26,7 @@ function documentQuery(question) {
 
 // This channel searches the indexed title, question context and answer together.
 // Phrase matches are evaluated within each field to avoid joining words across fields.
-async function searchWebsiteDocuments(pool, { question, sourceType, languages }) {
+async function searchWebsiteDocuments(pool, { question, sourceType, languages, useEnglishVector = false }) {
   const query = documentQuery(question);
   if (!query) return [];
   if (query.nativeLiteral) {
@@ -48,11 +48,29 @@ async function searchWebsiteDocuments(pool, { question, sourceType, languages })
   }
 
   const { rows } = await pool.query({ text: `
-    WITH terms AS MATERIALIZED (
-      SELECT DISTINCT plainto_tsquery('simple', word) AS value FROM unnest($2::text[]) word
-      WHERE numnode(plainto_tsquery('simple', word)) > 0
+    WITH raw_terms AS MATERIALIZED (
+      SELECT DISTINCT u.term AS word, plainto_tsquery('simple', u.term) AS value,
+        plainto_tsquery('english', u.term) AS en_value,
+        coalesce(sl.document_count, 0) AS doc_count
+      FROM unnest($2::text[]) AS u(term)
+      LEFT JOIN semantic_qa.search_lexemes sl ON sl.word = lower(u.term)
+      WHERE numnode(plainto_tsquery('simple', u.term)) > 0
+    ), terms AS MATERIALIZED (
+      SELECT word, value, en_value,
+        CASE WHEN doc_count > 0 THEN 1.0 / ln(2.0 + doc_count) ELSE 0.35 END AS idf_weight
+      FROM raw_terms
     ), input AS MATERIALIZED (
       SELECT string_agg(value::text, ' | ')::tsquery AS words,
+        coalesce(
+          string_agg(value::text, ' | ') FILTER (WHERE idf_weight >= 0.145),
+          string_agg(value::text, ' | ')
+        )::tsquery AS focused_words,
+        coalesce(
+          string_agg(en_value::text, ' | ') FILTER (WHERE numnode(en_value) > 0 AND idf_weight >= 0.145),
+          string_agg(en_value::text, ' | ') FILTER (WHERE numnode(en_value) > 0),
+          ''
+        )::tsquery AS focused_en_words,
+        sum(idf_weight) AS total_idf,
         btrim(regexp_replace(lower(normalize($1, NFKC)), '[[:punct:][:space:]]+', ' ', 'g')) AS title
       FROM terms
     ), phrases AS MATERIALIZED (
@@ -62,20 +80,27 @@ async function searchWebsiteDocuments(pool, { question, sourceType, languages })
         to_tsvector('simple', r.question) AS title_vector,
         to_tsvector('simple', coalesce(r.metadata->>'question_context', r.metadata->>'source_context', '')) AS question_vector,
         to_tsvector('simple', r.answer) AS answer_vector,
+        ${useEnglishVector ? 'r.search_vector_en AS english_vector,' : ''}
         btrim(regexp_replace(lower(normalize(r.question, NFKC)), '[[:punct:][:space:]]+', ' ', 'g')) = q.title AS exact_title,
-        ts_rank_cd(r.search_vector, q.words, 33) AS density
+        ${useEnglishVector
+          ? "GREATEST(ts_rank_cd(ARRAY[0.65, 0.75, 0.85, 1.0]::real[], r.search_vector, q.focused_words, 33), CASE WHEN q.focused_en_words::text <> '' THEN ts_rank_cd(ARRAY[0.65, 0.75, 0.85, 1.0]::real[], r.search_vector_en, q.focused_en_words, 33) ELSE 0::real END)"
+          : "ts_rank_cd(ARRAY[0.65, 0.75, 0.85, 1.0]::real[], r.search_vector, q.focused_words, 33)"} AS density
       FROM semantic_qa.records r CROSS JOIN input q
-      WHERE r.search_vector @@ q.words AND ${sourceTypePredicate('r', sourceType)}
+      WHERE ${useEnglishVector
+          ? "(r.search_vector @@ q.focused_words OR (q.focused_en_words::text <> '' AND r.search_vector_en @@ q.focused_en_words))"
+          : "r.search_vector @@ q.focused_words"} AND ${sourceTypePredicate('r', sourceType)}
         AND (r.metadata->>'published_on_website')::boolean IS NOT FALSE
         AND (cardinality($4::text[]) = 0 OR lower(r.metadata->>'language') = ANY($4::text[]))
       ORDER BY exact_title DESC, density DESC, r.source_id
-      LIMIT $5 * 4
+      LIMIT $5 * 6
     ), scored AS (
-      SELECT c.*, term_hits.coverage, term_hits.title_matches, term_hits.question_matches,
+      SELECT c.*, term_hits.coverage, term_hits.idf_coverage, term_hits.title_matches, term_hits.question_matches,
         adjacent.title_phrases, adjacent.passage_phrases
       FROM candidates c
+      CROSS JOIN input q
       CROSS JOIN LATERAL (
-        SELECT count(*) FILTER (WHERE c.search_vector @@ t.value)::float8 / count(*) AS coverage,
+        SELECT count(*) FILTER (WHERE c.search_vector @@ t.value${useEnglishVector ? ' OR (numnode(t.en_value) > 0 AND c.english_vector @@ t.en_value)' : ''})::float8 / count(*) AS coverage,
+          coalesce(sum(t.idf_weight) FILTER (WHERE c.search_vector @@ t.value${useEnglishVector ? ' OR (numnode(t.en_value) > 0 AND c.english_vector @@ t.en_value)' : ''}), 0) / greatest(0.001, q.total_idf) AS idf_coverage,
           count(*) FILTER (WHERE c.title_vector @@ t.value)::float8 / count(*) AS title_matches,
           count(*) FILTER (WHERE c.question_vector @@ t.value)::float8 / count(*) AS question_matches
         FROM terms t
@@ -87,10 +112,10 @@ async function searchWebsiteDocuments(pool, { question, sourceType, languages })
       ) adjacent
     )
     SELECT source_id AS "sourceId", exact_title AS "exactTitle",
-      2 * coverage + 1.25 * title_matches + 0.65 * question_matches + density
-        + 0.32 * least(title_phrases, 4) + 0.24 * least(passage_phrases, 4) AS score
+      1.6 * coverage + 1.4 * idf_coverage + 0.90 * title_matches + 0.55 * question_matches + density
+        + 0.30 * least(title_phrases, 4) + 0.32 * least(passage_phrases, 4) AS score
     FROM scored
-    WHERE exact_title OR coverage >= 0.55 AND (title_matches >= 0.35 OR passage_phrases > 0 OR coverage = 1)
+    WHERE exact_title OR (greatest(coverage, idf_coverage) >= 0.45 AND (title_matches >= 0.30 OR passage_phrases > 0 OR coverage >= 0.65))
     ORDER BY exact_title DESC, score DESC, source_id LIMIT $5
   `, values: [question, query.terms, query.phrases, languages, 35], query_timeout: 2500 });
   return rows.map(row => ({ ...row, documentLexical: true }));

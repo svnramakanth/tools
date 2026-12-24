@@ -7,7 +7,7 @@ const {
   RETRIEVAL_SCHEMA_VERSION,
 } = require('./core');
 const { embedTexts, testOllama } = require('./ollama');
-const { buildAnswerPassages, buildDiscoveryTexts, parseRecordAnswerUnits } = require('./corpusStructure');
+const { buildAnswerPassages, buildDiscoveryTexts, cleanDiscoveryEmbeddingText, parseRecordAnswerUnits } = require('./corpusStructure');
 const { clearIdfCache } = require('./distanceSearch');
 const { availableCheckpoint, embedFromCheckpoint } = require('./embeddingCheckpoint');
 
@@ -215,10 +215,13 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
         return await embedJobBatch(job, config, indexClient, {
           baseUrl: config.ollamaBaseUrl,
           model: config.model,
-          texts: batch.map((item) => buildPassageEmbeddingText(item.text, {
-            model: config.model,
-            formatVersion: config.embeddingFormatVersion,
-          })),
+          texts: batch.map((item) => buildPassageEmbeddingText(
+            item.kind === 'title' ? item.text : cleanDiscoveryEmbeddingText(item.text),
+            {
+              model: config.model,
+              formatVersion: config.embeddingFormatVersion,
+            },
+          )),
           timeoutMs: 300000,
         });
       } catch (error) {

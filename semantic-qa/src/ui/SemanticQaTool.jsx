@@ -13,6 +13,15 @@ const STANDALONE_RUNTIME = {
   storagePrefix: 'semantic-qa.standalone',
 };
 
+const LANGUAGE_OPTIONS = [
+  ['ENG', 'English (default)'],
+  ['all', 'All languages'],
+  ['TEL', 'Telugu'],
+  ['MAM', 'Malayalam'],
+  ['SAN', 'Sanskrit'],
+  ['HIN', 'Hindi'],
+];
+
 function sourceOptions(runtime) {
   if (runtime.websiteSnapshot) return Object.entries({ ...sourceTypes, discourse: 'Discourses and migrated discourses' });
   return Object.entries(sourceTypes).filter(([type]) => ['all', 'discourse', 'qa'].includes(type));
@@ -523,10 +532,54 @@ function highlightQueryTerms(text, query) {
   }).join('');
 }
 
+function centerPassageExcerpt(text, query, maxChars = 460) {
+  const source = String(text || '').trim();
+  if (!source || source.length <= maxChars) return source;
+  const queryTerms = new Set(
+    String(query || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+      .match(/[a-z0-9]{3,}/g) || [],
+  );
+  if (!queryTerms.size) return `${source.slice(0, maxChars)}…`;
+  const sentences = source.split(/(?<=[.!?])\s+/u).filter(Boolean);
+  if (sentences.length <= 1) return `${source.slice(0, maxChars)}…`;
+  const scoreSentence = (s) => {
+    const words = s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().match(/[a-z0-9]{3,}/g) || [];
+    const matched = new Set();
+    for (const w of words) {
+      if (queryTerms.has(w) || queryTerms.has(w.replace(/s$/, '')) || [...queryTerms].some((q) => q.replace(/s$/, '') === w.replace(/s$/, ''))) {
+        matched.add(w.replace(/s$/, ''));
+      }
+    }
+    return matched.size;
+  };
+  let bestStart = 0;
+  let bestEnd = 0;
+  let bestHits = -1;
+  for (let i = 0; i < sentences.length; i++) {
+    let combined = '';
+    for (let j = i; j < Math.min(sentences.length, i + 3); j++) {
+      combined = combined ? `${combined} ${sentences[j]}` : sentences[j];
+      if (combined.length > maxChars && j > i) break;
+      const hits = scoreSentence(combined);
+      if (hits > bestHits) {
+        bestHits = hits;
+        bestStart = i;
+        bestEnd = j;
+      }
+    }
+  }
+  if (bestHits <= 0) return `${source.slice(0, maxChars)}…`;
+  const excerpt = sentences.slice(bestStart, bestEnd + 1).join(' ');
+  const prefix = bestStart > 0 ? '… ' : '';
+  const suffix = bestEnd < sentences.length - 1 ? ' …' : '';
+  return `${prefix}${excerpt}${suffix}`;
+}
+
 function SemanticDiscourseCard({ match, originalIdx, query, onOpenDocument, hasAcceptedMatch }) {
   const [showFullAnswer, setShowFullAnswer] = useState(false);
   const bestPassage = match.matchedPassages?.[0];
-  const passageText = bestPassage?.text || match.snippet || (match.answer ? (match.answer.length > 380 ? match.answer.slice(0, 380) + '…' : match.answer) : '');
+  const rawPassageText = bestPassage?.text || match.snippet || (match.answer ? (match.answer.length > 380 ? match.answer.slice(0, 380) + '…' : match.answer) : '');
+  const passageText = centerPassageExcerpt(rawPassageText, query);
   const title = match.title || match.question || match.sourceId;
   const sourceLabel = [sourceTypes[match.sourceType], match.formattedDate || match.date].filter(Boolean).join(' · ');
   const relevanceScore = match.relevanceScore != null ? Number(match.relevanceScore).toFixed(3) : null;
@@ -716,11 +769,14 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate, location, mo
   const isSemantic = mode === 'semantic';
   const requestedSource = location.searchParams.get('type');
   const selectedSource = sourceOptions(runtime).some(([type]) => type === requestedSource) ? requestedSource : 'all';
+  const requestedLang = location.searchParams.get('lang');
+  const selectedLanguage = LANGUAGE_OPTIONS.some(([code]) => code === requestedLang) ? requestedLang : 'ENG';
   const requestedAnswer = location.searchParams.get('answer') || 'standard';
   const summaryMode = requestedAnswer === 'off' || (requestedAnswer === 'deep' && runtime.deepSearchEnabled !== false)
     ? requestedAnswer : 'standard';
   const searchPath = ['search', mode];
   const searchParams = { q: submittedQuestion, type: selectedSource === 'all' ? '' : selectedSource,
+    lang: selectedLanguage === 'ENG' ? '' : selectedLanguage,
     answer: isSemantic && summaryMode !== 'standard' ? summaryMode : '', job: isSemantic ? deepJobId : '' };
   const searchUrl = toolUrl(runtime.homePath, searchPath, searchParams);
   const setViewerRequest = (request) => navigateTo(sourceReaderUrl(runtime, searchPath, searchParams, request), { state: { sourceReader: request } });
@@ -747,7 +803,7 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate, location, mo
   };
 
   // 1. Semantic Search Execution (1024-d Vectors + HNSW + Ollama / Deep AI)
-  const runSemanticSearch = async (queryText, sourceType) => {
+  const runSemanticSearch = async (queryText, sourceType, languageCode = selectedLanguage) => {
     const text = String(queryText || '').trim();
     if (!text) return;
     const requestId = ++activeSearch.current;
@@ -768,6 +824,7 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate, location, mo
           topK: settings.topK,
           threshold: settings.threshold,
           sourceType,
+          languages: languageCode === 'ENG' ? [] : (languageCode === 'all' ? ['all'] : [languageCode]),
           summary: {
             enabled: summaryMode === 'standard',
             mode: summaryMode,
@@ -807,8 +864,8 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate, location, mo
     } catch (cancelError) { setError(cancelError.message); }
   };
 
-  // 2. Distance Search Execution (Lexical proximity + GIN indices + Exact phrases)
-  const runDistanceSearch = async (queryText, sourceType) => {
+  // 2. Distance Search Execution (ParadeDB BM25 + Phrase + Hybrid)
+  const runDistanceSearch = async (queryText, sourceType, languageCode = selectedLanguage) => {
     const text = String(queryText || '').trim();
     if (!text) return;
     const requestId = ++activeSearch.current;
@@ -826,6 +883,7 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate, location, mo
           searchMode: 'distance',
           topK: 35,
           sourceType,
+          languages: languageCode === 'ENG' ? [] : (languageCode === 'all' ? ['all'] : [languageCode]),
         },
         timeoutMs: 60000,
       });
@@ -839,28 +897,31 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate, location, mo
     }
   };
 
-  const updateSearch = (text, sourceType = selectedSource, answer = summaryMode) => {
+  const updateSearch = (text, sourceType = selectedSource, answer = summaryMode, languageCode = selectedLanguage) => {
     navigateTo(toolUrl(runtime.homePath, searchPath, {
-      q: text, type: sourceType === 'all' ? '' : sourceType, answer: isSemantic && answer !== 'standard' ? answer : '',
+      q: text,
+      type: sourceType === 'all' ? '' : sourceType,
+      lang: languageCode === 'ENG' ? '' : languageCode,
+      answer: isSemantic && answer !== 'standard' ? answer : '',
     }));
   };
 
-  const submitSearch = (queryText = question, sourceType = selectedSource) => {
+  const submitSearch = (queryText = question, sourceType = selectedSource, languageCode = selectedLanguage) => {
     const text = queryText.trim();
-    if (!text) { updateSearch('', sourceType); return; }
-    updateSearch(text, sourceType);
+    if (!text) { updateSearch('', sourceType, summaryMode, languageCode); return; }
+    updateSearch(text, sourceType, summaryMode, languageCode);
     if (isSemantic && summaryMode === 'deep') {
-      startedSearch.current = JSON.stringify([mode, text, sourceType, summaryMode, '']);
-      void runSemanticSearch(text, sourceType);
-    } else if (text === submittedQuestion && sourceType === selectedSource) {
-      if (isSemantic) void runSemanticSearch(text, sourceType);
-      else void runDistanceSearch(text, sourceType);
+      startedSearch.current = JSON.stringify([mode, text, sourceType, languageCode, summaryMode, '']);
+      void runSemanticSearch(text, sourceType, languageCode);
+    } else if (text === submittedQuestion && sourceType === selectedSource && languageCode === selectedLanguage) {
+      if (isSemantic) void runSemanticSearch(text, sourceType, languageCode);
+      else void runDistanceSearch(text, sourceType, languageCode);
     }
   };
 
   useEffect(() => {
     if (!readyForSearch || viewerRequest) return;
-    const key = JSON.stringify([mode, submittedQuestion, selectedSource, summaryMode, deepJobId]);
+    const key = JSON.stringify([mode, submittedQuestion, selectedSource, selectedLanguage, summaryMode, deepJobId]);
     if (startedSearch.current === key) return;
     startedSearch.current = key;
     if (submittedQuestion) setQuestion(submittedQuestion);
@@ -880,8 +941,8 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate, location, mo
         })
         .catch((reason) => { if (mounted.current && requestId === activeSearch.current) setError(reason.message); });
     } else if (submittedQuestion && !(isSemantic && summaryMode === 'deep')) {
-      if (isSemantic) void runSemanticSearch(submittedQuestion, selectedSource);
-      else void runDistanceSearch(submittedQuestion, selectedSource);
+      if (isSemantic) void runSemanticSearch(submittedQuestion, selectedSource, selectedLanguage);
+      else void runDistanceSearch(submittedQuestion, selectedSource, selectedLanguage);
     } else {
       activeSearch.current++;
       deepEvents.current?.close();
@@ -890,7 +951,7 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate, location, mo
       setError('');
       setBusy(false);
     }
-  }, [readyForSearch, mode, submittedQuestion, selectedSource, summaryMode, deepJobId, viewerRequest]);
+  }, [readyForSearch, mode, submittedQuestion, selectedSource, selectedLanguage, summaryMode, deepJobId, viewerRequest]);
 
   if (!readyForSearch) {
     return <div className="card qa-empty-state"><h3>Index database credentials are required</h3>
@@ -1062,6 +1123,16 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate, location, mo
                   onChange={(event) => updateSearch(submittedQuestion, event.target.value)}
                 >
                   {sourceOptions(runtime).map(([type, label]) => <option key={type} value={type}>{label}</option>)}
+                </select>
+              </label>
+              <label className="field qa-summary-select">
+                <span className="field-label">Language</span>
+                <select
+                  value={selectedLanguage}
+                  disabled={busy}
+                  onChange={(event) => updateSearch(submittedQuestion, selectedSource, summaryMode, event.target.value)}
+                >
+                  {LANGUAGE_OPTIONS.map(([code, label]) => <option key={code} value={code}>{label}</option>)}
                 </select>
               </label>
               {summaryMode === 'deep' ? (
@@ -1260,6 +1331,16 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate, location, mo
                   onChange={(event) => updateSearch(submittedQuestion, event.target.value)}
                 >
                   {sourceOptions(runtime).map(([type, label]) => <option key={type} value={type}>{label}</option>)}
+                </select>
+              </label>
+              <label className="field qa-summary-select" style={{ flexDirection: 'row', alignItems: 'center', gap: 8, margin: 0 }}>
+                <span className="field-label" style={{ margin: 0 }}>Language:</span>
+                <select
+                  value={selectedLanguage}
+                  disabled={busy}
+                  onChange={(event) => updateSearch(submittedQuestion, selectedSource, summaryMode, event.target.value)}
+                >
+                  {LANGUAGE_OPTIONS.map(([code, label]) => <option key={code} value={code}>{label}</option>)}
                 </select>
               </label>
               <span className="badge">Lexical Proximity &amp; Title Tiers</span>
@@ -1710,8 +1791,11 @@ function IndexScreen({ runtime, settings, runId }) {
         // Remaining discourses average ~8.5 passages/doc
         const estimatedRemainingPassages = remainingRecords * 8.5;
         const finalizing = runtime.websiteSnapshot && (job.logs || []).some((line) => line.includes('Committing rebuilt index'));
+        const fallbackEtaSec = remainingRecords > 0 && processedRecords > 0 && elapsedSec > 10
+          ? Math.round((remainingRecords * elapsedSec) / processedRecords)
+          : (remainingRecords > 0 && passageRate > 0 ? Math.round(estimatedRemainingPassages / passageRate) : null);
         const snapshotEtaSec = runtime.websiteSnapshot && !finalizing
-          ? estimateSnapshotEmbeddingSeconds(job, snapshotWorkload, jobSample)
+          ? (estimateSnapshotEmbeddingSeconds(job, snapshotWorkload, jobSample) ?? fallbackEtaSec)
           : null;
         const etaSec = !runtime.websiteSnapshot && remainingRecords > 0 && passageRate > 0
           ? Math.round(estimatedRemainingPassages / passageRate)
