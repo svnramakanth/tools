@@ -75,10 +75,14 @@ test('fuseParadeChannels lifts sharp passage BM25 outliers while preserving sema
     ],
   };
 
-  const { fused, lexSharpness } = fuseParadeChannels(channels, { mode: 'semantic', useVector: true });
+  const { fused: semFused, lexSharpness } = fuseParadeChannels(channels, { mode: 'semantic', useVector: true });
   assert.ok(lexSharpness > 0.3, `expected high lexical sharpness, got ${lexSharpness}`);
-  assert.equal(fused[0].sourceId, 'doc-passage-winner');
-  assert.equal(fused[0].passageIndex, 2);
+  // Semantic mode is meaning-first: doc-title leads on both passage (0.66) and discovery (0.70) vectors,
+  // while Distance mode lifts the sharp BM25 passage outlier (doc-passage-winner).
+  assert.equal(semFused[0].sourceId, 'doc-title');
+  const { fused: distFused } = fuseParadeChannels(channels, { mode: 'distance', useVector: true });
+  assert.equal(distFused[0].sourceId, 'doc-passage-winner');
+  assert.equal(distFused[0].passageIndex, 2);
 
   // Pure BM25 mode without vectors works cleanly
   const bm25Only = fuseParadeChannels(channels, { mode: 'distance', useVector: false });

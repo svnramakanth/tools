@@ -212,7 +212,9 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
     if (paradeAvailable) {
       const chapter = mode === 'distance' && ['all', 'series'].includes(type) && sort === 'relevance'
         ? parseChapterReference(question) : null;
-      const shouldEmbed = mode === 'semantic' || (sort === 'relevance' && canUseVectorDistance(question));
+      // Distance Search uses pure fast ParadeDB Tantivy BM25 (zero CPU embedding latency: ~50-150ms!).
+      // Semantic Search uses bge-m3 dense vectors (meaning-first) + ParadeDB BM25 tie-breaker.
+      const shouldEmbed = mode === 'semantic';
       const embedText = shouldEmbed
         ? buildQueryEmbeddingText(question, { model, formatVersion: status.corpus.embeddingFormatVersion })
         : '';
@@ -257,7 +259,7 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
         }) : [],
       ]);
       const resolvedVector = vectorPromise ? await vectorPromise.catch(() => null) : null;
-      const references = (!paradeRes.strongMatch || paradeRes.matches.length < limit)
+      const references = (!paradeRes.strongMatch && paradeRes.matches.length < 20)
         ? await db.searchReferenceIndex(reader, question, mode === 'semantic' ? resolvedVector : null, limit, scope)
         : [];
       response = paradeRes;

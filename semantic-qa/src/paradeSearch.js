@@ -358,6 +358,7 @@ function fuseParadeChannels(channels, {
   queryTermCount = 5,
   foldedQuery = '',
   recordTitles = null,
+  recordLengths = null,
 } = {}) {
   const zT = zNormalize(channels.title, 'sc');
   const zB = zNormalize(channels.body, 'sc');
@@ -385,20 +386,25 @@ function fuseParadeChannels(channels, {
   const semDominant = useVector && maxVecSim >= 0.76 && (maxVecSim - secondVecSim >= 0.04) && !topPassHasVec;
   const lexSharpness = semDominant ? rawLexSharpness * 0.25 : rawLexSharpness;
 
-  // Query-length field balance (textbook IR): short 2-4 word queries often target titles;
-  // longer 6+ word queries describe answer passages in the body.
+  // Query-length field balance (textbook IR): short 2-3 content-word queries strongly target titles
+  // (especially in pure BM25 Distance mode); longer 6+ word queries describe answer passages in the body.
   const isLongQuery = queryTermCount >= 6;
+  const isVeryShortQuery = queryTermCount <= 3;
   const isShortQuery = queryTermCount <= 4;
-  const titleMult = isShortQuery ? 1.08 : (isLongQuery ? 0.90 : 0.95);
-  const passMult = isLongQuery ? 1.14 : 1.00;
-  const bodyMult = isLongQuery ? 1.05 : 0.92;
+  const titleMult = !useVector && isVeryShortQuery ? 1.35 : (isShortQuery ? 1.12 : (isLongQuery ? 0.90 : 0.95));
+  const passMult = !useVector && isVeryShortQuery ? 0.80 : (isLongQuery ? 1.14 : 1.00);
+  const bodyMult = !useVector && isVeryShortQuery ? 0.78 : (isLongQuery ? 1.05 : 0.92);
   const discVecMult = isShortQuery ? 1.04 : (isLongQuery ? 0.86 : 0.96);
 
   const isDistance = mode === 'distance';
-  const baseLex = isDistance ? 0.62 : 0.54;
-  const baseSem = isDistance ? 0.66 : 0.72;
-  const wLex = baseLex + (lexSharpness * 0.58);
-  const wSem = Math.max(0.38, baseSem - (lexSharpness * 0.26)) + (semDominant ? 0.18 : 0);
+  // Distinct, purpose-built weighting:
+  // - Distance mode runs pure fast BM25 (or balanced lexical-first if vectors supplied).
+  // - Semantic mode is genuinely meaning-first (bge-m3 answer passages lead; BM25 only breaks ties
+  //   or steps in when BM25 has a sharp statistical outlier).
+  const baseLex = isDistance ? 0.65 : 0.30;
+  const baseSem = isDistance ? 0.60 : 0.88;
+  const wLex = baseLex + (lexSharpness * (isDistance ? 0.55 : 1.10));
+  const wSem = Math.max(0.40, baseSem - (lexSharpness * 0.34)) + (semDominant ? 0.20 : 0);
 
   const normQ = foldedQuery.replace(/[^a-z0-9\u0900-\u097f\u0b80-\u0bff\u0c00-\u0c7f\u0d00-\u0d7f]+/gu, ' ').trim();
   const allIds = new Set([...zT.keys(), ...zB.keys(), ...zP.keys(), ...zPV.keys(), ...zDV.keys()]);
@@ -433,11 +439,18 @@ function fuseParadeChannels(channels, {
       }
     }
 
+    // Clean substance scaling: prevent tiny 1-line stubs (e.g. phone numbers) or short notices
+    // from outranking full discourses/biographies on broad queries, while still allowing exact title matches.
+    const ansLen = recordLengths ? (recordLengths.get(id) || 0) : 0;
+    const substanceMult = (recordLengths && titleContainBonus === 0)
+      ? (ansLen < 120 ? 0.72 : (ansLen < 420 ? 0.88 : (ansLen >= 2500 ? 1.05 : 1.0)))
+      : 1.0;
+
     if (!useVector) {
       if (lexDisMax > 0 || titleContainBonus > 0) {
         fused.push({
           sourceId: id,
-          fusedScore: lexDisMax + titleContainBonus,
+          fusedScore: (lexDisMax * substanceMult) + titleContainBonus,
           lexDisMax,
           semDisMax: 0,
           passageIndex: p?.row?.passage_index ?? null,
@@ -455,15 +468,15 @@ function fuseParadeChannels(channels, {
     // so superficially similar questions with unrelated answers (e.g. "Where can I meet X?" -> phone number)
     // cannot outrank documents whose actual answer directly addresses the query.
     const pvRaw = pv?.raw || 0;
-    const pvCal = pv && pvRaw > 0.48 ? (((pvRaw - 0.48) / 0.35) * 1.85) + (pv.z * 0.65) : 0;
-    const answerSupportFactor = (pv && pvRaw < 0.60) ? 0.72 : 1.0;
-    const dvCal = dv && dv.raw > 0.48 ? ((((dv.raw - 0.48) / 0.35) * 1.60) + (dv.z * 0.52)) * discVecMult * answerSupportFactor : 0;
-    const semDisMax = Math.max(pvCal, dvCal) + (0.35 * Math.min(pvCal, dvCal));
+    const pvCal = pv && pvRaw > 0.48 ? (((pvRaw - 0.48) / 0.35) * 1.95) + (pv.z * 0.68) : 0;
+    const answerSupportFactor = (pv && pvRaw < 0.60) ? 0.68 : 1.0;
+    const dvCal = dv && dv.raw > 0.48 ? ((((dv.raw - 0.48) / 0.35) * 1.55) + (dv.z * 0.50)) * discVecMult * answerSupportFactor : 0;
+    const semDisMax = Math.max(pvCal, dvCal) + (0.36 * Math.min(pvCal, dvCal));
 
-    // In semantic mode, lightly penalize pure ungrounded lexical hits (not in top-180 vectors) when strong vectors exist
-    const ungroundedPenalty = (!isDistance && maxVecSim >= 0.68 && !pv && !dv && titleContainBonus === 0) ? 0.68 : 1.0;
+    // In semantic mode, penalize pure ungrounded lexical hits (not in top-K vectors) when strong vectors exist
+    const ungroundedPenalty = (!isDistance && maxVecSim >= 0.64 && !pv && !dv && titleContainBonus === 0) ? 0.55 : 1.0;
 
-    const samePassage = (p && pv && p.row.passage_index === pv.row.passage_index && pvRaw >= 0.62) ? 0.35 : 0;
+    const samePassage = (p && pv && p.row.passage_index === pv.row.passage_index && pvRaw >= 0.62) ? 0.30 : 0;
     const rrfLex = Math.max(
       t ? 1 / (25 + t.rank) : 0,
       b ? 1 / (25 + b.rank) : 0,
@@ -474,12 +487,12 @@ function fuseParadeChannels(channels, {
       dv ? 1 / (25 + dv.rank) : 0,
     );
 
-    const fusedScore = ((wLex * lexDisMax) * ungroundedPenalty)
+    const baseFused = ((wLex * lexDisMax) * ungroundedPenalty)
       + (wSem * semDisMax)
-      + ((isDistance ? 16 : 14) * rrfLex * ungroundedPenalty)
-      + ((isDistance ? 14 : 18) * rrfSem)
-      + samePassage
-      + titleContainBonus;
+      + ((isDistance ? 16 : (8 + (lexSharpness * 16))) * rrfLex * ungroundedPenalty)
+      + ((isDistance ? 14 : 22) * rrfSem)
+      + samePassage;
+    const fusedScore = (baseFused * substanceMult) + titleContainBonus;
 
     // Pick best passage index: prefer passage BM25 when lexical leads sharply or same passage agrees,
     // otherwise prefer highest-similarity bge-m3 answer passage.
@@ -551,7 +564,14 @@ async function searchParadeHybrid(pool, {
     }
   }
   const synText = [...new Set(synToks)].slice(0, 5).join(' ');
-  const allowVector = !(mode === 'distance' && hasQuoted) && Boolean(vector?.length || vectorPromise);
+  const allowVector = mode === 'semantic' && Boolean(vector?.length || vectorPromise);
+
+  // Preserve short interrogative phrases ("who is swami", "what is karma") on the non-stopworded exact title field
+  // so definitional/biographical questions don't lose their question intent when stopwords are stripped.
+  const interrogativeExactPhrase = (!hasQuoted && rawToks.length >= 3 && rawToks.length <= 6
+    && /^(who|what|why|how)$/u.test(rawToks[0]) && /^(is|are|was|does|do)$/u.test(rawToks[1]))
+    ? `${rawToks[0]} ${rawToks[1]} ${rawToks[rawToks.length - 1]}`
+    : '';
 
   const buildChannelSql = (fields, chanLimit, isPassage = false) => {
     const params = [qText || quoted[0], chanLimit];
@@ -587,6 +607,11 @@ async function searchParadeHybrid(pool, {
         const p = `$${params.length}`;
         for (const [col, w] of fields.syn) clauses.push(`${col} ||| ${p}::pdb.boost(${w})`);
       }
+      if (interrogativeExactPhrase && fields.exactQuestion?.length) {
+        params.push(interrogativeExactPhrase);
+        const p = `$${params.length}`;
+        for (const [col, w] of fields.exactQuestion) clauses.push(`${col} ### ${p}::pdb.slop(2)::pdb.boost(${w})`);
+      }
     }
     const filterSql = isPassage
       ? 'TRUE'
@@ -607,6 +632,7 @@ async function searchParadeHybrid(pool, {
     phrase: [['r.question', 2.2], ['r.parent_title', 1.4], ['r.question_context', 1.0]],
     fuzzy: [['r.question', 1.5], ['r.parent_title', 1.1]],
     syn: [['r.question', 0.55]],
+    exactQuestion: [["r.question::pdb.alias('question_exact')", 2.6], ["r.parent_title::pdb.alias('parent_title_exact')", 1.8]],
   }, Math.max(100, limit * 2), false);
 
   const bodyQ = buildChannelSql({
@@ -816,13 +842,18 @@ async function searchParadeHybrid(pool, {
   };
 
   const recordTitles = new Map();
-  for (const [id, rec] of recordMap) recordTitles.set(id, rec.question || '');
+  const recordLengths = new Map();
+  for (const [id, rec] of recordMap) {
+    recordTitles.set(id, rec.question || '');
+    recordLengths.set(id, (rec.answer || '').length);
+  }
   const { fused, lexSharpness } = fuseParadeChannels(channels, {
     mode,
     useVector,
     queryTermCount: qToks.length,
     foldedQuery: foldText(question),
     recordTitles,
+    recordLengths,
   });
   const topFused = fused.slice(0, Math.max(limit, 50));
   if (!topFused.length) {
