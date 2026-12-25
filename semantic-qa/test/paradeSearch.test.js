@@ -5,6 +5,10 @@ const assert = require('node:assert/strict');
 const {
   foldText,
   tokenizeQuery,
+  lightStem,
+  indicSkeleton,
+  normalizeNumberPhrases,
+  buildSmartShingles,
   buildContentBigrams,
   zNormalize,
   hasParadeSearch,
@@ -14,6 +18,12 @@ const {
   resolveQueryEmbeddingCached,
   searchParadeHybrid,
 } = require('../src/paradeSearch');
+const {
+  BertWordPieceTokenizer,
+  hasIndicScript,
+  sigmoidScaled,
+  loadCrossEncoderReranker,
+} = require('../src/crossEncoderReranker');
 
 test('foldText folds IAST diacritics and strips English possessives', () => {
   assert.equal(foldText("Śrī Datta Swāmī's Ātmā"), 'sri datta swami atma');
@@ -277,4 +287,42 @@ test('resolveEffectiveLanguages defaults to ENG and honors explicit overrides an
   assert.deepEqual(resolveEffectiveLanguages([], { query: 'సాధన అనగా నేమి?' }), ['TEL']);
   assert.deepEqual(resolveEffectiveLanguages([], { query: 'സ്വാമി ആരാണു്?' }), ['MAM']);
   assert.deepEqual(resolveEffectiveLanguages(['ENG'], { query: 'సాధన అనగా నేమి?' }), ['ENG']);
+});
+
+test('linguistic helpers normalize Indic transliterations, number words, ZWNJ, and English stems without hardcoding', () => {
+  assert.equal(foldText('శ్రీకూర్మావతారాష్టకమ్\u200C'), 'శ్రీకూర్మావతారాష్టకమ్');
+  assert.equal(indicSkeleton('maayaa'), indicSkeleton('maya'));
+  assert.equal(indicSkeleton('moola'), indicSkeleton('mula'));
+  assert.equal(indicSkeleton('bhasmaasura'), indicSkeleton('bhasmasura'));
+  assert.equal(lightStem('rigidity'), lightStem('rigid'));
+  assert.equal(lightStem('differences'), lightStem('difference'));
+  assert.deepEqual(normalizeNumberPhrases('twenty-four gurus of Dattatreya'), ['24']);
+  const { bigrams, trigrams } = buildSmartShingles(['why', 'did', 'lord', 'datta', 'teach', 'two', 'in', 'one', 'system']);
+  assert.ok(!bigrams.includes('why did'));
+  assert.ok(trigrams.includes('two in one'));
+});
+
+test('crossEncoderReranker scores relevant spiritual passages far above off-topic adversarial passages', async () => {
+  assert.equal(hasIndicScript('సాధన అనగా నేమి?'), true);
+  assert.equal(hasIndicScript('Who is Datta Swami?'), false);
+  assert.ok(sigmoidScaled(6, 3) > 0.85);
+  assert.ok(sigmoidScaled(-6, 3) < 0.15);
+
+  const tok = new BertWordPieceTokenizer({ '[PAD]': 0, '[UNK]': 100, '[CLS]': 101, '[SEP]': 102, god: 200, '##s': 201, love: 202 });
+  const encoded = tok.encodePair('Gods', 'love', 16);
+  assert.deepEqual(encoded.inputIds, [101, 200, 201, 102, 202, 102]);
+  assert.deepEqual(encoded.tokenTypeIds, [0, 0, 0, 0, 1, 1]);
+
+  const rr = await loadCrossEncoderReranker();
+  if (rr) {
+    const [pos, neg] = await rr.scorePairs(
+      'Who is Datta Swami?',
+      [
+        'About Shri Datta Swami in Detail\nHis Holiness Shri Datta Swami is a complete incarnation of the Lord.',
+        'How to tune an electric guitar string to standard pitch.',
+      ],
+    );
+    assert.ok(pos > 3.0, `expected high positive logit, got ${pos}`);
+    assert.ok(neg < -3.0, `expected strongly negative logit, got ${neg}`);
+  }
 });

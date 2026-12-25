@@ -23,6 +23,7 @@
   },
   "dependencies": {
     "express": "^5.2.1",
+    "onnxruntime-node": "^1.31.1",
     "pg": "^8.16.3",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",

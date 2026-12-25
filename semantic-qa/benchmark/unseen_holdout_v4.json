@@ -1,0 +1,649 @@
+{
+  "version": "unseen-holdout-v4",
+  "description": "65 unseen real-user queries sampled from discourses, Q&As, miracles, series, Telugu, and Malayalam + 20 hard adversarial out-of-corpus controls (zero overlap with comparison.json).",
+  "cases": [
+    {
+      "id": "h-b1",
+      "category": "discourse-paraphrase",
+      "query": "why do contradictions in scriptures always come from different contexts or references",
+      "expectedSourceIds": [
+        "blog:571e5a28-edc8-422f-81a4-17b07c3c9e09"
+      ]
+    },
+    {
+      "id": "h-b2",
+      "category": "discourse-paraphrase",
+      "query": "does God value purity of selfless devotion more than intensity",
+      "expectedSourceIds": [
+        "blog:f5aee569-778d-4410-b713-4c6d1cc3baaa"
+      ]
+    },
+    {
+      "id": "h-b3",
+      "category": "discourse-paraphrase",
+      "query": "can evil eye or black magic harm a soul due to jealousy",
+      "expectedSourceIds": [
+        "blog:88674139-f5bd-439e-bc06-5525802aa595"
+      ]
+    },
+    {
+      "id": "h-b4",
+      "category": "discourse-paraphrase",
+      "query": "Bhasmasura boon threatening God and destroying himself",
+      "expectedSourceIds": [
+        "blog:dddc38ed-1f50-4085-87bd-37be8da7faef"
+      ]
+    },
+    {
+      "id": "h-b5",
+      "category": "discourse-paraphrase",
+      "query": "does God decrease in quantity after creating the entire universe",
+      "expectedSourceIds": [
+        "blog:63043da6-433d-4aad-97ad-0c65f5c96342"
+      ]
+    },
+    {
+      "id": "h-b6",
+      "category": "discourse-paraphrase",
+      "query": "poisonous sodium and chlorine combining into non-poisonous salt analogy",
+      "expectedSourceIds": [
+        "blog:ddf727b7-6b7c-4ad2-b464-f4ceebb207fd"
+      ]
+    },
+    {
+      "id": "h-b7",
+      "category": "discourse-paraphrase",
+      "query": "do we need to ask omniscient God for anything when praying",
+      "expectedSourceIds": [
+        "blog:765ef97b-c741-4c27-a526-e164e02a1588"
+      ]
+    },
+    {
+      "id": "h-b8",
+      "category": "discourse-paraphrase",
+      "query": "blind men touching elephant leg like pillar stomach like wall tail like rope religions",
+      "expectedSourceIds": [
+        "blog:9de194b6-4b3e-4495-8a52-3f5c73d20b2a"
+      ]
+    },
+    {
+      "id": "h-b9",
+      "category": "discourse-sanskrit",
+      "query": "Dattashtakam guroranghri padme tatah kim",
+      "expectedSourceIds": [
+        "blog:8a7c07c6-8b9d-4a11-8a23-fe70c26a3f25"
+      ]
+    },
+    {
+      "id": "h-b10",
+      "category": "discourse-paraphrase",
+      "query": "chemistry professor generating miraculous scents argument about Venkateshwara statue",
+      "expectedSourceIds": [
+        "blog:c3e3971f-7162-475a-bb49-23ce024e9ac5"
+      ]
+    },
+    {
+      "id": "h-b11",
+      "category": "discourse-paraphrase",
+      "query": "director topmost position in institution based on knowledge and perfect analysis",
+      "expectedSourceIds": [
+        "blog:2903ff47-8385-4700-b189-1973d349d401"
+      ]
+    },
+    {
+      "id": "h-b12",
+      "category": "discourse-paraphrase",
+      "query": "why theoretical devotion and discussion without practical action and sacrifice fail",
+      "expectedSourceIds": [
+        "blog:31d8f81e-d3ad-4a6c-8b2d-4809e417b575"
+      ]
+    },
+    {
+      "id": "h-b13",
+      "category": "discourse-paraphrase",
+      "query": "why does it take many births of effort to recognize God in human form",
+      "expectedSourceIds": [
+        "blog:b1f7c17b-bc87-457b-9780-ddd6acf886bd"
+      ]
+    },
+    {
+      "id": "h-b14",
+      "category": "discourse-paraphrase",
+      "query": "priests exploiting fear of poor people through expensive rituals in different religions",
+      "expectedSourceIds": [
+        "blog:127019fe-08f9-4e7c-abdb-8ac95bd071f1"
+      ]
+    },
+    {
+      "id": "h-b15",
+      "category": "discourse-paraphrase",
+      "query": "solidified thoughts across millions of births are like hard diamonds in sadhana",
+      "expectedSourceIds": [
+        "blog:6c979def-8f10-4d67-94c7-18e736e3732e"
+      ]
+    },
+    {
+      "id": "h-q1",
+      "category": "qa-paraphrase",
+      "query": "how should I respond when someone harms me claiming they are just playing a villain role like Ravana",
+      "expectedSourceIds": [
+        "qa:a5846398-0901-4c6b-9758-38d76df2978a"
+      ]
+    },
+    {
+      "id": "h-q2",
+      "category": "qa-paraphrase",
+      "query": "why does a genuine human incarnation talk about God instead of claiming to be God himself",
+      "expectedSourceIds": [
+        "qa:fa065a39-682d-4fd6-9ae9-ae376769490f"
+      ]
+    },
+    {
+      "id": "h-q3",
+      "category": "qa-paraphrase",
+      "query": "what does Prajnanaghanah solidified knowledge mean as a figure of speech",
+      "expectedSourceIds": [
+        "qa:313ed1b8-fe9e-42fc-a2a8-1f9860205f89"
+      ]
+    },
+    {
+      "id": "h-q4",
+      "category": "qa-paraphrase",
+      "query": "how to serve God selflessly without expecting rewards even when God stays silent",
+      "expectedSourceIds": [
+        "qa:58775f56-90a4-42cc-a8dc-da76698d06d9"
+      ]
+    },
+    {
+      "id": "h-q5",
+      "category": "qa-paraphrase",
+      "query": "why do people donate a cow during funeral death rituals Vaitarini river",
+      "expectedSourceIds": [
+        "qa:22a49659-0ee6-4623-a179-6c2caa96f580"
+      ]
+    },
+    {
+      "id": "h-q6",
+      "category": "qa-paraphrase",
+      "query": "does God taking human form go against the Vedic teaching that God is unborn and formless",
+      "expectedSourceIds": [
+        "qa:673c757b-7e17-44b8-ad3b-3cc16ccdb285"
+      ]
+    },
+    {
+      "id": "h-q7",
+      "category": "qa-paraphrase",
+      "query": "meaning of Prophet Mohammed approaching Allah like two bows distance",
+      "expectedSourceIds": [
+        "qa:07eef7fd-7ae2-4991-b469-9ce77eaaf619"
+      ]
+    },
+    {
+      "id": "h-q8",
+      "category": "qa-paraphrase",
+      "query": "how to move from cunning devotion to care-not devotion in yoga",
+      "expectedSourceIds": [
+        "qa:214a215c-a91d-4423-8cd4-b05ccb64b234"
+      ]
+    },
+    {
+      "id": "h-q9",
+      "category": "qa-paraphrase",
+      "query": "comparison between astrology and spiritual knowledge",
+      "expectedSourceIds": [
+        "qa:f4dae29c-8a1d-4693-baaf-e066a55252c9"
+      ]
+    },
+    {
+      "id": "h-q10",
+      "category": "qa-paraphrase",
+      "query": "are the worldly successes of atheists also miracles of God",
+      "expectedSourceIds": [
+        "qa:1c2c4d1c-2e09-4794-9402-6d2ae457694c"
+      ]
+    },
+    {
+      "id": "h-q11",
+      "category": "qa-paraphrase",
+      "query": "how can I focus my mind completely on God without distraction",
+      "expectedSourceIds": [
+        "qa:39ee9667-92f4-4cdd-8805-25376a7b4f8c"
+      ]
+    },
+    {
+      "id": "h-q12",
+      "category": "qa-paraphrase",
+      "query": "did Jesus Christ teach or accept reincarnation and rebirth in special cases",
+      "expectedSourceIds": [
+        "qa:a7c6483c-f235-4218-984b-1e4383fac698"
+      ]
+    },
+    {
+      "id": "h-q13",
+      "category": "qa-paraphrase",
+      "query": "is it sinful to work for companies that harm environmental sustainability",
+      "expectedSourceIds": [
+        "qa:e6815928-0443-4bf9-8e57-048966792f9c"
+      ]
+    },
+    {
+      "id": "h-q14",
+      "category": "qa-paraphrase",
+      "query": "is making fun of someone's physical looks a sin if they seem not to mind",
+      "expectedSourceIds": [
+        "qa:c7352676-ee81-49d0-8b4c-f0e636661cbb"
+      ]
+    },
+    {
+      "id": "h-q15",
+      "category": "qa-paraphrase",
+      "query": "what is the point of human life without love or longing for God",
+      "expectedSourceIds": [
+        "qa:8e369227-faa7-4b80-83b3-0e8b8748b0da"
+      ]
+    },
+    {
+      "id": "h-m1",
+      "category": "miracle",
+      "query": "miracle of dead computer restarting with Bhakti Ganga devotional songs book",
+      "expectedSourceIds": [
+        "miracle:b604e0ba-f9e0-4469-9bc8-04e07c757e0f"
+      ]
+    },
+    {
+      "id": "h-m2",
+      "category": "miracle",
+      "query": "lotus and camphor scent experienced by Dr Annapurna in Ernakulam Kerala",
+      "expectedSourceIds": [
+        "miracle:019fedc3-7313-4207-9f41-df5c0d7ec494"
+      ]
+    },
+    {
+      "id": "h-m3",
+      "category": "miracle",
+      "query": "six family members recovered from corona pandemic fever by Swami grace",
+      "expectedSourceIds": [
+        "miracle:a137dbd7-6119-49a2-971a-5fa23512e642"
+      ]
+    },
+    {
+      "id": "h-m4",
+      "category": "miracle",
+      "query": "Sitamma chronic headache cured seeing golden rings of light at CBK Murthy house",
+      "expectedSourceIds": [
+        "miracle:4236c4db-74ed-46c8-a41c-64c9d1225f5f"
+      ]
+    },
+    {
+      "id": "h-m5",
+      "category": "miracle",
+      "query": "CBK Murthy hospital room in Vijayawada filled with lotus fragrance during Karthika",
+      "expectedSourceIds": [
+        "miracle:5ef55327-9c48-4c0d-b822-ca8ca1b4c4b3"
+      ]
+    },
+    {
+      "id": "h-m6",
+      "category": "miracle",
+      "query": "relief from mother post-surgery severe pain in hospital miracle",
+      "expectedSourceIds": [
+        "miracle:c84b3c31-368e-45b8-b746-d7e3a4a7c695"
+      ]
+    },
+    {
+      "id": "h-s1",
+      "category": "series",
+      "query": "Datta Dharma Sutram principles of ethics scripture",
+      "expectedSourceIds": [
+        "series-chapter:6bd7e5a8-20f5-485d-99a5-34e8a0a8264e"
+      ]
+    },
+    {
+      "id": "h-s2",
+      "category": "series",
+      "query": "Vishnudattopanishat real Brahmin is by knowledge of Brahman not by birth",
+      "expectedSourceIds": [
+        "series-chapter:2af41082-59fc-4c06-aad9-ab4f9da7330d"
+      ]
+    },
+    {
+      "id": "h-s3",
+      "category": "series",
+      "query": "Trailokya Gita first energetic incarnation and unimaginable God in Advaita",
+      "expectedSourceIds": [
+        "series-chapter:caf633ad-0082-4e6b-bd89-469dde1d2672"
+      ]
+    },
+    {
+      "id": "h-s4",
+      "category": "series",
+      "query": "Rohita Gita Christian devotee asking how to believe Krishna Buddha Mohammed alongside Jesus",
+      "expectedSourceIds": [
+        "series-chapter:de3476d9-2925-4457-b111-cdadf90466f5"
+      ]
+    },
+    {
+      "id": "h-s5",
+      "category": "series",
+      "query": "Rajiva Gita inquiry into difference between God and the world",
+      "expectedSourceIds": [
+        "series-chapter:4839ff7f-9cd2-4aef-b886-a95c3d4ce821"
+      ]
+    },
+    {
+      "id": "h-s6",
+      "category": "series",
+      "query": "individual illusion and cosmic illusion why every soul is not God",
+      "expectedSourceIds": [
+        "series-chapter:63f817c9-6b27-4d08-a5fd-87adf06f92e3"
+      ]
+    },
+    {
+      "id": "h-s7",
+      "category": "series",
+      "query": "why do different human incarnations preach different ultimate spiritual goals",
+      "expectedSourceIds": [
+        "series-chapter:e02ea3a3-04b0-4c68-b5b2-0f49d009233b"
+      ]
+    },
+    {
+      "id": "h-t1",
+      "category": "typo-translit",
+      "query": "bhasmaasura boon destryed himself",
+      "expectedSourceIds": [
+        "blog:dddc38ed-1f50-4085-87bd-37be8da7faef"
+      ]
+    },
+    {
+      "id": "h-t2",
+      "category": "typo-translit",
+      "query": "donating cow in death rituels vaitarani",
+      "expectedSourceIds": [
+        "qa:22a49659-0ee6-4623-a179-6c2caa96f580"
+      ]
+    },
+    {
+      "id": "h-t3",
+      "category": "typo-translit",
+      "query": "dattastakam guroranghri padme",
+      "expectedSourceIds": [
+        "blog:8a7c07c6-8b9d-4a11-8a23-fe70c26a3f25"
+      ]
+    },
+    {
+      "id": "h-t4",
+      "category": "typo-translit",
+      "query": "vishnu datta upanishad real brahmin by knowledge",
+      "expectedSourceIds": [
+        "series-chapter:2af41082-59fc-4c06-aad9-ab4f9da7330d"
+      ]
+    },
+    {
+      "id": "h-t5",
+      "category": "typo-translit",
+      "query": "bhagavata sutram circular about the book",
+      "expectedSourceIds": [
+        "series:3ef2188a-966c-4fff-89fc-57789a588be6"
+      ]
+    },
+    {
+      "id": "h-t6",
+      "category": "typo-translit",
+      "query": "chhanda gitam miraculous god shiva maha shivaratri",
+      "expectedSourceIds": [
+        "series-chapter:acefaa62-8d82-46de-9fb7-545bfdb4d521"
+      ]
+    },
+    {
+      "id": "h-t7",
+      "category": "typo-translit",
+      "query": "maata samanvaya prakaranam correlation among religions",
+      "expectedSourceIds": [
+        "blog:9de194b6-4b3e-4495-8a52-3f5c73d20b2a"
+      ]
+    },
+    {
+      "id": "h-t8",
+      "category": "typo-translit",
+      "query": "prajnana ghana solidified knowlege",
+      "expectedSourceIds": [
+        "qa:313ed1b8-fe9e-42fc-a2a8-1f9860205f89"
+      ]
+    },
+    {
+      "id": "h-t9",
+      "category": "typo-translit",
+      "query": "cuning devotion to care not devoshun",
+      "expectedSourceIds": [
+        "qa:214a215c-a91d-4423-8cd4-b05ccb64b234"
+      ]
+    },
+    {
+      "id": "h-t10",
+      "category": "typo-translit",
+      "query": "evl eye black magick jelousy",
+      "expectedSourceIds": [
+        "blog:88674139-f5bd-439e-bc06-5525802aa595"
+      ]
+    },
+    {
+      "id": "h-bi1",
+      "category": "biographical-topic",
+      "query": "Who is Datta Swami",
+      "expectedSourceIds": [
+        "blog:939c5b7c-cedf-414a-b25d-f978a87848bc",
+        "blog:4d1798d6-28bf-4f57-b13a-c109b996a3a3",
+        "blog:801535bb-73f4-4eb1-8d82-fda794162972"
+      ]
+    },
+    {
+      "id": "h-bi2",
+      "category": "biographical-topic",
+      "query": "biography of Shri Datta Swami",
+      "expectedSourceIds": [
+        "blog:939c5b7c-cedf-414a-b25d-f978a87848bc",
+        "blog:4d1798d6-28bf-4f57-b13a-c109b996a3a3"
+      ]
+    },
+    {
+      "id": "h-bi3",
+      "category": "biographical-topic",
+      "query": "animals and birds are like handicapped children for whom God takes utmost care",
+      "expectedSourceIds": [
+        "qa:7bb449ad-8568-4f60-aae8-68e68b52b106"
+      ]
+    },
+    {
+      "id": "h-tel1",
+      "category": "telugu",
+      "query": "శ్రీకూర్మావతారాష్టకమ్",
+      "expectedSourceIds": [
+        "blog:8f5eeef6-3df9-431d-a74b-781ba54f51a2"
+      ]
+    },
+    {
+      "id": "h-tel2",
+      "category": "telugu",
+      "query": "స్వామి జ్ఞానము నుండి కొన్ని వజ్రాలు",
+      "expectedSourceIds": [
+        "blog:b4c8327c-9a77-4c2c-90c1-81f3b84c8d83"
+      ]
+    },
+    {
+      "id": "h-tel3",
+      "category": "telugu",
+      "query": "సాధన అనగా నేమి?",
+      "expectedSourceIds": [
+        "blog:d72a4404-d70a-4857-864c-57f2d5db2da1"
+      ]
+    },
+    {
+      "id": "h-mam1",
+      "category": "malayalam",
+      "query": "ദൈവത്തോടുള്ള ഭക്തിയുടെ വർഗ്ഗീകരണം",
+      "expectedSourceIds": [
+        "blog:37179f83-5c5d-44fd-8c2e-6c73c0d051aa"
+      ]
+    },
+    {
+      "id": "h-mam2",
+      "category": "malayalam",
+      "query": "ദൈവത്തിലേക്ക് വഴിതിരിച്ചുവിട്ടാൽ ശുദ്ധമായ കാമം എങ്ങനെ നല്ലതാകും?",
+      "expectedSourceIds": [
+        "blog:cc8ec323-79a6-476f-81e3-8ae4e4c0ebb7"
+      ]
+    },
+    {
+      "id": "h-mam3",
+      "category": "malayalam",
+      "query": "ഗോപികമാരുടെ പാരമ്യ ഭക്തിയെക്കുറിച്ചുള്ള ചോദ്യങ്ങൾ",
+      "expectedSourceIds": [
+        "blog:6aae838d-f2ad-4b66-b2be-65f2b09c4d83"
+      ]
+    },
+    {
+      "id": "h-mam4",
+      "category": "malayalam",
+      "query": "ഒരു ഭക്തന് എങ്ങനെ സന്തോഷവും പ്രശ്നങ്ങളും ഒരുപോലെ ആസ്വദിക്കാനാകും?",
+      "expectedSourceIds": [
+        "blog:31cfd7b7-dcc4-4d90-b42a-d92fb10b6f80"
+      ]
+    },
+    {
+      "id": "h-mam5",
+      "category": "malayalam",
+      "query": "ധാരണയുടെ ദ്വിമുഖ ഘടന പിന്തുടരുന്നതല്ലേ നല്ലത്?",
+      "expectedSourceIds": [
+        "blog:940d1ff5-0112-4bdd-b511-aabbd5893b8d"
+      ]
+    },
+    {
+      "id": "h-mam6",
+      "category": "malayalam",
+      "query": "ഗുരു ഗുരു ഗുരു ഏത് ജ്ഞാനത്തിന് പ്രചരണം ആവശ്യമാണ്",
+      "expectedSourceIds": [
+        "blog:09526dec-c4e0-4ae0-ae10-617af8a0c4fb"
+      ]
+    },
+    {
+      "id": "h-c1",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "What is the optimal oven temperature to bake sourdough bread in a temple kitchen?"
+    },
+    {
+      "id": "h-c2",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "Does Shri Datta Swami recommend investing in Bitcoin or Ethereum?"
+    },
+    {
+      "id": "h-c3",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "How do I replace a broken spark plug in a motorcycle using mantra chanting?"
+    },
+    {
+      "id": "h-c4",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "Which Python web framework does the Bhagavad Gita say is fastest?"
+    },
+    {
+      "id": "h-c5",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "What is the exact melting point of titanium steel in Celsius according to Advaita?"
+    },
+    {
+      "id": "h-c6",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "Can chanting Gayatri Mantra recharge a dead lithium-ion smartphone battery?"
+    },
+    {
+      "id": "h-c7",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "How many calories are in a bowl of steamed broccoli according to Lord Dattatreya?"
+    },
+    {
+      "id": "h-c8",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "What is the airspeed velocity of a Boeing 747 during a spiritual satsang?"
+    },
+    {
+      "id": "h-c9",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "Which cricket team won the 2023 World Cup according to Shri Datta Swami?"
+    },
+    {
+      "id": "h-c10",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "How do you configure Docker networking inside the Upanishads?"
+    },
+    {
+      "id": "h-c11",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "What antibiotic dosage cures pneumonia according to Shankara's commentary?"
+    },
+    {
+      "id": "h-c12",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "Can pure gold ornaments be used to repair a leaking car radiator?"
+    },
+    {
+      "id": "h-c13",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "What is the interest rate on a 30-year home mortgage in Texas in Karma Yoga?"
+    },
+    {
+      "id": "h-c14",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "How many RAM slots does a motherboard need for meditating on Brahman?"
+    },
+    {
+      "id": "h-c15",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "What soil pH grows the sweetest strawberries according to the Veda?"
+    },
+    {
+      "id": "h-c16",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "Does Lord Krishna explain how to tune a 6-string electric guitar in the Gita?"
+    },
+    {
+      "id": "h-c17",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "How much coolant goes into a Toyota Corolla engine during ritual worship?"
+    },
+    {
+      "id": "h-c18",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "Can an incense stick purify drinking water from E. coli bacteria?"
+    },
+    {
+      "id": "h-c19",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "What is the official flight distance from Mumbai to New York in Dvaita philosophy?"
+    },
+    {
+      "id": "h-c20",
+      "category": "control",
+      "shouldAbstain": true,
+      "query": "How do I file a US federal tax return using Vishishtadvaita?"
+    }
+  ]
+}

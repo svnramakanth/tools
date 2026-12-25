@@ -140,3 +140,6 @@ self-voice-clone/vclone/generated-audio/
 self-voice-clone/vclone/training-runs/
 self-voice-clone/vclone/training-data/*
 !self-voice-clone/vclone/training-data/sanskrit_benchmarks.json
+
+# Semantic-QA ONNX reranker weights (downloaded/bundled at deploy time)
+semantic-qa/models/

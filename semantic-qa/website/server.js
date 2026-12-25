@@ -7,6 +7,7 @@ const { buildLexicalQuery, buildQueryEmbeddingText, rerankPassageMatches, findAc
 const { createDistanceSearchService } = require('../src/distanceSearchService');
 const { extractMultiSentenceSnippet, normalizeSpiritual } = require('../src/distanceSearch');
 const { hasParadeSearch, invalidateParadeCache, resolveEffectiveLanguages, resolveQueryEmbeddingCached, searchParadeHybrid } = require('../src/paradeSearch');
+const { preloadCrossEncoderReranker } = require('../src/crossEncoderReranker');
 const { WEBSITE_DISCOURSES, matchesSourceType } = require('../src/sourceScope');
 const { mixDistanceWebsiteResults, mixSemanticWebsiteResults } = require('../src/websiteResultMixing');
 const { mergeWebsiteDocumentResults, searchWebsiteDocuments } = require('./documentSearch');
@@ -433,6 +434,9 @@ async function start() {
       baseUrl: ollamaBaseUrl, model, keepAlive: -1, timeoutMs: 120000, maxAttempts: 1, texts: ['warmup'],
     }).then(() => console.log(`Ollama model ${model} warmed in RAM (keepAlive=-1)`))
       .catch(error => console.warn('Ollama startup warmup deferred:', sanitizeError(error)));
+    void preloadCrossEncoderReranker()
+      .then(rr => rr && console.log(`Cross-encoder ${rr.modelName} warmed in RAM (threads=${rr.threads})`))
+      .catch(error => console.warn('Cross-encoder startup preload deferred:', sanitizeError(error)));
     void db.getSearchIndexStatus(reader).then(status => status.recordCount && Promise.all([
       db.withDistancePool(reader, pool => hasParadeSearch(pool), { keepWarm: true }),
       db.withDistancePool(reader, pool => distance.prepare(pool), { keepWarm: true }),
