@@ -7,6 +7,13 @@ function titleFromMessage(value) {
   return compact.length > 72 ? `${compact.slice(0, 69).trim()}…` : compact || 'New conversation';
 }
 
+function isPlaceholderTitle(value) {
+  const clean = String(value || '').normalize('NFKC').trim().toLocaleLowerCase();
+  return !clean
+    || clean === 'new conversation'
+    || /^(?:hi|hello|hey|namaste|namaskaram|good (?:morning|afternoon|evening|night)|how are you(?: doing)?|can we talk|i want to talk|who are you|what can you do)[!.,?\s]*$/iu.test(clean);
+}
+
 class GptStore {
   constructor() {
     this.holder = new ConfigurablePool({ applicationName: 'local-corpus-gpt-chat' });
@@ -146,13 +153,29 @@ class GptStore {
     return result.rows[0]?.value || null;
   }
 
-  async listConversations() {
+  async listConversations({ query = '' } = {}) {
+    const cleanQuery = String(query || '').trim();
+    if (!cleanQuery) {
+      const result = await this.pool().query(`
+        SELECT c.id, c.title, c.model_tag AS "modelTag", c.created_at AS "createdAt", c.updated_at AS "updatedAt",
+               count(m.id)::integer AS "messageCount"
+        FROM gpt.conversations c LEFT JOIN gpt.messages m ON m.conversation_id = c.id
+        GROUP BY c.id ORDER BY c.updated_at DESC
+      `);
+      return result.rows;
+    }
+    const pattern = `%${cleanQuery.replace(/[\\%_]/gu, '\\$&')}%`;
     const result = await this.pool().query(`
       SELECT c.id, c.title, c.model_tag AS "modelTag", c.created_at AS "createdAt", c.updated_at AS "updatedAt",
              count(m.id)::integer AS "messageCount"
       FROM gpt.conversations c LEFT JOIN gpt.messages m ON m.conversation_id = c.id
+      WHERE c.title ILIKE $1 ESCAPE '\\'
+         OR EXISTS (
+           SELECT 1 FROM gpt.messages ms
+           WHERE ms.conversation_id = c.id AND ms.content ILIKE $1 ESCAPE '\\'
+         )
       GROUP BY c.id ORDER BY c.updated_at DESC
-    `);
+    `, [pattern]);
     return result.rows;
   }
 
@@ -264,7 +287,7 @@ class GptStore {
       fields.stats ? JSON.stringify(fields.stats) : null]);
   }
 
-  async completeTurn({ turnId, conversationId, answer, memory, modelTag, evidence, stats }) {
+  async completeTurn({ turnId, conversationId, answer, memory, modelTag, evidence, stats, suggestedTitle = '', originalQuestion = '' }) {
     const client = await this.pool().connect();
     const assistantMessageId = id();
     try {
@@ -292,10 +315,25 @@ class GptStore {
           )`, [turnId, JSON.stringify(rows)]);
       }
       await client.query(`UPDATE gpt.turns SET status = 'complete', stats = $2::jsonb, finished_at = now() WHERE id = $1`, [turnId, JSON.stringify(stats || {})]);
-      await client.query(`UPDATE gpt.conversations SET memory = $2::jsonb, model_tag = $3, updated_at = now() WHERE id = $1`,
-        [conversationId, JSON.stringify(memory || {}), modelTag]);
+      const cleanSuggested = String(suggestedTitle || '').trim();
+      let nextTitle = null;
+      if (cleanSuggested && !isPlaceholderTitle(cleanSuggested)) {
+        const current = await client.query('SELECT title FROM gpt.conversations WHERE id = $1', [conversationId]);
+        const currentTitle = current.rows[0]?.title || '';
+        const rawFirstTitle = originalQuestion ? titleFromMessage(originalQuestion) : '';
+        if (current.rows[0] && (isPlaceholderTitle(currentTitle) || currentTitle.endsWith('…') || (rawFirstTitle && currentTitle === rawFirstTitle))) {
+          nextTitle = titleFromMessage(cleanSuggested);
+        }
+      }
+      if (nextTitle) {
+        await client.query(`UPDATE gpt.conversations SET title = $2, memory = $3::jsonb, model_tag = $4, updated_at = now() WHERE id = $1`,
+          [conversationId, nextTitle, JSON.stringify(memory || {}), modelTag]);
+      } else {
+        await client.query(`UPDATE gpt.conversations SET memory = $2::jsonb, model_tag = $3, updated_at = now() WHERE id = $1`,
+          [conversationId, JSON.stringify(memory || {}), modelTag]);
+      }
       await client.query('COMMIT');
-      return { assistantMessageId };
+      return { assistantMessageId, ...(nextTitle ? { title: nextTitle } : {}) };
     } catch (error) {
       await client.query('ROLLBACK').catch(() => undefined);
       throw error;
@@ -325,6 +363,56 @@ class GptStore {
     const result = await this.pool().query(`SELECT conversation_id AS "conversationId" FROM gpt.turns WHERE id = $1`, [turnId]);
     if (!result.rows[0]) throw Object.assign(new Error('Turn not found'), { statusCode: 404 });
     return result.rows[0].conversationId;
+  }
+
+  async truncateFromMessage(conversationId, messageId) {
+    const client = await this.pool().connect();
+    try {
+      await client.query('BEGIN');
+      const conv = await client.query('SELECT id FROM gpt.conversations WHERE id = $1 FOR UPDATE', [conversationId]);
+      if (!conv.rows[0]) throw Object.assign(new Error('Conversation not found'), { statusCode: 404 });
+      const target = await client.query(
+        `SELECT id, created_at AS "createdAt", turn_id AS "turnId", role
+         FROM gpt.messages WHERE id = $1 AND conversation_id = $2`,
+        [messageId, conversationId],
+      );
+      if (!target.rows[0]) throw Object.assign(new Error('Message not found'), { statusCode: 404 });
+      if (target.rows[0].role !== 'user') {
+        throw Object.assign(new Error('Only user messages can be edited and re-sent'), { statusCode: 400 });
+      }
+      const { createdAt, turnId } = target.rows[0];
+      await client.query(
+        `DELETE FROM gpt.messages
+         WHERE conversation_id = $1
+           AND (created_at > $2 OR (created_at = $2 AND id >= $3) OR ($4::text IS NOT NULL AND turn_id = $4))`,
+        [conversationId, createdAt, messageId, turnId || null],
+      );
+      await client.query(
+        `DELETE FROM gpt.turns t
+         WHERE t.conversation_id = $1
+           AND NOT EXISTS (SELECT 1 FROM gpt.messages m WHERE m.turn_id = t.id)`,
+        [conversationId],
+      );
+      const remaining = await client.query(`SELECT count(*)::integer AS count FROM gpt.messages WHERE conversation_id = $1`, [conversationId]);
+      if (Number(remaining.rows[0]?.count || 0) === 0) {
+        await client.query(
+          `UPDATE gpt.conversations SET title = 'New conversation', memory = '{}'::jsonb, updated_at = now() WHERE id = $1`,
+          [conversationId],
+        );
+      } else {
+        await client.query(
+          `UPDATE gpt.conversations SET memory = '{}'::jsonb, updated_at = now() WHERE id = $1`,
+          [conversationId],
+        );
+      }
+      await client.query('COMMIT');
+      return { conversationId, remainingMessages: Number(remaining.rows[0]?.count || 0) };
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async listBenchmarks() {
@@ -413,4 +501,4 @@ class GptStore {
   }
 }
 
-module.exports = { GptStore, titleFromMessage };
+module.exports = { GptStore, titleFromMessage, isPlaceholderTitle };

@@ -598,9 +598,13 @@ function registerGptRoutes(app, { basePath = '/api/tools/gpt', deps = {} } = {})
     return next();
   }
 
-  router.get('/conversations', requireReady, asyncRoute(async (_req, res) => {
+  router.get('/conversations', requireReady, asyncRoute(async (req, res) => {
     await store.initialize(settings.chatConnection);
-    res.json({ ok: true, conversations: await store.listConversations() });
+    const query = String(req.query?.q || '').trim();
+    const list = query
+      ? await store.listConversations({ query })
+      : await store.listConversations();
+    res.json({ ok: true, conversations: list });
   }));
   router.post('/conversations', requireReady, asyncRoute(async (req, res) => {
     await store.initialize(settings.chatConnection);
@@ -645,7 +649,7 @@ function registerGptRoutes(app, { basePath = '/api/tools/gpt', deps = {} } = {})
       const activeModel = result.modelTag || (settings.provider === 'gemini' ? settings.cloudModel : settings.chatModel);
       const completed = await store.completeTurn({
         turnId, conversationId, answer: result.answer, memory: result.memory, modelTag: activeModel,
-        evidence: result.sources || [], stats: result.stats,
+        evidence: result.sources || [], stats: result.stats, suggestedTitle: result.suggestedTitle || '', originalQuestion: content,
       });
       emit('answer', { message: { id: completed.assistantMessageId, role: 'assistant', content: result.answer, turnId,
         sources: result.sources || [], researchDetails: result.stats || {} } });
@@ -666,6 +670,18 @@ function registerGptRoutes(app, { basePath = '/api/tools/gpt', deps = {} } = {})
 
   router.post('/conversations/:id/messages', requireReady, (req, res, next) => {
     streamTurn(req, res, { conversationId: req.params.id, question: req.body?.content }).catch(next);
+  });
+
+  router.post('/conversations/:id/messages/:messageId/edit', requireReady, (req, res, next) => {
+    Promise.resolve().then(async () => {
+      const content = String(req.body?.content || '').trim();
+      if (!content || content.length > 12000) {
+        return res.status(400).json({ ok: false, error: 'Message must contain between 1 and 12,000 characters.' });
+      }
+      await store.initialize(settings.chatConnection);
+      await store.truncateFromMessage(req.params.id, req.params.messageId);
+      return streamTurn(req, res, { conversationId: req.params.id, question: content, reuseUserMessage: false });
+    }).catch(next);
   });
 
   router.post('/turns/:id/cancel', requireReady, asyncRoute(async (req, res) => {

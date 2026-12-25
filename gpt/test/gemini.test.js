@@ -167,6 +167,7 @@ test('chatStream automatically fails over cleanly on 503 high demand across acti
     return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
   };
   try {
+    gemini.clearModelCooldowns();
     const out = await gemini.chatStream({
       apiKey: 'AQ.Ab8RN6TestKey123456789012345678',
       model: 'gemini-3.5-flash-lite',
@@ -199,6 +200,7 @@ test('chatStream fails over on in-stream SSE 503 error chunk before content begi
     })}\n\n`, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
   };
   try {
+    gemini.clearModelCooldowns();
     const out = await gemini.chatStream({
       apiKey: 'AQ.Ab8RN6TestKey123456789012345678',
       model: 'gemini-3.5-flash-lite',
@@ -307,6 +309,7 @@ test('gemini chatStream reports safety-blocked empty streams and fails over on 4
     );
   };
   try {
+    gemini.clearModelCooldowns();
     const out = await gemini.chatStream({
       apiKey: 'AIzaTestKey12345678901234567890',
       model: 'gemini-3.5-flash-lite',
@@ -315,6 +318,7 @@ test('gemini chatStream reports safety-blocked empty streams and fails over on 4
     assert.equal(out.content, 'Recovered from 404.');
     assert.ok(hits.some((u) => u.includes('gemini-3-flash-preview')));
   } finally {
+    gemini.clearModelCooldowns();
     global.fetch = originalFetch;
   }
 });
@@ -341,6 +345,56 @@ test('verifyApiKey follows nextPageToken pagination across pages', async () => {
     assert.deepEqual(out.models, ['gemini-3-flash-preview', 'gemini-3.8-flash']);
     assert.equal(pageCalls, 2);
   } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('chat fails over on 504 timeout and caches overload cooldown for subsequent calls', async () => {
+  const originalFetch = global.fetch;
+  const hitModels = [];
+  global.fetch = async (url, init) => {
+    const u = String(url);
+    const match = u.match(/models\/([^:]+):/);
+    const model = match ? match[1] : 'unknown';
+    hitModels.push(model);
+    if (model === 'gemini-3.5-flash-lite') {
+      return new Promise((_, reject) => {
+        init.signal?.addEventListener('abort', () => {
+          // Match Node 20 fetch() behavior: rejects with signal.reason (not necessarily AbortError)
+          reject(init.signal.reason || Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }));
+        }, { once: true });
+      });
+    }
+    return new Response(JSON.stringify({
+      candidates: [{ content: { parts: [{ text: 'Fast fallback reply.' }] } }],
+      usageMetadata: { promptTokenCount: 40, candidatesTokenCount: 10 },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  try {
+    gemini.clearModelCooldowns();
+    const first = await gemini.chat({
+      apiKey: 'AIzaTestKey12345678901234567890',
+      model: 'gemini-3.5-flash-lite',
+      messages: [{ role: 'user', content: 'Hi' }],
+      timeoutMs: 30,
+    });
+    assert.equal(first.content, 'Fast fallback reply.');
+    assert.equal(first.metrics.model, 'gemini-3-flash-preview');
+    assert.deepEqual(hitModels, ['gemini-3.5-flash-lite', 'gemini-3-flash-preview']);
+
+    // Second call while primary is cooling down skips straight to healthy fallback
+    hitModels.length = 0;
+    const second = await gemini.chat({
+      apiKey: 'AIzaTestKey12345678901234567890',
+      model: 'gemini-3.5-flash-lite',
+      messages: [{ role: 'user', content: 'Follow-up' }],
+      timeoutMs: 30,
+    });
+    assert.equal(second.content, 'Fast fallback reply.');
+    assert.equal(second.metrics.model, 'gemini-3-flash-preview');
+    assert.deepEqual(hitModels, ['gemini-3-flash-preview']);
+  } finally {
+    gemini.clearModelCooldowns();
     global.fetch = originalFetch;
   }
 });

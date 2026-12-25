@@ -1049,3 +1049,294 @@ test('verbatim mode filters irrelevant candidates and runs verifyExactAnswers on
     global.fetch = originalFetch;
   }
 });
+
+test('real-life personal situation distills corpus-native spiritual probes, preserves memory, and grounds guidance strictly in Swami corpus', async () => {
+  const { buildConversationalMessages, isMetaConversationTurn } = require('../src/research');
+  const { isPlaceholderTitle } = require('../src/store');
+  assert.equal(isPlaceholderTitle('Hi'), true);
+  assert.equal(isPlaceholderTitle('New conversation'), true);
+  assert.equal(isPlaceholderTitle('Workplace unfairness and devotion'), false);
+  assert.equal(isMetaConversationTurn("Explain that like I'm 10", { messages: [{ role: 'assistant', content: 'x' }], priorEvidence: [{ sourceId: 's1' }] }), true);
+  assert.equal(isMetaConversationTurn('Turn that into daily reminders', { messages: [{ role: 'assistant', content: 'x' }], priorEvidence: [{ sourceId: 's1' }] }), true);
+  assert.equal(isMetaConversationTurn('Briefly compare Pravritti and Nivritti.', { messages: [{ role: 'assistant', content: "Namaste! I'm **Datta Swami GPT**." }], priorEvidence: [] }), false);
+  assert.equal(isMetaConversationTurn('Briefly compare Pravritti and Nivritti.', { messages: [{ role: 'assistant', content: 'Long prior answer...' }], priorEvidence: [{ sourceId: 's1' }] }), false);
+  assert.equal(isMetaConversationTurn('Make that shorter please', { messages: [{ role: 'assistant', content: 'Long prior answer...' }], priorEvidence: [{ sourceId: 's1' }] }), true);
+
+  const originalFetch = global.fetch;
+  const searchedQueries = [];
+  let chatCallIndex = 0;
+  global.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith('/api/tags')) {
+      return new Response(JSON.stringify({ models: [
+        { name: 'bge-m3:latest', digest: 'bge-digest', size: 1200 },
+        { name: 'qwen2.5:7b', digest: 'qwen-digest', size: 4700 },
+      ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (u.endsWith('/api/embed')) {
+      const body = JSON.parse(init.body);
+      return new Response(JSON.stringify({ embeddings: body.input.map(() => [0.1, 0.2, 0.3]) }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.endsWith('/api/chat')) {
+      chatCallIndex += 1;
+      const body = JSON.parse(init.body);
+      if (chatCallIndex === 1) {
+        return new Response(JSON.stringify({
+          message: {
+            content: JSON.stringify({
+              turn_kind: 'corpus_guidance',
+              needs_retrieval: true,
+              standalone_question: 'How should I handle workplace unfairness and bitterness spiritually?',
+              chat_title: 'Workplace unfairness and devotion',
+              probes: ['Nishkama Karma devotion without aspiration for fruit', 'controlling anger jealousy patience workplace'],
+              response_depth: 'balanced',
+              user_situation: 'Passed over for a promotion at work and feeling bitter',
+              preferences: ['practical guidance'],
+            }),
+          },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      assert.match(body.messages[0].content, /Passed over for a promotion at work/);
+      assert.match(body.messages[0].content, /STRICT SWAMI-ONLY GROUNDING/);
+      return new Response(
+        `${JSON.stringify({ message: { content: 'It is understandable to feel hurt. Shri Datta Swami teaches that pure devotion has no aspiration for worldly fruit [1].' }, done: true, prompt_eval_count: 420, eval_count: 35 })}\n`,
+        { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } },
+      );
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+  const corpus = {
+    inspect: async () => ({ contract: {
+      retrievalSchemaVersion: 'answer-unit-v7', embeddingFormatVersion: 'generic-contextual-v4',
+      embeddingModel: 'bge-m3', embeddingModelDigest: 'bge-digest', embeddingDimension: 3, recordCount: 100,
+    } }),
+    currentContract: async () => ({
+      retrievalSchemaVersion: 'answer-unit-v7', embeddingFormatVersion: 'generic-contextual-v4',
+      embeddingModel: 'bge-m3', embeddingModelDigest: 'bge-digest', embeddingDimension: 3, recordCount: 100,
+    }),
+    searchProbe: async (_vec, query) => {
+      searchedQueries.push(query);
+      return [{
+        sourceId: 'discourse:2296', sourceGroup: 'discourse:2296', passageIndex: 0,
+        start: 0, end: 64, excerpt: 'Love to God without aspiration for any fruit in return is pure.',
+        title: 'Aspiration-less devotion', metadata: { source_type: 'discourse' },
+        similarity: 0.86, lexicalScore: 0.3, channels: ['dense'],
+      }];
+    },
+    fuseProbeResults: (rowsList) => rowsList.flatMap((r) => r.rows).map((item, i) => ({ ...item, key: `${item.sourceId}:${item.passageIndex}`, retrievalRank: i + 1 })),
+    expandDistinctSources: async (items) => items,
+    validateEvidence: async () => true,
+  };
+  const engine = new ResearchEngine({ corpus, onCheckpoint: async () => {} });
+  try {
+    const out = await engine.run({
+      turnId: 'turn-life',
+      question: 'I worked hard for 3 years, my manager gave the promotion to someone else, and I feel bitter. What spiritual guidance applies?',
+      context: { messages: [], priorEvidence: [], memory: {} },
+      settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', chatModel: 'qwen2.5:7b', embeddingModel: 'bge-m3', contextTokens: 16384, responseTemperature: 0.5 },
+    });
+    assert.ok(searchedQueries.some((q) => /Nishkama Karma/i.test(q)), 'Must search distilled spiritual principles');
+    assert.equal(out.suggestedTitle, 'Workplace unfairness and devotion');
+    assert.equal(out.memory.userSituation, 'Passed over for a promotion at work and feeling bitter');
+    assert.deepEqual(out.memory.preferences, ['practical guidance']);
+    assert.match(out.answer, /\[1\]/);
+
+    const followPrompt = buildConversationalMessages({
+      question: 'Give me a short summary',
+      context: { messages: [], memory: out.memory },
+      evidence: [],
+      needsRetrieval: false,
+      responseDepth: 'brief',
+    });
+    assert.match(followPrompt[0].content, /Passed over for a promotion/);
+    assert.match(followPrompt[0].content, /concise, focused/);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('social emotional check-in replies warmly without abstaining or inventing Swami quotes', async () => {
+  const originalFetch = global.fetch;
+  let chatCallIndex = 0;
+  let searchCalled = false;
+  global.fetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith('/api/tags')) {
+      return new Response(JSON.stringify({ models: [
+        { name: 'bge-m3:latest', digest: 'bge-digest', size: 1200 },
+        { name: 'qwen2.5:7b', digest: 'qwen-digest', size: 4700 },
+      ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (u.endsWith('/api/chat')) {
+      chatCallIndex += 1;
+      if (chatCallIndex === 1) {
+        return new Response(JSON.stringify({
+          message: {
+            content: JSON.stringify({
+              turn_kind: 'social',
+              needs_retrieval: false,
+              standalone_question: 'Feeling exhausted this week',
+              chat_title: 'Exhausting week check-in',
+              probes: ['peace of mind'],
+              response_depth: 'brief',
+              user_situation: 'Having an exhausting week',
+              preferences: [],
+            }),
+          },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(
+        `${JSON.stringify({ message: { content: "I'm sorry it's been such an exhausting week. Whenever you're ready, feel free to share what's on your mind." }, done: true })}\n`,
+        { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } },
+      );
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+  const corpus = {
+    inspect: async () => ({ contract: {
+      retrievalSchemaVersion: 'answer-unit-v7', embeddingFormatVersion: 'generic-contextual-v4',
+      embeddingModel: 'bge-m3', embeddingModelDigest: 'bge-digest', embeddingDimension: 3, recordCount: 100,
+    } }),
+    searchProbe: async () => { searchCalled = true; return []; },
+  };
+  const engine = new ResearchEngine({ corpus, onCheckpoint: async () => {} });
+  try {
+    const out = await engine.run({
+      turnId: 'turn-social',
+      question: "I've had a really exhausting week and just wanted to talk",
+      context: { messages: [], priorEvidence: [], memory: {} },
+      settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', chatModel: 'qwen2.5:7b', embeddingModel: 'bge-m3', contextTokens: 16384, responseTemperature: 0.5 },
+    });
+    assert.equal(searchCalled, false);
+    assert.equal(out.stats.answerMode, 'social');
+    assert.equal(out.stats.abstained, false);
+    assert.equal(out.memory.userSituation, 'Having an exhausting week');
+    assert.match(out.answer, /exhausting week/i);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('out-of-scope coding/utility requests abstain immediately without calling LLM or DB search', async () => {
+  const { ABSTENTION, isObviouslyOutOfScope } = require('../src/research');
+  assert.equal(isObviouslyOutOfScope('Write a Python script to parse CSV files'), true);
+  assert.equal(isObviouslyOutOfScope('What is the current weather in Tokyo?'), true);
+  assert.equal(isObviouslyOutOfScope('How does Swami explain karma and anger?'), false);
+
+  const originalFetch = global.fetch;
+  let chatCalled = false;
+  let searchCalled = false;
+  global.fetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith('/api/tags')) {
+      return new Response(JSON.stringify({ models: [
+        { name: 'bge-m3:latest', digest: 'bge-digest', size: 1200 },
+        { name: 'qwen2.5:7b', digest: 'qwen-digest', size: 4700 },
+      ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (u.endsWith('/api/chat')) {
+      chatCalled = true;
+      return new Response(JSON.stringify({ message: { content: 'def foo(): pass' } }), { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+  const corpus = {
+    inspect: async () => ({ contract: {
+      retrievalSchemaVersion: 'answer-unit-v7', embeddingFormatVersion: 'generic-contextual-v4',
+      embeddingModel: 'bge-m3', embeddingModelDigest: 'bge-digest', embeddingDimension: 3, recordCount: 100,
+    } }),
+    searchProbe: async () => { searchCalled = true; return []; },
+  };
+  const engine = new ResearchEngine({ corpus, onCheckpoint: async () => {} });
+  try {
+    const out = await engine.run({
+      turnId: 'turn-oos',
+      question: 'Write a Python script to scrape prices',
+      context: { messages: [], priorEvidence: [], memory: {} },
+      settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', chatModel: 'qwen2.5:7b', embeddingModel: 'bge-m3', contextTokens: 16384, responseTemperature: 0.5 },
+    });
+    assert.equal(out.answer, ABSTENTION);
+    assert.equal(out.stats.abstained, true);
+    assert.equal(out.stats.answerMode, 'out_of_scope');
+    assert.equal(chatCalled, false);
+    assert.equal(searchCalled, false);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('uncited conversational spiritual reply triggers grounding repair and cites valid corpus sources', async () => {
+  const originalFetch = global.fetch;
+  let chatCalls = 0;
+  const events = [];
+  global.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith('/api/tags')) {
+      return new Response(JSON.stringify({ models: [
+        { name: 'bge-m3:latest', digest: 'bge-digest', size: 1200 },
+        { name: 'qwen2.5:7b', digest: 'qwen-digest', size: 4700 },
+      ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (u.endsWith('/api/embed')) {
+      const body = JSON.parse(init.body);
+      return new Response(JSON.stringify({ embeddings: body.input.map(() => [0.5, 0.5, 0.5]) }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.endsWith('/api/chat')) {
+      chatCalls += 1;
+      if (chatCalls === 1) {
+        // First streamed answer forgets to include any [n] citation.
+        return new Response(
+          `${JSON.stringify({ message: { content: 'Pure devotion means loving God without expecting anything in return.' }, done: true, prompt_eval_count: 200, eval_count: 15 })}\n`,
+          { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } },
+        );
+      }
+      // Second call is repairUncitedAnswer (non-stream JSON) which grounds with [1].
+      return new Response(JSON.stringify({
+        message: { content: 'Pure devotion means loving God without expecting any fruit in return [1].' },
+        done: true,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+  const corpus = {
+    inspect: async () => ({ contract: {
+      retrievalSchemaVersion: 'answer-unit-v7', embeddingFormatVersion: 'generic-contextual-v4',
+      embeddingModel: 'bge-m3', embeddingModelDigest: 'bge-digest', embeddingDimension: 3, recordCount: 100,
+    } }),
+    currentContract: async () => ({
+      retrievalSchemaVersion: 'answer-unit-v7', embeddingFormatVersion: 'generic-contextual-v4',
+      embeddingModel: 'bge-m3', embeddingModelDigest: 'bge-digest', embeddingDimension: 3, recordCount: 100,
+    }),
+    searchProbe: async () => ([{
+      sourceId: 'discourse:2296', sourceGroup: 'discourse:2296', passageIndex: 0,
+      start: 0, end: 64, excerpt: 'Love to God without aspiration for any fruit in return is pure.',
+      title: 'Aspiration-less devotion', metadata: { source_type: 'discourse' },
+      similarity: 0.9, lexicalScore: 0.4, channels: ['dense'],
+    }]),
+    fuseProbeResults: (rowsList) => rowsList.flatMap((r) => r.rows).map((item, i) => ({ ...item, key: `${item.sourceId}:${item.passageIndex}`, retrievalRank: i + 1 })),
+    expandDistinctSources: async (items) => items,
+    validateEvidence: async () => true,
+  };
+  const engine = new ResearchEngine({ corpus, onCheckpoint: async () => {} });
+  try {
+    const out = await engine.run({
+      turnId: 'turn-repair',
+      question: 'What is pure devotion?',
+      context: { messages: [], priorEvidence: [], memory: {} },
+      settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', chatModel: 'qwen2.5:7b', embeddingModel: 'bge-m3', contextTokens: 16384, responseTemperature: 0.5 },
+      emit: (type, payload) => events.push({ type, payload }),
+    });
+    assert.equal(chatCalls, 2, 'Uncited spiritual reply must invoke repairUncitedAnswer');
+    assert.equal(out.stats.uncitedGuarded, true);
+    assert.equal(out.stats.abstained, false);
+    assert.match(out.answer, /\[1\]/);
+    assert.ok(events.some((e) => e.type === 'sources_preview'), 'Must emit live sources_preview before streaming');
+    assert.ok(events.some((e) => e.type === 'reset'), 'Must emit reset when replacing uncited streamed text');
+  } finally {
+    global.fetch = originalFetch;
+  }
+});

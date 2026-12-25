@@ -302,3 +302,71 @@ test('regenerate reuses user message, routes block non-loopback SSRF/origins, an
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('conversations search (?q=) and message edit-and-resend route truncate cleanly and stream fresh turn', async () => {
+  const app = express();
+  const listArgs = [];
+  const truncated = [];
+  const beginCalls = [];
+  const store = {
+    initialize: async () => ({ initialized: true }),
+    loadSettings: async () => null,
+    persistSettings: async () => {},
+    listConversations: async (opts) => { listArgs.push(opts || null); return [{ id: 'c1', title: 'Anger and forgiveness', messageCount: 4 }]; },
+    truncateFromMessage: async (convId, msgId) => { truncated.push({ convId, msgId }); return { conversationId: convId, remainingMessages: 2 }; },
+    recentContext: async () => ({ memory: {}, messages: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: 'Hello' }], priorEvidence: [] }),
+    beginTurn: async (convId, question, opts) => { beginCalls.push({ convId, question, opts }); return { turnId: 't-edit', userMessageId: 'm-new' }; },
+    completeTurn: async () => ({ assistantMessageId: 'a-edit' }),
+    failTurn: async () => {},
+  };
+  const research = {
+    run: async ({ question }) => ({ answer: `Edited answer for: ${question} [1]`, sources: [], memory: {}, objective: {}, probes: [], stats: {} }),
+  };
+  registerGptRoutes(app, {
+    basePath: '/api',
+    deps: {
+      store,
+      corpus: { configure: async () => {}, inspect: async () => ({ contract: {} }) },
+      research,
+      ollamaClient: { listModels: async () => [], unload: async () => {}, warmup: async () => {} },
+      settings: {
+        provider: 'ollama',
+        chatModel: 'qwen2.5:7b',
+        embeddingModel: 'bge-m3',
+        indexConnection: { host: '127.0.0.1', port: 5433, database: 'good_index', user: 'reader', password: 'pw', sslMode: 'disable' },
+        chatConnection: { host: '127.0.0.1', port: 5433, database: 'spiritual_gpt', user: 'app', password: 'pw', sslMode: 'disable' },
+      },
+    },
+  });
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const searchRes = await fetch(`${base}/api/conversations?q=anger`);
+    assert.equal(searchRes.status, 200);
+    const searchData = await searchRes.json();
+    assert.equal(searchData.conversations.length, 1);
+    assert.deepEqual(listArgs.at(-1), { query: 'anger' });
+
+    const badEdit = await fetch(`${base}/api/conversations/c1/messages/m2/edit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: '   ' }),
+    });
+    assert.equal(badEdit.status, 400);
+
+    const editRes = await fetch(`${base}/api/conversations/c1/messages/m2/edit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'How does Swami explain forgiveness?' }),
+    });
+    assert.equal(editRes.status, 200);
+    const bodyText = await editRes.text();
+    assert.match(bodyText, /Edited answer for: How does Swami explain forgiveness\?/);
+    assert.deepEqual(truncated, [{ convId: 'c1', msgId: 'm2' }]);
+    assert.equal(beginCalls.at(-1)?.opts?.reuseUserMessage, false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

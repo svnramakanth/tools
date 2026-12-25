@@ -37,6 +37,7 @@
     "build:gpt": "npm --prefix ./gpt run build",
     "preview:gpt": "npm --prefix ./gpt run preview",
     "benchmark:gpt": "npm --prefix ./gpt run benchmark",
+    "eval:gpt": "npm --prefix ./gpt run eval",
     "dev:transcriber": "npm --prefix ./transcriber run dev",
     "start:transcriber": "npm --prefix ./transcriber run start",
     "setup:transcriber": "npm --prefix ./transcriber run setup:python",

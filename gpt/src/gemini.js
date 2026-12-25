@@ -79,13 +79,18 @@ function estimateCostUsd(model, inputTokens = 0, outputTokens = 0) {
 function abortableTimeout(signal, timeoutMs) {
   const controller = new AbortController();
   let fromParent = false;
+  let fromTimeout = false;
   const onAbort = () => { fromParent = true; controller.abort(signal?.reason); };
   if (signal?.aborted) onAbort();
   else signal?.addEventListener('abort', onAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(new Error('timeout')), timeoutMs);
+  const timer = setTimeout(() => {
+    fromTimeout = true;
+    controller.abort(Object.assign(new Error('timeout'), { name: 'TimeoutError', isTimeout: true }));
+  }, timeoutMs);
   return {
     signal: controller.signal,
     wasParentAbort: () => fromParent,
+    wasTimeout: () => fromTimeout,
     close: () => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); },
   };
 }
@@ -242,17 +247,19 @@ async function fetchWithRetry(url, init, { signal, timeoutMs = 120000, model = '
       response = await fetch(url, { ...init, signal: timeout.signal });
     } catch (error) {
       timeout.close();
-      if (error?.name === 'AbortError' && timeout.wasParentAbort()) {
+      if (timeout.wasParentAbort()) {
         throw Object.assign(new Error('Generation cancelled'), { name: 'AbortError' });
       }
-      if (error?.name === 'AbortError') throw new Error('Gemini API request timed out');
+      if (timeout.wasTimeout() || error?.name === 'AbortError' || error?.name === 'TimeoutError' || error?.isTimeout) {
+        throw Object.assign(new Error('Gemini API request timed out'), { statusCode: 504 });
+      }
       if (error instanceof TypeError || /fetch failed|ECONNREFUSED|ENOTFOUND/iu.test(String(error?.message || ''))) {
         throw new Error('Cannot reach Gemini Developer API (generativelanguage.googleapis.com). Check your internet connection.');
       }
       throw error;
     }
 
-    if (response.ok) return { response, closeTimeout: timeout.close, wasParentAbort: timeout.wasParentAbort };
+    if (response.ok) return { response, closeTimeout: timeout.close, wasParentAbort: timeout.wasParentAbort, wasTimeout: timeout.wasTimeout };
 
     const payload = await response.json().catch(() => ({}));
     timeout.close();
@@ -277,36 +284,72 @@ const FLASH_FALLBACK_ORDER = [
   'gemini-flash-lite-latest',
   'gemini-3.8-flash',
 ];
+const MODEL_OVERLOAD_COOLDOWN_MS = 2 * 60 * 1000;
+const modelCooldownUntil = new Map();
+
+function markModelOverloaded(model, ttlMs = MODEL_OVERLOAD_COOLDOWN_MS) {
+  if (!model || ttlMs <= 0) return;
+  modelCooldownUntil.set(String(model).trim(), Date.now() + ttlMs);
+}
+
+function isModelCoolingDown(model) {
+  const key = String(model || '').trim();
+  const until = modelCooldownUntil.get(key);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    modelCooldownUntil.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function clearModelCooldowns() {
+  modelCooldownUntil.clear();
+}
 
 function flashCandidatesFor(model) {
   const clean = String(model || '').trim();
   const isFlashFamily = FLASH_FALLBACK_ORDER.includes(clean)
     || /^gemini-(?:3(?:\.\d+)?-)?flash(?:-lite)?(?:-latest|-preview)?$/iu.test(clean);
   if (!isFlashFamily) return [clean];
-  return [clean, ...FLASH_FALLBACK_ORDER.filter((item) => item !== clean)];
+  const ordered = [clean, ...FLASH_FALLBACK_ORDER.filter((item) => item !== clean)];
+  const healthy = ordered.filter((item) => !isModelCoolingDown(item));
+  const cooling = ordered.filter((item) => isModelCoolingDown(item));
+  return [...healthy, ...cooling];
 }
 
 async function runWithFlashFallback({ model, onFallback, maxRetries = 2 }, fn) {
-  const candidates = flashCandidatesFor(model);
+  const requested = String(model || '').trim();
+  const candidates = flashCandidatesFor(requested);
   let lastError;
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
-    if (i > 0) {
+    if (i === 0 && candidate !== requested) {
+      onFallback?.({ from: requested, to: candidate, reason: 'recent high demand (503) cooldown' });
+    } else if (i > 0) {
       const reason = lastError?.statusCode === 429
         ? 'quota/rate limit (429)'
         : lastError?.statusCode === 404
           ? 'model unavailable (404)'
-          : 'high demand (503)';
+          : lastError?.statusCode === 504
+            ? 'request timed out (504)'
+            : 'high demand (503)';
       onFallback?.({ from: candidates[i - 1], to: candidate, reason });
     }
     try {
-      return await fn(candidate, i === 0 ? maxRetries : 1, i === candidates.length - 1);
+      const isLastCandidate = i === candidates.length - 1;
+      return await fn(candidate, i === 0 ? maxRetries : 1, isLastCandidate);
     } catch (error) {
       lastError = error;
-      const retryableFailover = error?.statusCode === 503
+      const isOverloadOrTimeout = error?.statusCode === 503
+        || error?.statusCode === 504
+        || (error?.statusCode !== 401 && error?.statusCode !== 403 && /\(503\)|high demand|overloaded|timed out/iu.test(String(error?.message || '')));
+      if (isOverloadOrTimeout && candidates.length > 1) {
+        markModelOverloaded(candidate);
+      }
+      const retryableFailover = isOverloadOrTimeout
         || error?.statusCode === 429
-        || error?.statusCode === 404
-        || (error?.statusCode !== 401 && error?.statusCode !== 403 && /\(503\)|high demand|overloaded/iu.test(String(error?.message || '')));
+        || error?.statusCode === 404;
       if (retryableFailover && i < candidates.length - 1) continue;
       throw error;
     }
@@ -377,7 +420,7 @@ async function chat({ apiKey, model, messages, schema, think = false, options = 
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
           body: JSON.stringify(body),
         },
-        { signal, timeoutMs, model: activeModel, maxRetries: retries, retry503: isLastCandidate },
+        { signal, timeoutMs: isLastCandidate ? timeoutMs : Math.min(timeoutMs, 20000), model: activeModel, maxRetries: retries, retry503: isLastCandidate },
       );
     } catch (error) {
       if (error?.statusCode === 429) onUsage?.({ model: activeModel, kind: usageKind, statusCode: 429, promptTokens: 0, outputTokens: 0, estimatedCostUsd: 0 });
@@ -427,13 +470,13 @@ async function chatStream({ apiKey, model, messages, think = false, options = {}
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
           body: JSON.stringify(body),
         },
-        { signal, timeoutMs, model: activeModel, maxRetries: retries, retry503: isLastCandidate },
+        { signal, timeoutMs: isLastCandidate ? timeoutMs : Math.min(timeoutMs, 25000), model: activeModel, maxRetries: retries, retry503: isLastCandidate },
       );
     } catch (error) {
       if (error?.statusCode === 429) onUsage?.({ model: activeModel, kind: usageKind, statusCode: 429, promptTokens: 0, outputTokens: 0, estimatedCostUsd: 0 });
       throw error;
     }
-    const { response, closeTimeout, wasParentAbort } = respObj;
+    const { response, closeTimeout, wasParentAbort, wasTimeout } = respObj;
 
     try {
       if (!response.body) throw new Error('Gemini did not return a response stream.');
@@ -502,10 +545,12 @@ async function chatStream({ apiKey, model, messages, think = false, options = {}
         metrics,
       };
     } catch (error) {
-      if (error?.name === 'AbortError' && (wasParentAbort?.() || signal?.aborted)) {
+      if (wasParentAbort?.() || signal?.aborted) {
         throw Object.assign(new Error('Generation cancelled'), { name: 'AbortError' });
       }
-      if (error?.name === 'AbortError') throw new Error('Gemini API request timed out');
+      if (wasTimeout?.() || error?.name === 'AbortError' || error?.name === 'TimeoutError' || error?.isTimeout) {
+        throw Object.assign(new Error('Gemini API request timed out'), { statusCode: content.length ? 502 : 504 });
+      }
       throw error;
     } finally {
       closeTimeout();
@@ -562,6 +607,7 @@ module.exports = {
   GEMINI_API_BASE,
   CLOUD_MODEL_PRICING,
   FLASH_FALLBACK_ORDER,
+  clearModelCooldowns,
   pacificQuotaWindow,
   estimateCostUsd,
   toGeminiPayload,

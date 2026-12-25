@@ -11,7 +11,8 @@
     "build": "node ../src/runPackageBin.js vite build --config vite.config.js",
     "preview": "node ../src/runPackageBin.js vite preview --config vite.config.js --port 5178",
     "benchmark": "node scripts/benchmarkModels.js",
-    "health": "node -e \"fetch('http://localhost:8793/api/health').then(r=>r.text()).then(console.log).catch(e=>{console.error(e.message);process.exit(1)})\""
+    "eval": "node scripts/evalConversational.mjs",
+    "health": "node -e \"fetch('http://localhost:8794/api/health').then(r=>r.text()).then(console.log).catch(e=>{console.error(e.message);process.exit(1)})\""
   },
   "dependencies": {
     "express": "^5.2.1",

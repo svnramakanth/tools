@@ -13,15 +13,32 @@
 .gpt-tool.standalone > .gpt-setup { padding: 0 18px 36px; }
 .gpt-tool-nav { display: flex; justify-content: flex-end; gap: 8px; margin-bottom: 12px; }
 .gpt-shell { position: relative; display: grid; grid-template-columns: clamp(232px, 22vw, 278px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-height: min(790px, calc(100vh - 170px)); overflow: hidden; border: 1px solid rgba(255,255,255,.1); border-radius: 20px; background: rgba(10,13,22,.92); box-shadow: 0 30px 80px rgba(0,0,0,.46); }
+.gpt-loading-shell { display: flex; align-items: center; justify-content: center; }
 .gpt-sidebar { display: flex; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden; border-right: 1px solid rgba(255,255,255,.07); background: linear-gradient(180deg, #111525, #0b0e19); }
-.gpt-sidebar-head { padding: 14px 12px 10px; }
-.gpt-new-chat { width: 100%; padding: 10px 13px; border: 1px solid rgba(167,139,250,.28); border-radius: 12px; background: rgba(124,58,237,.12); color: #ede9fe; cursor: pointer; font-weight: 750; text-align: left; transition: background .15s ease, border-color .15s ease; }
+.gpt-sidebar-head { display: grid; gap: 8px; padding: 14px 12px 10px; }
+.gpt-new-chat { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 10px 13px; border: 1px solid rgba(167,139,250,.28); border-radius: 12px; background: rgba(124,58,237,.12); color: #ede9fe; cursor: pointer; font-weight: 750; text-align: left; transition: background .15s ease, border-color .15s ease; }
 .gpt-new-chat:hover { border-color: rgba(167,139,250,.48); background: rgba(124,58,237,.22); }
+.gpt-kbd { padding: 1px 6px; border: 1px solid rgba(255,255,255,.14); border-radius: 5px; background: rgba(255,255,255,.06); color: rgba(238,242,255,.64); font: 10px var(--mono); }
+.gpt-sidebar-search { position: relative; display: flex; align-items: center; }
+.gpt-sidebar-search input { width: 100%; height: 32px; padding: 4px 26px 4px 10px; border: 1px solid rgba(255,255,255,.1); border-radius: 9px; background: rgba(255,255,255,.04); color: #eef2ff; font-size: 12px; }
+.gpt-sidebar-search input:focus { outline: none; border-color: rgba(167,139,250,.45); background: rgba(255,255,255,.07); }
+.gpt-search-clear { position: absolute; right: 5px; width: 20px; height: 20px; border: 0; border-radius: 6px; background: transparent; color: rgba(238,242,255,.58); cursor: pointer; font-size: 14px; line-height: 1; }
+.gpt-search-clear:hover { background: rgba(255,255,255,.1); color: #fff; }
+.gpt-sidebar-empty { padding: 18px 10px; color: rgba(238,242,255,.45); font-size: 12px; text-align: center; }
+.gpt-rename-form { width: 100%; padding: 6px 8px; }
+.gpt-rename-form input { width: 100%; padding: 6px 8px; border: 1px solid rgba(167,139,250,.55); border-radius: 8px; background: #141a2e; color: #fff; font-size: 12.5px; font-weight: 650; }
+.gpt-rename-form input:focus { outline: none; }
+.gpt-delete-confirm { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 10px; font-size: 11.5px; color: #fecaca; }
+.gpt-delete-confirm > div { display: flex; gap: 4px; }
+.gpt-delete-confirm button { padding: 4px 8px; border: 1px solid rgba(255,255,255,.14); border-radius: 7px; background: rgba(255,255,255,.06); color: #eef2ff; cursor: pointer; font-size: 11px; font-weight: 650; }
+.gpt-delete-confirm button:hover { background: rgba(255,255,255,.14); }
+.gpt-delete-confirm button.danger { border-color: rgba(248,113,113,.5); background: rgba(220,38,38,.25); color: #fecaca; }
+.gpt-delete-confirm button.danger:hover { background: rgba(220,38,38,.45); color: #fff; }
 .gpt-conversation-list { flex: 1; min-height: 0; padding: 2px 8px 14px; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; touch-action: pan-x pan-y; -webkit-overflow-scrolling: touch; }
 .gpt-conversation { position: relative; display: flex; align-items: center; margin: 3px 0; border: 1px solid transparent; border-radius: 11px; transition: background .12s ease, border-color .12s ease; }
 .gpt-conversation:hover, .gpt-conversation.active { border-color: rgba(255,255,255,.08); background: rgba(255,255,255,.05); }
 .gpt-conversation.active { border-color: rgba(167,139,250,.26); background: rgba(124,58,237,.15); }
-.gpt-conversation-open { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 3px; padding: 10px 62px 10px 10px; border: 0; background: transparent; color: inherit; cursor: pointer; text-align: left; }
+.gpt-conversation-open { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 3px; padding: 10px 62px 10px 10px; border: 0; background: transparent; color: inherit; cursor: pointer; text-align: left; text-decoration: none; }
 .gpt-conversation-open span { overflow: hidden; font-size: 13px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
 .gpt-conversation-open small { color: rgba(238,242,255,.52); font-size: 11px; }
 .gpt-conversation-actions { position: absolute; right: 7px; display: none; gap: 2px; }
@@ -31,7 +48,8 @@
 @media (hover: none) { .gpt-conversation-actions { display: flex; } }
 .gpt-conversation-actions button, .gpt-message-actions button { padding: 4px 6px; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
 .gpt-conversation-actions button:hover, .gpt-message-actions button:hover { color: white; }
-.gpt-settings-link { margin: 10px; padding: 11px; border: 0; border-top: 1px solid rgba(255,255,255,.08); background: transparent; color: var(--muted); cursor: pointer; text-align: left; }
+.gpt-settings-link { margin: 10px; padding: 11px; border: 0; border-top: 1px solid rgba(255,255,255,.08); background: transparent; color: var(--muted); cursor: pointer; text-align: left; text-decoration: none; }
+.gpt-settings-link:hover { color: #fff; }
 .gpt-chat { position: relative; display: flex; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden; background: radial-gradient(820px 440px at 50% 0, rgba(124,58,237,.08), transparent 70%); }
 .gpt-chat-head { display: flex; min-height: 60px; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 14px; padding: 11px 22px; border-bottom: 1px solid rgba(255,255,255,.06); background: rgba(11,14,25,.78); backdrop-filter: blur(12px); }
 .gpt-chat-head h2, .gpt-setup-heading h2 { margin: 2px 0 0; font-size: 16px; }
@@ -74,7 +92,31 @@
 .gpt-table-wrap th, .gpt-table-wrap td { padding: 8px 10px; border: 1px solid rgba(255,255,255,.1); text-align: left; vertical-align: top; }
 .gpt-table-wrap th { background: rgba(124,58,237,.1); color: #ede9fe; }
 .gpt-message.user .gpt-message-content { display: inline-block; padding: 11px 16px; border: 1px solid rgba(167,139,250,.18); border-radius: 6px 18px 18px 18px; background: #1a2136; }
+.gpt-user-actions { opacity: 0; transition: opacity .14s ease; margin-top: 6px; }
+.gpt-message.user:hover .gpt-user-actions, .gpt-message.user:focus-within .gpt-user-actions { opacity: 1; }
+@media (hover: none) { .gpt-user-actions { opacity: 1; } }
+.gpt-edit-box { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid rgba(167,139,250,.42); border-radius: 14px; background: #151b2f; }
+.gpt-edit-box textarea { width: 100%; min-height: 70px; padding: 6px 8px; border: 1px solid rgba(255,255,255,.1); border-radius: 8px; background: rgba(0,0,0,.22); color: #f1f5ff; font: 14px/1.55 var(--sans); resize: vertical; }
+.gpt-edit-box textarea:focus { outline: none; border-color: rgba(167,139,250,.55); }
+.gpt-edit-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.gpt-edit-actions small { color: rgba(238,242,255,.5); font-size: 11px; }
+.gpt-edit-actions > div { display: flex; gap: 6px; }
+.gpt-edit-actions .btn { padding: 5px 11px; font-size: 11.5px; }
 .gpt-message-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; color: rgba(238,242,255,.54); font-size: 11.5px; }
+.gpt-sources-toggle { padding: 4px 10px !important; border: 1px solid rgba(96,165,250,.26) !important; border-radius: 999px; background: rgba(37,99,235,.09) !important; color: #bfdbfe !important; font-size: 11px; font-weight: 700; transition: background .14s ease, border-color .14s ease; }
+.gpt-sources-toggle:hover, .gpt-sources-toggle.open { border-color: rgba(96,165,250,.55) !important; background: rgba(37,99,235,.2) !important; color: #fff !important; }
+.gpt-source-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+.gpt-source-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 260px; padding: 4px 9px; border: 1px solid rgba(96,165,250,.18); border-radius: 999px; background: rgba(37,99,235,.06); color: rgba(219,234,254,.84); cursor: pointer; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: border-color .14s ease, background .14s ease; }
+.gpt-source-chip span { color: #93c5fd; font-weight: 800; }
+.gpt-source-chip:hover { border-color: rgba(96,165,250,.5); background: rgba(37,99,235,.15); color: #fff; }
+.gpt-source-chip.more { border-style: dashed; color: rgba(191,219,254,.72); }
+.gpt-related-sources { margin-top: 10px; }
+.gpt-related-toggle { padding: 4px 8px; border: 1px solid rgba(255,255,255,.1); border-radius: 8px; background: rgba(255,255,255,.03); color: rgba(238,242,255,.62); cursor: pointer; font-size: 11px; }
+.gpt-related-toggle:hover { border-color: rgba(167,139,250,.35); color: #fff; }
+.gpt-related-sources .gpt-citations-list { margin-top: 8px; }
+.gpt-citation-card.related { opacity: .82; border-color: rgba(255,255,255,.1); background: rgba(255,255,255,.025); }
+.gpt-scroll-latest { position: absolute; right: 12px; bottom: calc(100% + 10px); z-index: 10; padding: 6px 12px; border: 1px solid rgba(167,139,250,.4); border-radius: 999px; background: rgba(20,25,43,.96); color: #ede9fe; cursor: pointer; font-size: 11.5px; font-weight: 700; box-shadow: 0 8px 24px rgba(0,0,0,.45); }
+.gpt-scroll-latest:hover { border-color: #a78bfa; background: #1e2540; color: #fff; }
 .gpt-citations-panel { margin-top: 16px; padding-top: 14px; border-top: 1px solid rgba(255,255,255,.08); }
 .gpt-citations-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 9px; }
 .gpt-citations-heading strong { color: rgba(246,247,255,.86); font-size: 12px; }
@@ -100,8 +142,14 @@
 .gpt-research-details { margin-top: 9px; color: rgba(238,242,255,.56); font-size: 11.5px; }
 .gpt-research-details summary { cursor: pointer; }
 .gpt-research-details div { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
+.gpt-citation-wrap { position: relative; display: inline-block; }
 .gpt-citation { display: inline-flex; margin: 0 1px; padding: 1px 5px; transform: translateY(-1px); border: 1px solid rgba(96,165,250,.28); border-radius: 6px; background: rgba(37,99,235,.12); color: #bfdbfe; cursor: pointer; font-size: 10px; font-weight: 900; }
-.gpt-citation:hover { border-color: rgba(96,165,250,.7); background: rgba(37,99,235,.22); }
+.gpt-citation.preview { opacity: .82; cursor: default; }
+.gpt-citation:hover:not(:disabled) { border-color: rgba(96,165,250,.7); background: rgba(37,99,235,.22); }
+.gpt-citation-tooltip { pointer-events: none; position: absolute; bottom: calc(100% + 7px); left: 50%; z-index: 40; display: flex; width: 260px; max-width: 72vw; flex-direction: column; gap: 4px; padding: 8px 10px; transform: translateX(-50%) translateY(4px); border: 1px solid rgba(96,165,250,.38); border-radius: 10px; background: rgba(13,18,33,.98); box-shadow: 0 14px 36px rgba(0,0,0,.6); opacity: 0; transition: opacity .14s ease, transform .14s ease; text-align: left; white-space: normal; }
+.gpt-citation-tooltip strong { color: #dbeafe; font-size: 11px; line-height: 1.35; }
+.gpt-citation-tooltip small { color: rgba(238,242,255,.72); font-size: 10.5px; line-height: 1.45; }
+.gpt-citation-wrap:hover .gpt-citation-tooltip, .gpt-citation:focus-visible + .gpt-citation-tooltip { opacity: 1; transform: translateX(-50%) translateY(0); }
 .gpt-research-status { display: flex; max-width: 798px; align-items: center; gap: 13px; margin: 8px auto 20px; padding: 13px 18px; color: rgba(238,242,255,.75); }
 .gpt-research-status div { display: flex; flex-direction: column; gap: 3px; }
 .gpt-research-status strong { font-size: 12px; }
@@ -114,7 +162,7 @@
 @keyframes gpt-pulse { 70% { box-shadow: 0 0 0 9px rgba(167,139,250,0); } 100% { box-shadow: 0 0 0 0 rgba(167,139,250,0); } }
 .gpt-chat-error { display: flex; align-items: center; justify-content: space-between; gap: 12px; max-width: 760px; margin: 12px auto; }
 .gpt-chat-error .btn { flex: 0 0 auto; padding: 5px 12px; font-size: 11.5px; }
-.gpt-composer-wrap { position: absolute; right: 0; bottom: 0; left: 0; z-index: 8; padding: 16px max(22px, calc((100% - 828px) / 2)) 12px; background: linear-gradient(180deg, transparent, rgba(10,13,22,.96) 28%); pointer-events: none; }
+.gpt-composer-wrap { position: absolute; right: 0; bottom: 0; left: 0; z-index: 8; padding: 20px max(22px, calc((100% - 828px) / 2)) 12px; background: linear-gradient(180deg, rgba(10,13,22,0), rgba(10,13,22,.96) 26%, #0a0d16 42%); pointer-events: none; }
 .gpt-composer-anchor { position: relative; pointer-events: auto; }
 .gpt-composer { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px 9px 14px; border: 1px solid rgba(255,255,255,.13); border-radius: 20px; background: #14192b; box-shadow: 0 18px 48px rgba(0,0,0,.48); transition: border-color .16s ease, box-shadow .16s ease; }
 .gpt-composer:focus-within { border-color: rgba(167,139,250,.5); box-shadow: 0 20px 54px rgba(0,0,0,.56), 0 0 0 3px rgba(167,139,250,.12); }
@@ -181,7 +229,7 @@
 .gpt-source-meta { display: flex; flex-wrap: wrap; gap: 6px; margin: 16px 0; }
 .gpt-source-meta span { padding: 5px 8px; border-radius: 999px; background: rgba(255,255,255,.06); color: var(--muted); font-size: 10px; }
 .gpt-source-excerpt-label { margin: 4px 0 7px; color: #93c5fd; font-size: 9px; font-weight: 850; letter-spacing: .06em; text-transform: uppercase; }
-.gpt-source-drawer blockquote { margin: 16px 0 24px; padding: 16px; border: 1px solid rgba(96,165,250,.2); border-left: 3px solid #60a5fa; border-radius: 10px; background: rgba(37,99,235,.07); font-size: 13px; line-height: 1.7; }
+.gpt-source-drawer blockquote { margin: 12px 0 20px; padding: 14px 16px; max-height: 240px; overflow-y: auto; border: 1px solid rgba(96,165,250,.2); border-left: 3px solid #60a5fa; border-radius: 10px; background: rgba(37,99,235,.07); font-size: 13px; line-height: 1.7; white-space: pre-wrap; }
 .gpt-source-loading { color: var(--muted); font-size: 12px; }
 .gpt-full-source h4 { margin: 0 0 12px; }
 .gpt-full-source section { margin: 0 0 12px; padding: 14px; border: 1px solid rgba(255,255,255,.07); border-radius: 10px; color: rgba(238,242,255,.72); font-size: 12px; line-height: 1.7; white-space: pre-wrap; }

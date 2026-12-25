@@ -17,12 +17,17 @@ function normalizedModel(value) {
 function abortableTimeout(signal, timeoutMs) {
   const controller = new AbortController();
   let fromParent = false;
+  let fromTimeout = false;
   const onAbort = () => { fromParent = true; controller.abort(signal?.reason); };
   if (signal?.aborted) onAbort(); else signal?.addEventListener('abort', onAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(new Error('timeout')), timeoutMs);
+  const timer = setTimeout(() => {
+    fromTimeout = true;
+    controller.abort(Object.assign(new Error('timeout'), { name: 'TimeoutError', isTimeout: true }));
+  }, timeoutMs);
   return {
     signal: controller.signal,
     wasParentAbort: () => fromParent,
+    wasTimeout: () => fromTimeout,
     close: () => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); },
   };
 }
@@ -84,8 +89,8 @@ async function request(baseUrl, path, { method = 'POST', body, signal, timeoutMs
     if (!response.ok) throw new Error(payload.error || `Ollama returned HTTP ${response.status}`);
     return payload;
   } catch (error) {
-    if (error?.name === 'AbortError' && timeout.wasParentAbort()) throw Object.assign(new Error('Generation cancelled'), { name: 'AbortError' });
-    if (error?.name === 'AbortError') throw new Error('Ollama request timed out');
+    if (timeout.wasParentAbort()) throw Object.assign(new Error('Generation cancelled'), { name: 'AbortError' });
+    if (timeout.wasTimeout() || error?.name === 'AbortError' || error?.name === 'TimeoutError' || error?.isTimeout) throw new Error('Ollama request timed out');
     if (error instanceof TypeError || /fetch failed|ECONNREFUSED|ENOTFOUND/iu.test(String(error?.message || ''))) {
       throw new Error(`Cannot reach Ollama at ${normalizeBaseUrl(baseUrl)}.`);
     }
@@ -444,10 +449,12 @@ async function chatStream({ baseUrl, model, messages, think = false, options = {
       const finalContent = stripThinkBlocks(rawText);
       return { content: finalContent, metrics };
     } catch (error) {
-      if (error?.name === 'AbortError' && timeout.wasParentAbort()) {
+      if (timeout.wasParentAbort()) {
         throw Object.assign(new Error('Generation cancelled'), { name: 'AbortError' });
       }
-      if (error?.name === 'AbortError') throw new Error('Ollama request timed out');
+      if (timeout.wasTimeout() || error?.name === 'AbortError' || error?.name === 'TimeoutError' || error?.isTimeout) {
+        throw new Error('Ollama request timed out');
+      }
       if (error instanceof TypeError || /fetch failed|ECONNREFUSED|ENOTFOUND/iu.test(String(error?.message || ''))) {
         throw new Error(`Cannot reach Ollama at ${normalizeBaseUrl(baseUrl)}.`);
       }
