@@ -6,7 +6,7 @@ const ollama = require('../src/ollama');
 const { buildLexicalQuery, buildQueryEmbeddingText, rerankPassageMatches, findAcceptedMatch, buildSearchResponse, contentHash, RETRIEVAL_SCHEMA_VERSION, isAnswerUnitSchemaVersion } = require('../src/core');
 const { createDistanceSearchService } = require('../src/distanceSearchService');
 const { extractMultiSentenceSnippet, normalizeSpiritual } = require('../src/distanceSearch');
-const { hasParadeSearch, invalidateParadeCache, resolveEffectiveLanguages, resolveQueryEmbeddingCached, searchParadeHybrid } = require('../src/paradeSearch');
+const { hasParadeSearch, invalidateParadeCache, loadSupportData, resolveEffectiveLanguages, resolveQueryEmbeddingCached, searchParadeHybrid } = require('../src/paradeSearch');
 const { preloadCrossEncoderReranker } = require('../src/crossEncoderReranker');
 const { WEBSITE_DISCOURSES, matchesSourceType } = require('../src/sourceScope');
 const { mixDistanceWebsiteResults, mixSemanticWebsiteResults } = require('../src/websiteResultMixing');
@@ -439,6 +439,7 @@ async function start() {
       .catch(error => console.warn('Cross-encoder startup preload deferred:', sanitizeError(error)));
     void db.getSearchIndexStatus(reader).then(status => status.recordCount && Promise.all([
       db.withDistancePool(reader, pool => hasParadeSearch(pool), { keepWarm: true }),
+      db.withDistancePool(reader, pool => loadSupportData(pool), { keepWarm: true }),
       db.withDistancePool(reader, pool => distance.prepare(pool), { keepWarm: true }),
       getIastVocabulary(indexRevision(status.corpus)),
     ])).catch(console.error);

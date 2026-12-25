@@ -294,6 +294,9 @@ test('linguistic helpers normalize Indic transliterations, number words, ZWNJ, a
   assert.equal(indicSkeleton('maayaa'), indicSkeleton('maya'));
   assert.equal(indicSkeleton('moola'), indicSkeleton('mula'));
   assert.equal(indicSkeleton('bhasmaasura'), indicSkeleton('bhasmasura'));
+  assert.equal(indicSkeleton('kshiyate'), indicSkeleton('ksiyate'));
+  assert.equal(indicSkeleton('kshiyate'), indicSkeleton('ksheeyate'));
+  assert.equal(indicSkeleton('nabhuktam'), indicSkeleton('naabhuktam'));
   assert.equal(lightStem('rigidity'), lightStem('rigid'));
   assert.equal(lightStem('differences'), lightStem('difference'));
   assert.deepEqual(normalizeNumberPhrases('twenty-four gurus of Dattatreya'), ['24']);

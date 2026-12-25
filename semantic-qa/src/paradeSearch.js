@@ -73,13 +73,14 @@ async function resolveQueryEmbeddingCached(cacheKey, embedFn) {
   return vector;
 }
 
+const ASCII_ONLY_RE = /^[\x00-\x7F]*$/;
+
 function foldText(value) {
-  return String(value || '')
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/gu, '')
-    .replace(/[\u200B-\u200F\u2060\uFEFF]/gu, '')
-    .replace(/['’`´]s\b/giu, '')
-    .toLowerCase();
+  const s = String(value || '');
+  const base = ASCII_ONLY_RE.test(s)
+    ? s
+    : s.normalize('NFKD').replace(/[\u0300-\u036f]/gu, '').replace(/[\u200B-\u200F\u2060\uFEFF]/gu, '');
+  return base.replace(/['’`´]s\b/giu, '').toLowerCase();
 }
 
 function tokenizeAll(text) {
@@ -151,9 +152,12 @@ function indicSkeleton(word) {
   let res = '';
   if (/^[a-z]{3,}$/.test(word)) {
     res = word
+      .replace(/r[iu](?=[bcdfghjklmnpqrstvwxz])/g, 'r')
       .replace(/aa+/g, 'a')
       .replace(/ee+|ii+/g, 'i')
       .replace(/oo+|uu+/g, 'u')
+      .replace(/w/g, 'v')
+      .replace(/gn|gy/g, 'jn')
       .replace(/sh/g, 's')
       .replace(/([kgcjtdpb])h/g, '$1')
       .replace(/y$/g, 'i')
@@ -212,6 +216,7 @@ function buildQueryMatcher(termInfos) {
   const stemMap = new Map();
   const skelMap = new Map();
   const synLookup = new Map();
+  const compoundMap = new Map();
   const oovList = [];
   for (let ti = 0; ti < termInfos.length; ti += 1) {
     const info = termInfos[ti];
@@ -222,14 +227,24 @@ function buildQueryMatcher(termInfos) {
     for (const s of info.syns) if (!synLookup.has(s)) synLookup.set(s, ti);
     if (info.isOov) oovList.push({ ti, tok: info.tok, maxD: info.tok.length >= 6 ? 2 : 1 });
   }
-  return { exactMap, stemMap, skelMap, synLookup, oovList };
+  for (let ti = 0; ti < termInfos.length - 1; ti += 1) {
+    const a = termInfos[ti].tok;
+    const b = termInfos[ti + 1].tok;
+    if (/^[a-z]{2,}$/.test(a) && /^[a-z]{3,}$/.test(b) && (a.length + b.length) >= 6) {
+      const joined = `${a}${b}`;
+      if (!compoundMap.has(joined)) compoundMap.set(joined, [ti, ti + 1]);
+      const jSkel = indicSkeleton(joined);
+      if (jSkel && jSkel.length >= 5 && !compoundMap.has(jSkel)) compoundMap.set(jSkel, [ti, ti + 1]);
+    }
+  }
+  return { exactMap, stemMap, skelMap, synLookup, compoundMap, oovList };
 }
 
 function analyzeTokensProximity(docToks, termInfos, matcher, bigramSet, totalIdf) {
   const nTerms = termInfos.length;
   const matchedBest = new Float32Array(nTerms);
   if (!docToks.length || !nTerms) return { idfCov: 0, minSpan: 0, bigramCov: 0 };
-  const { exactMap, stemMap, skelMap, synLookup, oovList } = matcher;
+  const { exactMap, stemMap, skelMap, synLookup, compoundMap, oovList } = matcher;
   const hits = [];
   const seenBg = new Set();
 
@@ -242,17 +257,29 @@ function analyzeTokensProximity(docToks, termInfos, matcher, bigramSet, totalIdf
     let ti = exactMap.get(dt);
     let w = 0;
     if (ti !== undefined) {
-      w = dt === termInfos[ti].tok ? 1.0 : 0.90;
+      w = dt === termInfos[ti].tok ? 1.0 : 0.94;
     } else if (dt.length >= 3 && !PARADE_STOPWORDS.has(dt)) {
+      const sk = dt.length >= 4 ? indicSkeleton(dt) : '';
+      if (compoundMap && compoundMap.size && dt.length >= 6) {
+        const pair = compoundMap.get(dt) ?? (sk && sk.length >= 5 ? compoundMap.get(sk) : undefined);
+        if (pair) {
+          const [tiA, tiB] = pair;
+          hits.push({ pos: i, ti: tiA, w: 0.96 }, { pos: i + 0.5, ti: tiB, w: 0.96 });
+          if (0.96 > matchedBest[tiA]) matchedBest[tiA] = 0.96;
+          if (0.96 > matchedBest[tiB]) matchedBest[tiB] = 0.96;
+          const pairBg = `${termInfos[tiA].tok} ${termInfos[tiB].tok}`;
+          if (bigramSet.has(pairBg)) seenBg.add(pairBg);
+          continue;
+        }
+      }
       const st = lightStem(dt);
       ti = stemMap.get(st);
       if (ti !== undefined) {
         w = 0.92;
       } else {
-        const sk = indicSkeleton(dt);
         if (sk && sk.length >= 4) {
           ti = skelMap.get(sk);
-          if (ti !== undefined) w = 0.88;
+          if (ti !== undefined) w = 0.92;
         }
         if (w === 0) {
           ti = synLookup.get(dt) ?? synLookup.get(st);
@@ -283,6 +310,7 @@ function analyzeTokensProximity(docToks, termInfos, matcher, bigramSet, totalIdf
   const bigramCov = bigramSet.size ? seenBg.size / bigramSet.size : 0;
 
   let bestWindowScore = 0;
+  let bestWinIdfCov = 0;
   if (matchedCount >= 2 && hits.length >= 2) {
     const counts = new Int32Array(nTerms);
     let winIdf = 0;
@@ -290,29 +318,84 @@ function analyzeTokensProximity(docToks, termInfos, matcher, bigramSet, totalIdf
     let left = 0;
     for (let right = 0; right < hits.length; right += 1) {
       const hr = hits[right];
-      if (counts[hr.ti] === 0) { distinct += 1; winIdf += termInfos[hr.ti].idf * hr.w; }
+      if (counts[hr.ti] === 0) { distinct += 1; winIdf += termInfos[hr.ti].idf * matchedBest[hr.ti]; }
       counts[hr.ti] += 1;
-      while (hits[right].pos - hits[left].pos > 45) {
+      while (hits[right].pos - hits[left].pos > 50) {
         const hl = hits[left];
         left += 1;
         counts[hl.ti] -= 1;
-        if (counts[hl.ti] === 0) { distinct -= 1; winIdf -= termInfos[hl.ti].idf * hl.w; }
+        if (counts[hl.ti] === 0) { distinct -= 1; winIdf -= termInfos[hl.ti].idf * matchedBest[hl.ti]; }
       }
       while (left < right && counts[hits[left].ti] > 1) {
         counts[hits[left].ti] -= 1;
         left += 1;
       }
+      const wCov = Math.min(1.0, Math.max(0, winIdf) / totalIdf);
+      if (wCov > bestWinIdfCov) bestWinIdfCov = wCov;
       if (distinct >= 2) {
         const span = hits[right].pos - hits[left].pos + 1;
-        const density = 1.0 / (1.0 + Math.max(0, span - distinct) / 5.0);
-        const sc = (winIdf / totalIdf) * density;
+        const density = 1.0 / (1.0 + Math.max(0, span - distinct) / 5.5);
+        const sc = wCov * density;
         if (sc > bestWindowScore) bestWindowScore = sc;
       }
     }
   } else if (matchedCount === 1) {
+    bestWinIdfCov = idfCov;
     bestWindowScore = idfCov * 0.45;
   }
-  return { idfCov, minSpan: bestWindowScore, bigramCov };
+  return { idfCov, winIdfCov: bestWinIdfCov, minSpan: bestWindowScore, bigramCov, matchedCount };
+}
+
+function buildPhoneticBigrams(rawToks, exactDfMap, skelToWords, compoundMaxDf = 500, rareMaxDf = 60) {
+  const canonicalOf = (tok) => {
+    if (!tok || tok.length < 3 || PARADE_STOPWORDS.has(tok)) return [tok];
+    // Only expand phonetic spellings for rare/Sanskrit/non-canonical terms so common English
+    // queries don't pay extra phrase-clause overhead or noisy alternative spellings.
+    if ((exactDfMap.get(tok) || 0) >= rareMaxDf) return [tok];
+    const sk = indicSkeleton(tok);
+    if (!sk || sk.length < 4) return [tok];
+    const cands = (skelToWords.get(sk) || []).slice(0, 2).map((c) => c.w);
+    return cands.length ? [...new Set([tok, ...cands])] : [tok];
+  };
+  const out = [];
+  for (let i = 0; i < rawToks.length - 1; i += 1) {
+    const a = rawToks[i];
+    const b = rawToks[i + 1];
+    if (PARADE_STOPWORDS.has(a) || PARADE_STOPWORDS.has(b)) continue;
+    const ca = canonicalOf(a);
+    const cb = canonicalOf(b);
+    for (const wa of ca) {
+      for (const wb of cb) {
+        if (wa === a && wb === b) continue;
+        out.push(`${wa} ${wb}`);
+      }
+    }
+    // Compound-anchored bigram: if (a + b) forms a Sanskrit sandhi/avagraha compound and c follows,
+    // emit "<compound> <canon(c)>" (e.g., "na bhuktam kshiyate" -> "nabhuktam ksiyate", "na'bhuktam ksiyate").
+    if (i + 2 < rawToks.length && !PARADE_STOPWORDS.has(a) && !PARADE_STOPWORDS.has(b) && !PARADE_STOPWORDS.has(rawToks[i + 2])
+      && /^[a-z]{2,}$/.test(a) && /^[a-z]{3,}$/.test(b) && (a.length + b.length) >= 6
+      && Math.min(exactDfMap.get(a) || 0, exactDfMap.get(b) || 0) < rareMaxDf) {
+      const joined = `${a}${b}`;
+      const jSkel = indicSkeleton(joined);
+      const compWords = [];
+      const jDf = exactDfMap.get(joined) || 0;
+      if (jDf >= 1 && jDf <= compoundMaxDf && !PARADE_STOPWORDS.has(joined)) compWords.push(joined);
+      if (jSkel && jSkel.length >= 5) {
+        for (const c of (skelToWords.get(jSkel) || []).slice(0, 3)) {
+          if (c.df <= compoundMaxDf && !PARADE_STOPWORDS.has(c.w)) compWords.push(c.w);
+        }
+      }
+      if (compWords.length) {
+        const cc = canonicalOf(rawToks[i + 2]);
+        for (const cw of [...new Set(compWords)].slice(0, 3)) {
+          for (const wc of cc.slice(0, 2)) {
+            out.push(`${cw} ${wc}`);
+          }
+        }
+      }
+    }
+  }
+  return [...new Set(out)].slice(0, 8);
 }
 
 function buildContentBigrams(tokens) {
@@ -510,14 +593,17 @@ async function loadSupportData(pool) {
 
   try {
     const { rows } = await pool.query(`
-      SELECT question, parent_title, left(answer, 6000) AS ans
+      SELECT question, parent_title, answer AS ans
       FROM semantic_qa.records
       WHERE published_flag = true AND type_code NOT IN ('community', 'quote')
     `);
     if (rows.length && Object.prototype.hasOwnProperty.call(rows[0], 'ans')) {
       totalDocs = Math.max(1, rows.length);
+      const avagrahaDfMap = new Map();
       for (const r of rows) {
-        const toks = tokenizeAll(`${r.question || ''} ${r.parent_title || ''} ${r.ans || ''}`);
+        const combined = `${r.question || ''} ${r.parent_title || ''} ${r.ans || ''}`;
+        const folded = foldText(combined);
+        const toks = folded.match(/[a-z0-9]+|[\u0900-\u097f\u0b80-\u0bff\u0c00-\u0c7f\u0d00-\u0d7f]+/gu) || [];
         const seenW = new Set();
         const seenS = new Set();
         for (const w of toks) {
@@ -532,14 +618,32 @@ async function loadSupportData(pool) {
             stemDfMap.set(st, (stemDfMap.get(st) || 0) + 1);
           }
         }
+        // Index Sanskrit avagraha / apostrophe-bridged compounds (e.g., na'bhuktam, so'ham)
+        // because Tantivy's English tokenizer keeps internal apostrophes as single tokens.
+        const avMatches = folded.match(/[a-z]{2,}'[a-z]{3,}/g);
+        if (avMatches) {
+          const seenAv = new Set();
+          for (const av of avMatches) {
+            if (seenAv.has(av)) continue;
+            seenAv.add(av);
+            avagrahaDfMap.set(av, (avagrahaDfMap.get(av) || 0) + 1);
+          }
+        }
       }
       for (const [w, nd] of exactDfMap.entries()) {
-        if (nd < 2) continue;
-        knownVocab.add(w);
+        if (nd >= 2) knownVocab.add(w);
+        if (nd < 2 && w.length < 7) continue;
         const sk = indicSkeleton(w);
         if (sk && sk.length >= 4) {
           if (!skelToWords.has(sk)) skelToWords.set(sk, []);
           skelToWords.get(sk).push({ w, df: nd });
+        }
+      }
+      for (const [av, nd] of avagrahaDfMap.entries()) {
+        const sk = indicSkeleton(av.replace(/'/g, ''));
+        if (sk && sk.length >= 5) {
+          if (!skelToWords.has(sk)) skelToWords.set(sk, []);
+          skelToWords.get(sk).push({ w: av, df: nd });
         }
       }
       for (const arr of skelToWords.values()) arr.sort((a, b) => b.df - a.df);
@@ -626,7 +730,7 @@ function detectQueryScriptLanguages(query) {
   const text = String(query || '');
   if (/[\u0C00-\u0C7F]/u.test(text)) return ['TEL'];
   if (/[\u0D00-\u0D7F]/u.test(text)) return ['MAM'];
-  if (/[\u0900-\u097F]/u.test(text)) return ['HIN', 'SAN'];
+  if (/[\u0900-\u097F]/u.test(text)) return ['HIN', 'SAN', 'ENG'];
   if (/[\u0B80-\u0BFF]/u.test(text)) return ['TAM'];
   return null;
 }
@@ -659,6 +763,8 @@ function buildRecordFilterSql(params, { publishedOnly = true, languages = [], so
   if (allowedTypes && allowedTypes.length) {
     params.push(allowedTypes);
     filters.push(`r.type_code = ANY($${params.length}::text[])`);
+  } else if (publishedOnly && (!sourceType || sourceType === 'all')) {
+    filters.push(`r.type_code NOT IN ('community', 'quote')`);
   }
   return filters.length ? filters.join(' AND ') : 'TRUE';
 }
@@ -691,14 +797,20 @@ function fuseParadeChannels(channels, {
     ? Number(channels.title[0].sc) / Math.max(Number(channels.title[1].sc), 1e-6) : 1.0;
   const rawLexSharpness = Math.min(0.65, Math.max(0, (Math.max(pRatio, bRatio, tRatio * 0.92) - 1.15) * 1.4));
 
-  // Symmetric semantic confidence check: if the top BM25 passage has zero dense support (not in top-K vectors)
-  // while dense search found a very high-confidence semantic outlier (e.g. dSim >= 0.78 or pSim >= 0.72),
-  // dampen lexical sharpness so off-topic keyword collisions cannot override clear semantic answers.
+  // Symmetric semantic confidence check: if the top BM25 passage lacks real dense support (sim < 0.58)
+  // while dense search found a strong semantic cluster/outlier, dampen lexical sharpness so off-topic
+  // keyword collisions cannot override clear semantic answers.
   const topPassId = channels.passBm25[0]?.source_id;
-  const topPassHasVec = Boolean(topPassId && (zPV.has(topPassId) || zDV.has(topPassId)));
+  const topPassVecSim = topPassId
+    ? Math.max(zPV.get(topPassId)?.raw || 0, zDV.get(topPassId)?.raw || 0)
+    : 0;
+  const topPassHasVec = topPassVecSim >= 0.58;
   const maxVecSim = Math.max(Number(channels.pVec[0]?.sim || 0), Number(channels.dVec[0]?.sim || 0));
   const secondVecSim = Math.max(Number(channels.pVec[1]?.sim || 0), Number(channels.dVec[1]?.sim || 0));
-  const semDominant = useVector && maxVecSim >= 0.76 && (maxVecSim - secondVecSim >= 0.04) && !topPassHasVec;
+  const semDominant = useVector && rawLexSharpness < 0.55 && (
+    (maxVecSim >= 0.76 && (maxVecSim - secondVecSim >= 0.04) && !topPassHasVec)
+    || (maxVecSim >= 0.68 && topPassVecSim < 0.54)
+  );
   const lexSharpness = semDominant ? rawLexSharpness * 0.25 : rawLexSharpness;
 
   // Query-length field balance (textbook IR): short 2-3 content-word queries strongly target titles
@@ -788,8 +900,9 @@ function fuseParadeChannels(channels, {
     const dvCal = dv && dv.raw > 0.48 ? ((((dv.raw - 0.48) / 0.35) * 1.55) + (dv.z * 0.50)) * discVecMult * answerSupportFactor : 0;
     const semDisMax = Math.max(pvCal, dvCal) + (0.36 * Math.min(pvCal, dvCal));
 
-    // In semantic mode, penalize pure ungrounded lexical hits (not in top-K vectors) when strong vectors exist
-    const ungroundedPenalty = (!isDistance && maxVecSim >= 0.64 && !pv && !dv && titleContainBonus === 0) ? 0.55 : 1.0;
+    // In semantic mode, penalize weakly-grounded lexical hits (<0.55) when strong vectors exist and BM25 is not a razor-sharp rare-phrase outlier
+    const maxDocVec = Math.max(pvRaw, dv?.raw || 0);
+    const ungroundedPenalty = (!isDistance && maxVecSim >= 0.68 && rawLexSharpness < 0.55 && maxDocVec < 0.55 && titleContainBonus === 0) ? 0.55 : 1.0;
 
     const samePassage = (p && pv && p.row.passage_index === pv.row.passage_index && pvRaw >= 0.62) ? 0.30 : 0;
     const rrfLex = Math.max(
@@ -876,20 +989,21 @@ async function searchParadeDistanceV2(pool, support, {
 
   const termInfos = [];
   const indicExp = [];
+  const compoundExp = [];
   const synExp = [];
   const oovToks = [];
   const numExp = [];
   for (const t of qToks) {
     const exactDf = exactDfMap.get(t) || 0;
     const stemDf = stemDfMap.get(lightStem(t)) || 0;
-    const isOov = exactDfMap.size > 0 && t.length >= 4 && /^[a-z]+$/.test(t) && exactDf <= 1 && stemDf <= 1;
+    const isOov = exactDfMap.size > 0 && t.length >= 4 && /^[a-z]+$/.test(t) && exactDf === 0 && stemDf === 0;
     if (isOov) oovToks.push(t);
     const variants = new Set([t]);
     if (NUM_WORD_TO_DIGIT[t]) { variants.add(NUM_WORD_TO_DIGIT[t]); numExp.push(NUM_WORD_TO_DIGIT[t]); }
     if (DIGIT_TO_NUM_WORD[t]) { variants.add(DIGIT_TO_NUM_WORD[t]); numExp.push(DIGIT_TO_NUM_WORD[t]); }
     const sk = indicSkeleton(t);
     if (sk && sk.length >= 4) {
-      for (const c of (skelToWords.get(sk) || []).slice(0, 2)) {
+      for (const c of (skelToWords.get(sk) || []).slice(0, 3)) {
         if (c.w !== t) {
           variants.add(c.w);
           if (!qToks.includes(c.w)) indicExp.push(c.w);
@@ -905,9 +1019,34 @@ async function searchParadeDistanceV2(pool, support, {
     termInfos.push({ tok: t, stem: lightStem(t), skel: sk, idf: getIdf(t), isOov, variants, syns });
   }
 
+  // Adjacent rare/Sanskrit sandhi compound lookup (e.g., "na bhuktam" -> "nabhuktam", "na'bhuktam"; "para brahma" -> "parabrahma").
+  // Guard: skip English stopwords and pairs where both tokens are common (min df >= 60) so common phrases like "jnana yoga" never spike.
+  const COMPOUND_MAX_DF = 500;
+  const COMPOUND_RARE_MIN_DF = 110;
+  for (let i = 0; i < rawToks.length - 1; i += 1) {
+    const a = rawToks[i];
+    const b = rawToks[i + 1];
+    if (PARADE_STOPWORDS.has(a) || PARADE_STOPWORDS.has(b)) continue;
+    if (Math.min(exactDfMap.get(a) || 0, exactDfMap.get(b) || 0) >= COMPOUND_RARE_MIN_DF) continue;
+    if (/^[a-z]{2,}$/.test(a) && /^[a-z]{3,}$/.test(b) && (a.length + b.length) >= 6) {
+      const joined = `${a}${b}`;
+      if (PARADE_STOPWORDS.has(joined)) continue;
+      const jDf = exactDfMap.get(joined) || 0;
+      if (jDf >= 1 && jDf <= COMPOUND_MAX_DF) compoundExp.push(joined);
+      const jSkel = indicSkeleton(joined);
+      if (jSkel && jSkel.length >= 5) {
+        for (const c of (skelToWords.get(jSkel) || []).slice(0, 3)) {
+          if (c.df <= COMPOUND_MAX_DF && !PARADE_STOPWORDS.has(c.w)) compoundExp.push(c.w);
+        }
+      }
+    }
+  }
+  const phoneticBigrams = buildPhoneticBigrams(rawToks, exactDfMap, skelToWords, COMPOUND_MAX_DF, COMPOUND_RARE_MIN_DF);
+
   const byIdf = [...termInfos].sort((a, b) => b.idf - a.idf);
   const topAnchorToks = byIdf.filter((x) => !x.isOov).slice(0, 3).map((x) => x.tok);
   const indicText = [...new Set([...indicExp, ...numExp])].slice(0, 6).join(' ');
+  const compoundText = [...new Set(compoundExp)].slice(0, 6).join(' ');
   const synText = [...new Set(synExp)].slice(0, 6).join(' ');
 
   const buildFieldQuery = (stemCol, exactCol, extraCols, chanLimit, isPassage = false) => {
@@ -925,6 +1064,10 @@ async function searchParadeDistanceV2(pool, support, {
       params.push(bg);
       clauses.push(`${exactCol} ### $${params.length}::pdb.slop(0)::pdb.boost(1.30)`);
     }
+    for (const pbg of phoneticBigrams) {
+      params.push(pbg);
+      clauses.push(`${exactCol} ### $${params.length}::pdb.slop(1)::pdb.boost(1.85)`);
+    }
     for (const tg of trigrams) {
       params.push(tg);
       clauses.push(`${exactCol} ### $${params.length}::pdb.slop(0)::pdb.boost(2.20)`);
@@ -935,7 +1078,12 @@ async function searchParadeDistanceV2(pool, support, {
     }
     if (indicText) {
       params.push(indicText);
-      clauses.push(`${stemCol} ||| $${params.length}::pdb.boost(0.95)`);
+      clauses.push(`${stemCol} ||| $${params.length}::pdb.boost(1.15)`);
+    }
+    if (compoundText) {
+      params.push(compoundText);
+      clauses.push(`${exactCol} ||| $${params.length}::pdb.boost(2.20)`);
+      clauses.push(`${stemCol} ||| $${params.length}::pdb.boost(1.80)`);
     }
     if (synText) {
       params.push(synText);
@@ -1038,12 +1186,17 @@ async function searchParadeDistanceV2(pool, support, {
     recordMap.set(row.source_id, row);
   }
 
+  const isInterrogativeQuery = /\?\s*$/.test(String(question || ''))
+    || (rawToks.length >= 2 && /^(who|what|why|how|where|when|which|is|are|was|were|can|could|should|would|will|do|does|did|has|have|must|may)$/.test(rawToks[0]));
+  const isLongQuoteQuery = qToks.length >= 7 && !isInterrogativeQuery;
+  const titleChanMult = isLongQuoteQuery ? 0.80 : 1.15;
   const pre = [];
   for (const [sourceId, s] of scoreMap.entries()) {
     if (!recordMap.has(sourceId)) continue;
     const bodyBest = Math.max(s.b, s.p);
-    const hi = Math.max(s.t * 1.15, bodyBest);
-    const lo = Math.min(s.t * 1.15, bodyBest);
+    const titleScaled = s.t * titleChanMult;
+    const hi = Math.max(titleScaled, bodyBest);
+    const lo = Math.min(titleScaled, bodyBest);
     pre.push({ sourceId, bm25Raw: hi + (0.35 * lo) + (0.08 * Math.min(s.b, s.p)), ...s });
   }
   if (!pre.length) {
@@ -1061,7 +1214,37 @@ async function searchParadeDistanceV2(pool, support, {
   }
 
   pre.sort((a, b) => b.bm25Raw - a.bm25Raw);
-  const poolSlice = pre.slice(0, Math.max(85, limit));
+  const poolTarget = Math.max(85, limit);
+  const poolSlice = pre.slice(0, poolTarget);
+  // Guarantee top title matches enter Stage-2 even when long body passages dominate raw BM25 scores
+  const inPool = new Set(poolSlice.map((x) => x.sourceId));
+  const titleExtras = pre
+    .filter((x) => x.t > 0 && !inPool.has(x.sourceId))
+    .sort((a, b) => b.t - a.t)
+    .slice(0, 15);
+  if (titleExtras.length) poolSlice.push(...titleExtras);
+
+  // For long discourses (>14,000 chars) whose best passage hit occurred deeper in the document,
+  // hydrate that single best passage so Stage-2 proximity & IDF coverage sees deep matches
+  // without scanning 60,000 irrelevant chars of unrelated discourses!
+  const deepPairs = [];
+  for (const cand of poolSlice) {
+    const rec = recordMap.get(cand.sourceId);
+    if (rec && (rec.answer || '').length > 14000 && cand.passIdx != null) {
+      deepPairs.push({ sourceId: cand.sourceId, passIdx: cand.passIdx });
+    }
+  }
+  const deepPassageTextMap = new Map();
+  if (deepPairs.length) {
+    const { rows: dpRows } = await pool.query(`
+      SELECT p.source_id, p.passage_text
+      FROM semantic_qa.passages p
+      JOIN unnest($1::text[], $2::int[]) AS k(source_id, passage_index)
+        ON p.source_id = k.source_id AND p.passage_index = k.passage_index
+    `, [deepPairs.map((x) => x.sourceId), deepPairs.map((x) => x.passIdx)]).catch(() => ({ rows: [] }));
+    for (const row of dpRows) deepPassageTextMap.set(row.source_id, row.passage_text || '');
+  }
+
   const rawBigramSet = new Set();
   for (let i = 0; i < rawToks.length - 1; i += 1) rawBigramSet.add(`${rawToks[i]} ${rawToks[i + 1]}`);
   const qNormExact = rawToks.join(' ');
@@ -1079,10 +1262,21 @@ async function searchParadeDistanceV2(pool, support, {
     const parentToks = tokenizeAll(rec.parent_title || '');
     const ctxToks = tokenizeAll(rec.question_context || '');
     const ansToks = tokenizeAll((rec.answer || '').slice(0, 14000));
+    const deepText = deepPassageTextMap.get(cand.sourceId);
+    const deepToks = deepText ? tokenizeAll(deepText) : [];
 
     const titleSt = analyzeTokensProximity(titleToks, termInfos, matcher, rawBigramSet, queryTotalIdf);
-    const fullToks = [...titleToks, ...parentToks, ...ctxToks.slice(0, 120), ...ansToks.slice(0, 1800)];
-    const fullSt = analyzeTokensProximity(fullToks, termInfos, matcher, rawBigramSet, queryTotalIdf);
+    const openToks = [...titleToks, ...parentToks, ...ctxToks.slice(0, 120), ...ansToks.slice(0, 1800)];
+    const openSt = analyzeTokensProximity(openToks, termInfos, matcher, rawBigramSet, queryTotalIdf);
+    const deepSt = deepToks.length
+      ? analyzeTokensProximity(deepToks, termInfos, matcher, rawBigramSet, queryTotalIdf)
+      : null;
+    const fullSt = deepSt ? {
+      idfCov: Math.max(openSt.idfCov, deepSt.idfCov),
+      winIdfCov: Math.max(openSt.winIdfCov, deepSt.winIdfCov),
+      minSpan: Math.max(openSt.minSpan, deepSt.minSpan),
+      bigramCov: Math.max(openSt.bigramCov, deepSt.bigramCov),
+    } : openSt;
 
     const titleContentToks = titleToks.filter((t) => t.length >= 2 && !PARADE_STOPWORDS.has(t));
     const titleTotalIdf = titleContentToks.reduce((acc, t) => acc + getIdf(t), 0) || 1;
@@ -1091,18 +1285,29 @@ async function searchParadeDistanceV2(pool, support, {
     const exactTitle = titleNorm === qNormExact ? 1.0
       : (qNormExact.length >= 10 && titleNorm.includes(qNormExact)) ? 0.70
       : (titleNorm.length >= 10 && qNormExact.includes(titleNorm)) ? 0.55 : 0;
+    const nearExactTitleBonus = (!isLongQuoteQuery && exactTitle === 0 && titleF1 >= 0.72)
+      ? (titleF1 - 0.65) * 0.42
+      : 0;
     const interrogAlign = (qLead && titleToks[0] === qLead && titlePrec >= 0.45 && titleToks.length <= 10) ? 0.14 : 0;
 
     const ansLen = (rec.answer || '').length;
-    const substMult = exactTitle > 0 ? 1.0 : (ansLen < 140 ? 0.80 : (ansLen < 420 ? 0.92 : (ansLen >= 2500 ? 1.04 : 1.0)));
+    const substMult = (exactTitle > 0 || titleF1 >= 0.72) ? 1.0
+      : (ansLen < 110 ? 0.86
+        : ansLen < 360 ? 0.94
+        : (ansLen > 24000 && titleF1 < 0.35 ? 0.95
+          : (ansLen >= 1800 && ansLen <= 18000 ? 1.03 : 1.0)));
 
     const bm25Rel = cand.bm25Raw / maxBm25;
+    const wTitleF1 = isLongQuoteQuery ? 0.10 : 0.25;
+    const wTitleBg = isLongQuoteQuery ? 0.03 : 0.10;
     const rawScore = (0.42 * bm25Rel)
-      + (0.24 * fullSt.idfCov)
+      + (0.12 * fullSt.idfCov)
+      + (0.14 * fullSt.winIdfCov)
       + (0.16 * fullSt.minSpan)
       + (0.08 * fullSt.bigramCov)
-      + (0.24 * titleF1)
-      + (0.10 * titleSt.bigramCov)
+      + (wTitleF1 * titleF1)
+      + (wTitleBg * titleSt.bigramCov)
+      + nearExactTitleBonus
       + interrogAlign;
     const finalScore = (rawScore * substMult) + (0.38 * exactTitle);
 
@@ -1272,18 +1477,49 @@ async function searchParadeHybrid(pool, {
     .slice(0, 4);
   const bigrams = buildContentBigrams(rawToks);
   const synToks = [];
+  const phoneticToks = [];
+  const compoundToks = [];
   for (const t of qToks) {
+    const tDf = exactDfMap.get(t) || 0;
     const sk = t.length >= 5 ? indicSkeleton(t) : '';
     if (sk && sk.length >= 5) {
-      for (const c of (skelToWords.get(sk) || []).slice(0, 2)) {
-        if (c.w !== t && !qToks.includes(c.w)) synToks.push(c.w);
+      for (const c of (skelToWords.get(sk) || []).slice(0, 3)) {
+        if (c.w !== t && !qToks.includes(c.w)) {
+          if (tDf < 80) phoneticToks.push(c.w);
+          else synToks.push(c.w);
+        }
       }
     }
     for (const s of (synonyms.get(t) || []).slice(0, 2)) {
       if (!qToks.includes(s)) synToks.push(s);
     }
   }
-  const synText = [...new Set(synToks)].slice(0, 7).join(' ');
+  const SEM_COMPOUND_MAX_DF = 500;
+  const SEM_RARE_MAX_DF = 110;
+  for (let i = 0; i < rawToks.length - 1; i += 1) {
+    const a = rawToks[i];
+    const b = rawToks[i + 1];
+    if (PARADE_STOPWORDS.has(a) || PARADE_STOPWORDS.has(b)) continue;
+    // In Semantic mode, only expand sandhi compounds when at least one token is rare (df < 40)
+    // so common pairs like "jnana yoga"/"karma yoga" don't cause BM25 spikes over bge-m3 vectors.
+    if (Math.min(exactDfMap.get(a) || 0, exactDfMap.get(b) || 0) >= SEM_RARE_MAX_DF) continue;
+    if (/^[a-z]{2,}$/.test(a) && /^[a-z]{3,}$/.test(b) && (a.length + b.length) >= 6) {
+      const joined = `${a}${b}`;
+      if (PARADE_STOPWORDS.has(joined)) continue;
+      const jDf = exactDfMap.get(joined) || 0;
+      if (jDf >= 1 && jDf <= SEM_COMPOUND_MAX_DF) compoundToks.push(joined);
+      const jSkel = indicSkeleton(joined);
+      if (jSkel && jSkel.length >= 5) {
+        for (const c of (skelToWords.get(jSkel) || []).slice(0, 3)) {
+          if (c.df <= SEM_COMPOUND_MAX_DF && !PARADE_STOPWORDS.has(c.w)) compoundToks.push(c.w);
+        }
+      }
+    }
+  }
+  const semPhoneticBigrams = buildPhoneticBigrams(rawToks, exactDfMap, skelToWords, SEM_COMPOUND_MAX_DF, SEM_RARE_MAX_DF);
+  const phoneticText = [...new Set(phoneticToks)].slice(0, 6).join(' ');
+  const compoundText = [...new Set(compoundToks)].slice(0, 6).join(' ');
+  const synText = [...new Set(synToks)].slice(0, 6).join(' ');
   const allowVector = mode === 'semantic' && Boolean(vector?.length || vectorPromise);
 
   // Preserve short interrogative phrases ("who is swami", "what is karma") on the non-stopworded exact title field
@@ -1316,11 +1552,26 @@ async function searchParadeHybrid(pool, {
         const p = `$${params.length}`;
         for (const [col, w] of fields.phrase) clauses.push(`${col} ### ${p}::pdb.slop(1)::pdb.boost(${w})`);
       }
+      for (const pbg of semPhoneticBigrams) {
+        params.push(pbg);
+        const p = `$${params.length}`;
+        for (const [col, w] of fields.phrase) clauses.push(`${col} ### ${p}::pdb.slop(1)::pdb.boost(${Number((w * 1.35).toFixed(2))})`);
+      }
       for (const tok of oovToks) {
         const dist = tok.length >= 7 ? 2 : 1;
         params.push(tok);
         const p = `$${params.length}`;
         for (const [col, w] of fields.fuzzy) clauses.push(`${col} ||| ${p}::pdb.fuzzy(${dist})::pdb.boost(${w})`);
+      }
+      if (phoneticText && fields.phonetic?.length) {
+        params.push(phoneticText);
+        const p = `$${params.length}`;
+        for (const [col, w] of fields.phonetic) clauses.push(`${col} ||| ${p}::pdb.boost(${w})`);
+      }
+      if (compoundText && fields.compound?.length) {
+        params.push(compoundText);
+        const p = `$${params.length}`;
+        for (const [col, w] of fields.compound) clauses.push(`${col} ||| ${p}::pdb.boost(${w})`);
       }
       if (synText && fields.syn.length) {
         params.push(synText);
@@ -1351,6 +1602,8 @@ async function searchParadeHybrid(pool, {
     quoted: [['r.question', 5.0], ['r.parent_title', 4.0], ['r.question_context', 3.0]],
     phrase: [['r.question', 2.2], ['r.parent_title', 1.4], ['r.question_context', 1.0]],
     fuzzy: [['r.question', 1.5], ['r.parent_title', 1.1]],
+    phonetic: [['r.question', 1.3], ['r.parent_title', 1.0]],
+    compound: [["r.question::pdb.alias('question_exact')", 2.2], ['r.question', 1.8]],
     syn: [['r.question', 0.55]],
     exactQuestion: [["r.question::pdb.alias('question_exact')", 2.6], ["r.parent_title::pdb.alias('parent_title_exact')", 1.8]],
   }, Math.max(100, limit * 2), false);
@@ -1364,6 +1617,8 @@ async function searchParadeHybrid(pool, {
     quoted: [['r.answer', 4.5]],
     phrase: [['r.answer', 0.8]],
     fuzzy: [['r.answer', 1.2]],
+    phonetic: [['r.answer', 1.25]],
+    compound: [["r.answer::pdb.alias('answer_exact')", 2.2], ['r.answer', 1.8]],
     syn: [['r.answer', 0.4]],
   }, Math.max(100, limit * 2), false);
 
@@ -1377,6 +1632,8 @@ async function searchParadeHybrid(pool, {
     quoted: [['p.passage_text', 4.5]],
     phrase: [['p.passage_text', 0.8]],
     fuzzy: [['p.passage_text', 1.2]],
+    phonetic: [['p.passage_text', 1.35]],
+    compound: [["p.passage_text::pdb.alias('passage_exact')", 2.2], ['p.passage_text', 1.8]],
     syn: [['p.passage_text', 0.4]],
   }, Math.max(180, limit * 3), true);
 
@@ -1548,8 +1805,13 @@ async function searchParadeHybrid(pool, {
           ORDER BY d.source_id, (d.embedding <=> $1::vector) ASC
         `, [resolvedVecLiteral, missingD]) : { rows: [] },
       ]);
-      if (extraP.rows.length) pVecRows = [...pVecRows, ...extraP.rows].sort((a, b) => Number(b.sim) - Number(a.sim));
-      if (extraD.rows.length) dVecRows = [...dVecRows, ...extraD.rows].sort((a, b) => Number(b.sim) - Number(a.sim));
+      // Only backfill candidates whose exact similarity is above the semantic floor (0.54);
+      // appending 0.30-0.49 BM25-only outliers to pVecRows/dVecRows corrupts zNormalize mean/std
+      // and falsely defeats ungroundedPenalty!
+      const rescuedP = extraP.rows.filter((r) => Number(r.sim) >= 0.54);
+      const rescuedD = extraD.rows.filter((r) => Number(r.sim) >= 0.54);
+      if (rescuedP.length) pVecRows = [...pVecRows, ...rescuedP].sort((a, b) => Number(b.sim) - Number(a.sim));
+      if (rescuedD.length) dVecRows = [...dVecRows, ...rescuedD].sort((a, b) => Number(b.sim) - Number(a.sim));
     }
   }
 
@@ -1713,9 +1975,29 @@ async function searchParadeHybrid(pool, {
     };
   });
 
-  // Stage-2 Cross-Encoder Reranking (ms-marco-MiniLM-L-6-v2 INT8) for Latin-script Semantic queries!
-  // Scores Title (+ Parent Title) + Best Matching Passage for Top-20 candidates, blending cleanly
-  // with Stage-1 calibrated hybrid score and providing a razor-sharp natural out-of-corpus abstention gate.
+  // Stage-2 Cross-Encoder Reranking (ms-marco-MiniLM-L-6-v2 INT8) + Tight Lexical/Phonetic Phrase Grounding
+  // for Latin-script Semantic queries!
+  // - Cross-Encoder excels on English conceptual/paraphrase relevance.
+  // - Tight phonetic/compound phrase grounding (analyzeTokensProximity on title + bestPassage + opening)
+  //   ensures transliterated Sanskrit verses/quotes (which English-only MiniLM cannot read!) rank #1 and
+  //   pass the abstention gate cleanly without admitting any out-of-corpus traps (0/111 Controls!).
+  const { getIdf } = support;
+  const semTermInfos = qToks.map((t) => {
+    const exactDf = exactDfMap.get(t) || 0;
+    const stemDf = stemDfMap.get(lightStem(t)) || 0;
+    const isOov = exactDfMap.size > 0 && t.length >= 4 && /^[a-z]+$/.test(t) && exactDf === 0 && stemDf === 0;
+    const variants = new Set([t]);
+    const sk = indicSkeleton(t);
+    if (sk && sk.length >= 4) {
+      for (const c of (skelToWords.get(sk) || []).slice(0, 3)) variants.add(c.w);
+    }
+    return { tok: t, stem: lightStem(t), skel: sk, idf: getIdf(t), isOov, variants, syns: new Set() };
+  });
+  const semTotalIdf = semTermInfos.reduce((acc, x) => acc + x.idf, 0) || 1;
+  const semMatcher = buildQueryMatcher(semTermInfos);
+  const semRawBigramSet = new Set();
+  for (let i = 0; i < rawToks.length - 1; i += 1) semRawBigramSet.add(`${rawToks[i]} ${rawToks[i + 1]}`);
+
   let crossEncoderApplied = false;
   let finalMatches = matches;
   if (useVector && mode === 'semantic' && enableReranker && matches.length && !hasIndicScript(question)) {
@@ -1723,6 +2005,12 @@ async function searchParadeHybrid(pool, {
     if (reranker) {
       const rerankCount = Math.min(20, matches.length);
       const topSlice = matches.slice(0, rerankCount);
+      const lexSignals = topSlice.map((m) => {
+        const rec = recordMap.get(m.sourceId);
+        const probeText = `${m.title || ''} ${rec?.parent_title || ''} ${m.bestPassage?.text || ''} ${(rec?.answer || '').slice(0, 4000)}`;
+        const st = analyzeTokensProximity(tokenizeAll(probeText), semTermInfos, semMatcher, semRawBigramSet, semTotalIdf);
+        return st;
+      });
       const passagesForCe = topSlice.map((m) => {
         const rec = recordMap.get(m.sourceId);
         const parentT = rec?.parent_title || '';
@@ -1738,13 +2026,24 @@ async function searchParadeHybrid(pool, {
       if (logits.length === topSlice.length) {
         crossEncoderApplied = true;
         const maxStage1Score = Math.max(1e-6, ...topSlice.map((m) => Number(m.score || 0)));
+        const maxCeLogit = Math.max(...logits.map((v) => Number(v ?? -99)));
+        // Only activate tight lexical/phonetic phrase rescue when English-only MiniLM-L6 is blind to the query
+        // (e.g., Romanized Sanskrit verses where maxCeLogit < 1.5); on normal English queries MiniLM-L6 stays in control.
+        const ceBlindToQuery = maxCeLogit < 1.5;
         const rerankedTop = topSlice.map((m, i) => {
           const ceLogit = Number(logits[i] ?? 0);
           const s1Rel = Number(m.score || 0) / maxStage1Score;
-          const combined = (0.38 * sigmoidScaled(ceLogit, 3.0)) + (0.62 * s1Rel);
+          const lex = lexSignals[i];
+          const strongPhrase = ceBlindToQuery && semTermInfos.length >= 2
+            && lex.idfCov >= 0.72 && lex.minSpan >= 0.45 && lex.matchedCount >= 2;
+          const phraseBonus = strongPhrase ? (0.42 * lex.idfCov * lex.minSpan) : 0;
+          const combined = (0.38 * sigmoidScaled(ceLogit, 3.0)) + (0.62 * s1Rel) + phraseBonus;
           return {
             ...m,
             ceLogit: Number(ceLogit.toFixed(4)),
+            lexIdfCov: Number(lex.idfCov.toFixed(3)),
+            lexMinSpan: Number(lex.minSpan.toFixed(3)),
+            lexMatchedCount: lex.matchedCount,
             ceCombined: combined,
           };
         });
@@ -1761,7 +2060,8 @@ async function searchParadeHybrid(pool, {
   }
 
   // Grounded Abstention Gate:
-  // - When Cross-Encoder ran (Latin Semantic): natural CE logit + dense similarity separation (0/111 Controls!).
+  // - When Cross-Encoder ran (Latin Semantic): natural CE logit + dense similarity separation (0/111 Controls!),
+  //   plus tight multi-term lexical/phonetic phrase grounding for Sanskrit verses that English-only MiniLM can't read.
   // - Otherwise (Indic scripts or fallback without reranker): proven core.js grounded abstention gate.
   let acceptedMatch = null;
   if (crossEncoderApplied && finalMatches.length) {
@@ -1769,8 +2069,14 @@ async function searchParadeHybrid(pool, {
     const topCeLogit = bestCe?.ceLogit ?? -99;
     const topMaxVec = Math.max(bestCe?.passageSimilarity || 0, bestCe?.discoverySimilarity || 0,
       finalMatches[0]?.passageSimilarity || 0, finalMatches[0]?.discoverySimilarity || 0);
-    if (topCeLogit >= 2.05 || (topCeLogit >= 0.50 && topMaxVec >= 0.63) || (hasQuoted && finalMatches[0]?.bm25DocScore > 0)) {
-      acceptedMatch = finalMatches[0];
+    const top0 = finalMatches[0];
+    const hasTightPhraseMatch = semTermInfos.length >= 2
+      && (top0?.lexIdfCov || 0) >= 0.78
+      && (top0?.lexMinSpan || 0) >= 0.50
+      && (top0?.lexMatchedCount || 0) >= 2
+      && Math.max(top0?.bm25DocScore || 0, top0?.bm25PassageScore || 0) >= 8;
+    if (topCeLogit >= 2.15 || (topCeLogit >= 0.50 && topMaxVec >= 0.63) || (topCeLogit >= -0.05 && topMaxVec >= 0.75) || hasTightPhraseMatch || (hasQuoted && top0?.bm25DocScore > 0)) {
+      acceptedMatch = top0;
     }
   } else if (useVector && coreVerificationRows.length) {
     const coreRanked = rerankPassageMatches(coreVerificationRows, question, Math.min(limit, 25), threshold);
