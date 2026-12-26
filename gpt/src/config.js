@@ -32,9 +32,10 @@ const EMBEDDING_MODEL_PATTERNS = /(?:^|\/)(?:bge-m3|embeddinggemma|nomic-embed|m
 const CONTEXT_OPTIONS = [8192, 12288, 16384, 32768];
 const TEMPERATURE_OPTIONS = [0.1, 0.3, 0.5, 0.7];
 const RETRIEVAL_SCHEMA_VERSION = 'answer-unit-v5';
-const SUPPORTED_SCHEMA_VERSIONS = new Set(['answer-unit-v5', 'answer-unit-v6', 'answer-unit-v7', 'answer-unit-v8']);
+const SUPPORTED_SCHEMA_VERSIONS = new Set(['answer-unit-v5', 'answer-unit-v6', 'answer-unit-v7', 'answer-unit-v8', 'answer-unit-v9']);
 const EMBEDDING_FORMATS = new Set([
   'generic-contextual-v4',
+  'generic-answer-v5',
   'embeddinggemma-asymmetric-v2',
   'embeddinggemma-asymmetric-v3',
   'embeddinggemma-asymmetric-v4',
