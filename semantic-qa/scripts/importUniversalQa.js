@@ -12,7 +12,7 @@ const NAMED_ENTITIES = {
   laquo: '«', larr: '←', ldquo: '“', lrm: '', lsquo: '‘', lt: '<', mdash: '—', middot: '·',
   nbsp: ' ', ndash: '–', not: '¬', ntilde: 'ñ', quot: '"', raquo: '»', rarr: '→', rdquo: '”',
   reg: '®', rlm: '', rsquo: '’', shy: '', sup2: '²', thinsp: ' ', times: '×', trade: '™',
-  uuml: 'ü', zwj: '', zwnj: '',
+  uuml: 'ü', zwj: '\u200D', zwnj: '\u200C',
 };
 
 function decodeHtmlEntities(value) {
@@ -35,9 +35,11 @@ function htmlToPlainText(value) {
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
     .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<hr\s*\/?>/gi, '\n\n')
     .replace(/<li\b[^>]*>/gi, '\n• ')
-    .replace(/<td\b[^>]*>/gi, '\t')
-    .replace(/<\/(?:p|div|li|h[1-6]|tr|blockquote)>/gi, '\n\n')
+    .replace(/<(?:td|th)\b[^>]*>/gi, '\t')
+    .replace(/<(?:p|div|h[1-6]|tr|blockquote|section|article|header|footer|dt|dd|pre|table)\b[^>]*>/gi, '\n')
+    .replace(/<\/(?:p|div|li|h[1-6]|tr|td|th|blockquote|section|article|header|footer|dt|dd|pre|table)>/gi, '\n\n')
     .replace(/<[^>]+>/g, '');
 
   const cleaned = decodeHtmlEntities(withLayout)

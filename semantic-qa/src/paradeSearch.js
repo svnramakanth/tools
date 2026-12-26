@@ -88,7 +88,7 @@ function tokenizeAll(text) {
 }
 
 function tokenizeQuery(query) {
-  return tokenizeAll(query).filter((token) => token.length >= 2);
+  return tokenizeAll(query).filter((token) => token.length >= 2 || /^\d+$/.test(token));
 }
 
 function normalizeNumberPhrases(text) {
@@ -820,10 +820,11 @@ function allowedTypesForScope(sourceType) {
 
 function detectQueryScriptLanguages(query) {
   const text = String(query || '');
-  if (/[\u0C00-\u0C7F]/u.test(text)) return ['TEL'];
-  if (/[\u0D00-\u0D7F]/u.test(text)) return ['MAM'];
+  const hasLatin = /[A-Za-z]{2,}/.test(text);
+  if (/[\u0C00-\u0C7F]/u.test(text)) return hasLatin ? ['TEL', 'ENG'] : ['TEL'];
+  if (/[\u0D00-\u0D7F]/u.test(text)) return hasLatin ? ['MAM', 'ENG'] : ['MAM'];
   if (/[\u0900-\u097F]/u.test(text)) return ['HIN', 'SAN', 'ENG'];
-  if (/[\u0B80-\u0BFF]/u.test(text)) return ['TAM'];
+  if (/[\u0B80-\u0BFF]/u.test(text)) return hasLatin ? ['TAM', 'ENG'] : ['TAM'];
   return null;
 }
 
@@ -841,7 +842,7 @@ function resolveEffectiveLanguages(languages, { defaultEnglish = true, query = '
   return [...new Set(cleaned)];
 }
 
-function buildRecordFilterSql(params, { publishedOnly = true, languages = [], sourceType = 'all', defaultEnglish = true, query = '' } = {}) {
+function buildRecordFilterSql(params, { publishedOnly = true, languages = [], sourceType = 'all', defaultEnglish = true, query = '', dateFrom = null, dateTo = null } = {}) {
   const filters = [];
   if (publishedOnly) filters.push('r.published_flag = true');
   const normLangs = resolveEffectiveLanguages(languages, { defaultEnglish, query });
@@ -857,6 +858,14 @@ function buildRecordFilterSql(params, { publishedOnly = true, languages = [], so
     filters.push(`r.type_code = ANY($${params.length}::text[])`);
   } else if (publishedOnly && (!sourceType || sourceType === 'all')) {
     filters.push(`r.type_code NOT IN ('community', 'quote')`);
+  }
+  if (dateFrom && /^\d{4}-\d{2}-\d{2}$/.test(String(dateFrom))) {
+    params.push(String(dateFrom));
+    filters.push(`left(coalesce(r.metadata->>'record_date', ''), 10) >= $${params.length}`);
+  }
+  if (dateTo && /^\d{4}-\d{2}-\d{2}$/.test(String(dateTo))) {
+    params.push(String(dateTo));
+    filters.push(`left(coalesce(r.metadata->>'record_date', ''), 10) <= $${params.length}`);
   }
   return filters.length ? filters.join(' AND ') : 'TRUE';
 }
@@ -949,16 +958,18 @@ function fuseParadeChannels(channels, {
     ].sort((x, y) => y - x);
     const lexDisMax = lexVals[0] + (0.26 * lexVals[1]) + (0.12 * lexVals[2]);
 
-    // Clean exact title-containment bonus (e.g. "Book of Spirituality" inside "Book of Spirituality by Datta Swami")
+    // Clean exact title match (for any non-trivial title, including short titles like "Gita", "Bhakti", "Karma")
+    // plus title-containment bonus for longer multi-word titles.
     let titleContainBonus = 0;
-    if (normQ.length >= 10 && recordTitles) {
+    if (normQ.length >= 3 && recordTitles) {
       const rawTitle = recordTitles.get(id);
       if (rawTitle) {
         const normT = foldText(rawTitle).replace(/[^a-z0-9\u0900-\u097f\u0b80-\u0bff\u0c00-\u0c7f\u0d00-\u0d7f]+/gu, ' ').trim();
         const tWords = normT.split(' ').filter(Boolean).length;
-        if (normT.length >= 10 && tWords >= 2) {
-          if (normT === normQ) titleContainBonus = 3.20;
-          else if (normQ.includes(normT) || normT.includes(normQ)) titleContainBonus = 2.50;
+        if (normT === normQ) {
+          titleContainBonus = 3.20;
+        } else if (normQ.length >= 10 && normT.length >= 10 && tWords >= 2 && (normQ.includes(normT) || normT.includes(normQ))) {
+          titleContainBonus = 2.50;
         }
       }
     }
@@ -990,7 +1001,10 @@ function fuseParadeChannels(channels, {
     const pvRaw = pv?.raw || 0;
     const pvCal = pv && pvRaw > 0.48 ? (((pvRaw - 0.48) / 0.35) * 1.95) + (pv.z * 0.68) : 0;
     const answerSupportFactor = (pv && pvRaw < 0.60) ? 0.68 : 1.0;
-    const dvCal = dv && dv.raw > 0.48 ? ((((dv.raw - 0.48) / 0.35) * 1.55) + (dv.z * 0.50)) * discVecMult * answerSupportFactor : 0;
+    // Reference-only documents (books, miracles, events, songs) live in discovery_passages without
+    // passages rows; do not penalize them relative to Q&As/discourses when pv is absent.
+    const dvScale = pv ? 1.55 : 1.85;
+    const dvCal = dv && dv.raw > 0.48 ? ((((dv.raw - 0.48) / 0.35) * dvScale) + (dv.z * 0.50)) * (pv ? discVecMult : 1.0) * answerSupportFactor : 0;
     const semDisMax = Math.max(pvCal, dvCal) + (0.36 * Math.min(pvCal, dvCal));
 
     // In semantic mode, penalize weakly-grounded lexical hits (<0.55) when strong vectors exist and BM25 is not a razor-sharp rare-phrase outlier
@@ -1096,7 +1110,7 @@ function computeBestTitleMetrics(rawTitle, titleToks, qNormExact, termInfos, mat
  * Prevents short title-echo colophons (e.g., "Shri RadhaKrishna Gita ... chapter is completed")
  * from overriding substantive passages that actually contain the user's topic terms (e.g., "ojas", "limited", "sex").
  */
-function selectBestPassagesForRecord(allPassages, titleText, termInfos, matcher, rawBigramSet, queryTotalIdf, preferredPassageIndex = null) {
+function selectBestPassagesForRecord(allPassages, titleText, termInfos, matcher, rawBigramSet, queryTotalIdf, preferredPassageIndex = null, { pinPreferred = false } = {}) {
   if (!allPassages || !allPassages.length) return { best: null, selected: [] };
   if (allPassages.length === 1 || !termInfos?.length) {
     return { best: allPassages[0], selected: [allPassages[0]] };
@@ -1133,9 +1147,21 @@ function selectBestPassagesForRecord(allPassages, titleText, termInfos, matcher,
   });
 
   // Greedy set-cover: pick up to 3 passages that cover every distinct body-only query term first.
+  // When pinPreferred is true (strong dense vector match in Semantic mode), keep the dense winner as `best`
+  // so paraphrased conceptual queries never lose their dense-vector evidence to a single incidental word.
   const selected = [];
   const covered = new Set();
   const pool = [...scored];
+  let pinnedBest = null;
+  if (pinPreferred && preferredPassageIndex != null) {
+    const prefPos = pool.findIndex((s) => s.passage.passage_index === preferredPassageIndex);
+    if (prefPos >= 0) {
+      const prefItem = pool.splice(prefPos, 1)[0];
+      pinnedBest = prefItem.passage;
+      selected.push(prefItem.passage);
+      for (const idx of prefItem.matchedIdx) covered.add(idx);
+    }
+  }
   const hasAnyBodyMatch = bodyOnlyTermIds.size > 0 && pool.some((s) => s.bodyIdf > 0);
 
   while (selected.length < 3 && pool.length > 0) {
@@ -1172,7 +1198,7 @@ function selectBestPassagesForRecord(allPassages, titleText, termInfos, matcher,
       : null) || allPassages[0];
     return { best: fallback, selected: fallback ? [fallback] : [] };
   }
-  const best = selected[0];
+  const best = pinnedBest || selected[0];
   selected.sort((a, b) => a.passage_index - b.passage_index);
   return { best, selected };
 }
@@ -1288,6 +1314,8 @@ async function searchParadeDistanceV2(pool, support, {
   languages = [],
   defaultEnglish = true,
   publishedOnly = true,
+  dateFrom = null,
+  dateTo = null,
   limit = 50,
   hasFullText = false,
   startedAt = performance.now(),
@@ -1435,11 +1463,12 @@ async function searchParadeDistanceV2(pool, support, {
     }
     const filterSql = isPassage
       ? 'TRUE'
-      : buildRecordFilterSql(params, { publishedOnly, languages, sourceType, defaultEnglish, query: question });
+      : buildRecordFilterSql(params, { publishedOnly, languages, sourceType, defaultEnglish, query: question, dateFrom, dateTo });
     return { where: `(${clauses.join(' OR ')})`, filterSql, params };
   };
 
   const chanLimit = Math.max(180, limit * 3);
+  const filterOpts = { publishedOnly, languages, sourceType, defaultEnglish, query: question, dateFrom, dateTo };
   const titleQ = buildFieldQuery('r.question', "r.question::pdb.alias('question_exact')", [['r.parent_title', 0.85], ['r.question_context', 0.70]], chanLimit, false);
   const bodyQ = buildFieldQuery('r.answer', "r.answer::pdb.alias('answer_exact')", [], chanLimit, false);
   const fullQ = buildCrossFieldQuery({
@@ -1456,9 +1485,16 @@ async function searchParadeDistanceV2(pool, support, {
     synText,
     oovToks,
     hasFullText,
-    filterOpts: { publishedOnly, languages, sourceType, defaultEnglish, query: question },
+    filterOpts,
   });
-  const passQ = buildFieldQuery('p.passage_text', "p.passage_text::pdb.alias('passage_exact')", [['p.associated_question', 0.90]], chanLimit, true);
+  const distNormLangs = resolveEffectiveLanguages(languages, { defaultEnglish, query: question });
+  const distAllowedTypes = allowedTypesForScope(sourceType);
+  const distNeedsPassFilter = Boolean(
+    (distNormLangs.length > 0 && !(distNormLangs.length === 1 && distNormLangs[0] === 'ENG'))
+    || (distAllowedTypes && distAllowedTypes.length > 0)
+    || dateFrom || dateTo,
+  );
+  const passQ = buildFieldQuery('p.passage_text', "p.passage_text::pdb.alias('passage_exact')", [['p.associated_question', 0.90]], chanLimit, !distNeedsPassFilter);
 
   const [tRes, bRes, fRes, pRes] = await Promise.all([
     pool.query(`
@@ -1476,14 +1512,24 @@ async function searchParadeDistanceV2(pool, support, {
       WHERE ${fullQ.filterSql} AND ${fullQ.where}
       ORDER BY pdb.score(r) DESC LIMIT $3
     `, fullQ.params),
-    pool.query(`
-      SELECT p.source_id, MAX(pdb.score(p)) AS sc,
-             (ARRAY_AGG(p.passage_index ORDER BY pdb.score(p) DESC))[1] AS best_passage_index
-      FROM semantic_qa.passages p
-      WHERE ${passQ.where}
-      GROUP BY p.source_id
-      ORDER BY MAX(pdb.score(p)) DESC LIMIT $3
-    `, passQ.params),
+    distNeedsPassFilter
+      ? pool.query(`
+          SELECT p.source_id, MAX(pdb.score(p)) AS sc,
+                 (ARRAY_AGG(p.passage_index ORDER BY pdb.score(p) DESC))[1] AS best_passage_index
+          FROM semantic_qa.passages p
+          JOIN semantic_qa.records r ON r.source_id = p.source_id
+          WHERE ${passQ.filterSql} AND ${passQ.where}
+          GROUP BY p.source_id
+          ORDER BY MAX(pdb.score(p)) DESC LIMIT $3
+        `, passQ.params)
+      : pool.query(`
+          SELECT p.source_id, MAX(pdb.score(p)) AS sc,
+                 (ARRAY_AGG(p.passage_index ORDER BY pdb.score(p) DESC))[1] AS best_passage_index
+          FROM semantic_qa.passages p
+          WHERE ${passQ.where}
+          GROUP BY p.source_id
+          ORDER BY MAX(pdb.score(p)) DESC LIMIT $3
+        `, passQ.params),
   ]);
 
   const scoreMap = new Map();
@@ -1502,15 +1548,15 @@ async function searchParadeDistanceV2(pool, support, {
 
   // Zero-width Indic fallback when BM25 returns 0 hits (e.g., Telugu ZWNJ compounds like శ్రీకూర్మావతారాష్టకమ్‌)
   if (!scoreMap.size && hasIndicScript(question)) {
-    const cleaned = foldText(question).trim();
+    const cleaned = foldText(question).trim().replace(/[%_\\]/g, '\\$&');
     const fbParams = [`%${cleaned}%`];
-    const fbFilter = buildRecordFilterSql(fbParams, { publishedOnly, languages, sourceType, defaultEnglish, query: question });
+    const fbFilter = buildRecordFilterSql(fbParams, filterOpts);
     const { rows: fb } = await pool.query(`
       SELECT r.source_id FROM semantic_qa.records r
       WHERE ${fbFilter}
         AND (
-          regexp_replace(r.question, E'[\\u200B-\\u200F\\u2060\\uFEFF]', '', 'g') ILIKE $1
-          OR regexp_replace(r.answer, E'[\\u200B-\\u200F\\u2060\\uFEFF]', '', 'g') ILIKE $1
+          regexp_replace(r.question, E'[\\u200B-\\u200F\\u2060\\uFEFF]', '', 'g') ILIKE $1 ESCAPE '\\'
+          OR regexp_replace(r.answer, E'[\\u200B-\\u200F\\u2060\\uFEFF]', '', 'g') ILIKE $1 ESCAPE '\\'
         )
       LIMIT 30
     `, fbParams).catch(() => ({ rows: [] }));
@@ -1534,7 +1580,7 @@ async function searchParadeDistanceV2(pool, support, {
   // Hydrate & strictly filter candidates (prevents quote/community/wrong-lang passage hits from leaking in!)
   const candidateIds = [...scoreMap.keys()];
   const hydParams = [candidateIds];
-  const hydFilter = buildRecordFilterSql(hydParams, { publishedOnly, languages, sourceType, defaultEnglish, query: question });
+  const hydFilter = buildRecordFilterSql(hydParams, filterOpts);
   const { rows: recordRows } = await pool.query(`
     SELECT r.source_id, r.source_group, r.source_order, r.question, r.parent_title, r.question_context, r.answer, r.metadata
     FROM semantic_qa.records r
@@ -1622,7 +1668,7 @@ async function searchParadeDistanceV2(pool, support, {
     const nearExactTitleBonus = (!isLongQuoteQuery && exactTitle === 0 && titleF1 >= 0.72)
       ? (titleF1 - 0.65) * 0.42
       : 0;
-    const interrogAlign = (qLead && titleToks[0] === qLead && titlePrec >= 0.45 && titleToks.length <= 10) ? 0.14 : 0;
+    const interrogAlign = (qLead && titleToks[0] === qLead && titlePrec >= 0.45) ? 0.08 : 0;
 
     // Reward complete multi-concept coverage across Title + Full Body (fixes cross-field queries)
     const fullCoverageBonus = (termInfos.length >= 3 && fullSt.idfCov >= 0.85)
@@ -1651,6 +1697,8 @@ async function searchParadeDistanceV2(pool, support, {
       passageIndex: cand.passIdx,
       bm25DocScore: Math.max(cand.t, cand.b, cand.f),
       bm25PassScore: cand.p,
+      idfCov: fullSt.idfCov,
+      exactTitle,
     });
   }
 
@@ -1673,7 +1721,9 @@ async function searchParadeDistanceV2(pool, support, {
     passagesBySource.get(p.source_id).push(p);
   }
 
-  const snippetTerms = [...new Set(normalizeSpiritual(question).split(/\s+/u).filter((w) => w.length > 2))];
+  const rawDistSnippetTerms = normalizeSpiritual(question).split(/\s+/u).filter((w) => w.length > 2 || /^\d+$/.test(w) || w === 'om');
+  const filteredDistSnippetTerms = rawDistSnippetTerms.filter((w) => !PARADE_STOPWORDS.has(w));
+  const snippetTerms = [...new Set(filteredDistSnippetTerms.length ? filteredDistSnippetTerms : rawDistSnippetTerms)];
   const topScore = Math.max(topRescored[0]?.fusedScore || 1e-6, 1e-6);
 
   const matches = topRescored.map((item) => {
@@ -1757,8 +1807,17 @@ async function searchParadeDistanceV2(pool, support, {
     };
   });
 
-  const acceptedMatch = matches.length && (matches[0].bm25DocScore > 6 || matches[0].bm25PassageScore > 6)
-    ? matches[0]
+  const topItem = topRescored[0];
+  const topMatch = matches[0] || null;
+  const topQuotesSatisfied = !quoted.length || (topMatch && quoted.every((q) => {
+    const qFold = foldText(q);
+    return foldText(`${topMatch.title || ''} ${topMatch.answer || ''}`).includes(qFold);
+  }));
+  const strongSingleTerm = termInfos.length === 1 && (topItem?.idfCov || 0) >= 0.85
+    && Math.max(topMatch?.bm25DocScore || 0, topMatch?.bm25PassageScore || 0) >= 2.2;
+  const acceptedMatch = topMatch && topQuotesSatisfied
+    && (topMatch.bm25DocScore > 6 || topMatch.bm25PassageScore > 6 || (topItem?.exactTitle || 0) > 0 || strongSingleTerm)
+    ? topMatch
     : null;
   const strongMatch = Boolean(acceptedMatch);
 
@@ -1788,6 +1847,8 @@ async function searchParadeHybrid(pool, {
   languages = [],
   defaultEnglish = true,
   publishedOnly = true,
+  dateFrom = null,
+  dateTo = null,
   limit = 50,
   threshold = 0.49,
   enableReranker = true,
@@ -1802,7 +1863,7 @@ async function searchParadeHybrid(pool, {
   // Dedicated high-precision Distance Search engine (BM25 + Cross-Field + Full-Doc Coverage, zero vectors!)
   if (mode === 'distance' && !vector?.length && !vectorPromise) {
     return searchParadeDistanceV2(pool, support, {
-      question, sourceType, languages, defaultEnglish, publishedOnly, limit, hasFullText: caps.hasFullText, startedAt,
+      question, sourceType, languages, defaultEnglish, publishedOnly, dateFrom, dateTo, limit, hasFullText: caps.hasFullText, startedAt,
     });
   }
 
@@ -1881,8 +1942,12 @@ async function searchParadeHybrid(pool, {
     ? `${rawToks[0]} ${rawToks[1]} ${rawToks[rawToks.length - 1]}`
     : '';
 
+  const filterOpts = { publishedOnly, languages, sourceType, defaultEnglish, query: question, dateFrom, dateTo };
+  const hasBm25Lexical = Boolean(qText || hasQuoted);
+
   const buildChannelSql = (fields, chanLimit, isPassage = false) => {
-    const params = [qText || quoted[0], chanLimit];
+    const params = qText ? [qText, chanLimit] : [chanLimit];
+    const limitParam = qText ? '$2' : '$1';
     const clauses = [];
     if (hasQuoted) {
       for (const phrase of quoted.slice(0, 3)) {
@@ -1938,9 +2003,20 @@ async function searchParadeHybrid(pool, {
     }
     const filterSql = isPassage
       ? 'TRUE'
-      : buildRecordFilterSql(params, { publishedOnly, languages, sourceType, defaultEnglish, query: question });
-    return { where: `(${clauses.join(' OR ')})`, filterSql, params };
+      : buildRecordFilterSql(params, filterOpts);
+    return { where: clauses.length ? `(${clauses.join(' OR ')})` : '', filterSql, params, limitParam };
   };
+
+  const normLangs = resolveEffectiveLanguages(languages, { defaultEnglish, query: question });
+  const allowedTypes = allowedTypesForScope(sourceType);
+  const needsFilterJoin = Boolean(publishedOnly || normLangs.length > 0 || (allowedTypes && allowedTypes.length > 0) || dateFrom || dateTo);
+  // Push SQL JOIN into HNSW and passage BM25 when filtering to a minority/non-English language,
+  // specific source type, or date range so minority records are never starved.
+  const needsMinoritySqlFilter = Boolean(
+    (normLangs.length > 0 && !(normLangs.length === 1 && normLangs[0] === 'ENG'))
+    || (allowedTypes && allowedTypes.length > 0)
+    || dateFrom || dateTo,
+  );
 
   const titleQ = buildChannelSql({
     base: [
@@ -1951,9 +2027,9 @@ async function searchParadeHybrid(pool, {
       `r.meta_text ||| $1::pdb.boost(0.8)`,
     ],
     conjunction: [['r.question', 1.6], ['r.parent_title', 1.2]],
-    quoted: [['r.question', 5.0], ['r.parent_title', 4.0], ['r.question_context', 3.0]],
-    phrase: [['r.question', 2.2], ['r.parent_title', 1.4], ['r.question_context', 1.0]],
-    fuzzy: [['r.question', 1.5], ['r.parent_title', 1.1]],
+    quoted: [["r.question::pdb.alias('question_exact')", 5.0], ["r.parent_title::pdb.alias('parent_title_exact')", 4.0], ['r.question_context', 3.0]],
+    phrase: [["r.question::pdb.alias('question_exact')", 2.2], ["r.parent_title::pdb.alias('parent_title_exact')", 1.4], ['r.question_context', 1.0]],
+    fuzzy: [["r.question::pdb.alias('question_exact')", 1.5], ["r.parent_title::pdb.alias('parent_title_exact')", 1.1]],
     phonetic: [['r.question', 1.3], ['r.parent_title', 1.0]],
     compound: [["r.question::pdb.alias('question_exact')", 2.2], ['r.question', 1.8]],
     syn: [['r.question', 0.55]],
@@ -1966,9 +2042,9 @@ async function searchParadeHybrid(pool, {
       `r.answer::pdb.alias('answer_exact') ||| $1::pdb.boost(0.8)`,
     ],
     conjunction: [['r.answer', 1.0]],
-    quoted: [['r.answer', 4.5]],
-    phrase: [['r.answer', 0.8]],
-    fuzzy: [['r.answer', 1.2]],
+    quoted: [["r.answer::pdb.alias('answer_exact')", 4.5]],
+    phrase: [["r.answer::pdb.alias('answer_exact')", 0.8]],
+    fuzzy: [["r.answer::pdb.alias('answer_exact')", 1.2]],
     phonetic: [['r.answer', 1.25]],
     compound: [["r.answer::pdb.alias('answer_exact')", 2.2], ['r.answer', 1.8]],
     syn: [['r.answer', 0.4]],
@@ -1981,23 +2057,15 @@ async function searchParadeHybrid(pool, {
       `p.associated_question ||| $1::pdb.boost(1.2)`,
     ],
     conjunction: [['p.passage_text', 1.2]],
-    quoted: [['p.passage_text', 4.5]],
-    phrase: [['p.passage_text', 0.8]],
-    fuzzy: [['p.passage_text', 1.2]],
+    quoted: [["p.passage_text::pdb.alias('passage_exact')", 4.5]],
+    phrase: [["p.passage_text::pdb.alias('passage_exact')", 0.8]],
+    fuzzy: [["p.passage_text::pdb.alias('passage_exact')", 1.2]],
     phonetic: [['p.passage_text', 1.35]],
     compound: [["p.passage_text::pdb.alias('passage_exact')", 2.2], ['p.passage_text', 1.8]],
     syn: [['p.passage_text', 0.4]],
-  }, Math.max(180, limit * 3), true);
+  }, Math.max(180, limit * 3), !needsMinoritySqlFilter);
 
-  const normLangs = resolveEffectiveLanguages(languages, { defaultEnglish, query: question });
-  const allowedTypes = allowedTypesForScope(sourceType);
-  const needsFilterJoin = publishedOnly || normLangs.length > 0 || (allowedTypes && allowedTypes.length > 0);
-  // Only push SQL JOIN into HNSW when filtering to a minority/non-English language or specific source type;
-  // for default English (85%+ of corpus), unfiltered HNSW + post-filter is faster and preserves full recall!
-  const needsMinoritySqlFilter = (normLangs.length > 0 && !(normLangs.length === 1 && normLangs[0] === 'ENG'))
-    || (allowedTypes && allowedTypes.length > 0);
-
-  // Fire vector embedding + HNSW search IN PARALLEL with the 3 ParadeDB BM25 SQL queries!
+  // Fire vector embedding + HNSW search IN PARALLEL with the 4 ParadeDB BM25 SQL queries!
   let useVector = false;
   let resolvedVecLiteral = null;
   const runVectorQueries = async () => {
@@ -2009,49 +2077,63 @@ async function searchParadeHybrid(pool, {
     resolvedVecLiteral = vecLiteral;
     const client = await pool.connect();
     try {
-      await client.query('SET LOCAL hnsw.ef_search = 100');
+      // SET LOCAL only takes effect inside a transaction block; wrap in BEGIN READ ONLY
+      // and enable pgvector 0.8+ iterative_scan so filtered HNSW never starves minority types/languages.
+      await client.query('BEGIN READ ONLY');
+      await client.query('SET LOCAL hnsw.ef_search = 120');
+      if (needsMinoritySqlFilter) {
+        await client.query('SAVEPOINT hnsw_iter');
+        try {
+          await client.query("SET LOCAL hnsw.iterative_scan = 'strict_order'");
+          await client.query('RELEASE SAVEPOINT hnsw_iter');
+        } catch {
+          await client.query('ROLLBACK TO SAVEPOINT hnsw_iter').catch(() => {});
+        }
+      }
       const vecLimit = Math.max(180, limit * 3);
       const discLimit = Math.max(260, limit * 4);
+      let pRes;
+      let dRes;
       if (needsMinoritySqlFilter) {
         const pParams = [vecLiteral, vecLimit];
-        const pFilter = buildRecordFilterSql(pParams, { publishedOnly, languages, sourceType, defaultEnglish, query: question });
+        const pFilter = buildRecordFilterSql(pParams, filterOpts);
         const dParams = [vecLiteral, discLimit];
-        const dFilter = buildRecordFilterSql(dParams, { publishedOnly, languages, sourceType, defaultEnglish, query: question });
-        const [pRes, dRes] = await Promise.all([
-          client.query(`
-            SELECT p.source_id, p.passage_index, 1 - (p.embedding <=> $1::vector) AS sim
-            FROM semantic_qa.passages p
-            JOIN semantic_qa.records r ON r.source_id = p.source_id
-            WHERE ${pFilter}
-            ORDER BY p.embedding <=> $1::vector
-            LIMIT $2
-          `, pParams),
-          client.query(`
-            SELECT d.source_id, 1 - (d.embedding <=> $1::vector) AS sim
-            FROM semantic_qa.discovery_passages d
-            JOIN semantic_qa.records r ON r.source_id = d.source_id
-            WHERE ${dFilter}
-            ORDER BY d.embedding <=> $1::vector
-            LIMIT $2
-          `, dParams),
-        ]);
-        return { pRows: pRes.rows, dRows: dRes.rows };
-      }
-      const [pRes, dRes] = await Promise.all([
-        client.query(`
+        const dFilter = buildRecordFilterSql(dParams, filterOpts);
+        pRes = await client.query(`
+          SELECT p.source_id, p.passage_index, 1 - (p.embedding <=> $1::vector) AS sim
+          FROM semantic_qa.passages p
+          JOIN semantic_qa.records r ON r.source_id = p.source_id
+          WHERE ${pFilter}
+          ORDER BY p.embedding <=> $1::vector
+          LIMIT $2
+        `, pParams);
+        dRes = await client.query(`
+          SELECT d.source_id, 1 - (d.embedding <=> $1::vector) AS sim
+          FROM semantic_qa.discovery_passages d
+          JOIN semantic_qa.records r ON r.source_id = d.source_id
+          WHERE ${dFilter}
+          ORDER BY d.embedding <=> $1::vector
+          LIMIT $2
+        `, dParams);
+      } else {
+        pRes = await client.query(`
           SELECT p.source_id, p.passage_index, 1 - (p.embedding <=> $1::vector) AS sim
           FROM semantic_qa.passages p
           ORDER BY p.embedding <=> $1::vector
           LIMIT $2
-        `, [vecLiteral, vecLimit]),
-        client.query(`
+        `, [vecLiteral, vecLimit]);
+        dRes = await client.query(`
           SELECT d.source_id, 1 - (d.embedding <=> $1::vector) AS sim
           FROM semantic_qa.discovery_passages d
           ORDER BY d.embedding <=> $1::vector
           LIMIT $2
-        `, [vecLiteral, discLimit]),
-      ]);
+        `, [vecLiteral, discLimit]);
+      }
+      await client.query('COMMIT');
       return { pRows: pRes.rows, dRows: dRes.rows };
+    } catch (vecErr) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw vecErr;
     } finally {
       client.release();
     }
@@ -2083,38 +2165,61 @@ async function searchParadeHybrid(pool, {
     synText,
     oovToks,
     hasFullText: caps.hasFullText,
-    filterOpts: { publishedOnly, languages, sourceType, defaultEnglish, query: question },
+    filterOpts,
   });
 
   const [titleRes, bodyRes, fullRes, passRes, vecRes] = await Promise.all([
-    pool.query(`
-      SELECT r.source_id, pdb.score(r) AS sc
-      FROM semantic_qa.records r
-      WHERE ${titleQ.filterSql} AND ${titleQ.where}
-      ORDER BY pdb.score(r) DESC
-      LIMIT $2
-    `, titleQ.params),
-    pool.query(`
-      SELECT r.source_id, pdb.score(r) AS sc
-      FROM semantic_qa.records r
-      WHERE ${bodyQ.filterSql} AND ${bodyQ.where}
-      ORDER BY pdb.score(r) DESC
-      LIMIT $2
-    `, bodyQ.params),
-    pool.query(`
-      SELECT r.source_id, pdb.score(r) AS sc
-      FROM semantic_qa.records r
-      WHERE ${fullQ.filterSql} AND ${fullQ.where}
-      ORDER BY pdb.score(r) DESC
-      LIMIT $3
-    `, fullQ.params),
-    pool.query(`
-      SELECT p.source_id, p.passage_index, pdb.score(p) AS sc
-      FROM semantic_qa.passages p
-      WHERE ${passQ.where}
-      ORDER BY pdb.score(p) DESC
-      LIMIT $2
-    `, passQ.params),
+    hasBm25Lexical && titleQ.where
+      ? pool.query(`
+          SELECT r.source_id, pdb.score(r) AS sc
+          FROM semantic_qa.records r
+          WHERE ${titleQ.filterSql} AND ${titleQ.where}
+          ORDER BY pdb.score(r) DESC
+          LIMIT ${titleQ.limitParam}
+        `, titleQ.params)
+      : { rows: [] },
+    hasBm25Lexical && bodyQ.where
+      ? pool.query(`
+          SELECT r.source_id, pdb.score(r) AS sc
+          FROM semantic_qa.records r
+          WHERE ${bodyQ.filterSql} AND ${bodyQ.where}
+          ORDER BY pdb.score(r) DESC
+          LIMIT ${bodyQ.limitParam}
+        `, bodyQ.params)
+      : { rows: [] },
+    hasBm25Lexical && (qText || quoted[0])
+      ? pool.query(`
+          SELECT r.source_id, pdb.score(r) AS sc
+          FROM semantic_qa.records r
+          WHERE ${fullQ.filterSql} AND ${fullQ.where}
+          ORDER BY pdb.score(r) DESC
+          LIMIT $3
+        `, fullQ.params)
+      : { rows: [] },
+    hasBm25Lexical && passQ.where
+      ? (needsMinoritySqlFilter
+        ? pool.query(`
+            SELECT p.source_id,
+                   (ARRAY_AGG(p.passage_index ORDER BY pdb.score(p) DESC))[1] AS passage_index,
+                   MAX(pdb.score(p)) AS sc
+            FROM semantic_qa.passages p
+            JOIN semantic_qa.records r ON r.source_id = p.source_id
+            WHERE ${passQ.filterSql} AND ${passQ.where}
+            GROUP BY p.source_id
+            ORDER BY MAX(pdb.score(p)) DESC
+            LIMIT ${passQ.limitParam}
+          `, passQ.params)
+        : pool.query(`
+            SELECT p.source_id,
+                   (ARRAY_AGG(p.passage_index ORDER BY pdb.score(p) DESC))[1] AS passage_index,
+                   MAX(pdb.score(p)) AS sc
+            FROM semantic_qa.passages p
+            WHERE ${passQ.where}
+            GROUP BY p.source_id
+            ORDER BY MAX(pdb.score(p)) DESC
+            LIMIT ${passQ.limitParam}
+          `, passQ.params))
+      : { rows: [] },
     runVectorQueries(),
   ]);
 
@@ -2140,7 +2245,7 @@ async function searchParadeHybrid(pool, {
 
   const hydParams = [rawCandidateIds];
   const hydFilter = needsFilterJoin
-    ? buildRecordFilterSql(hydParams, { publishedOnly, languages, sourceType, defaultEnglish, query: question })
+    ? buildRecordFilterSql(hydParams, filterOpts)
     : 'TRUE';
   const { rows: recordRows } = await pool.query(`
     SELECT r.source_id, r.source_group, r.source_order, r.question, r.answer, r.metadata, r.parent_title
@@ -2258,7 +2363,9 @@ async function searchParadeHybrid(pool, {
 
   // Build standard passage rows compatible with core.js abstention gate (0/91 controls!)
   // AND build rich ParadeDB-ordered matches!
-  const snippetTerms = [...new Set(normalizeSpiritual(question).split(/\s+/u).filter((w) => w.length > 2))];
+  const rawSemSnippetTerms = normalizeSpiritual(question).split(/\s+/u).filter((w) => w.length > 2 || /^\d+$/.test(w) || w === 'om');
+  const filteredSemSnippetTerms = rawSemSnippetTerms.filter((w) => !PARADE_STOPWORDS.has(w));
+  const snippetTerms = [...new Set(filteredSemSnippetTerms.length ? filteredSemSnippetTerms : rawSemSnippetTerms)];
   const hybridRawToks = tokenizeAll(question);
   const hybridBigrams = new Set(buildSmartShingles(hybridRawToks).bigrams);
   const hybridTermInfos = qToks.map((t) => {
@@ -2289,6 +2396,7 @@ async function searchParadeHybrid(pool, {
       hybridBigrams,
       hybridTotalIdf,
       item.passageIndex,
+      { pinPreferred: Boolean(useVector && (item.passageSim || 0) >= 0.55) },
     );
 
     // Guarantee verbatim provenance: display_text.slice(start, end) === text
@@ -2345,8 +2453,12 @@ async function searchParadeHybrid(pool, {
         passageIndex: chosenPassage.passage_index,
         answerUnitId: chosenPassage.answer_unit_id,
         passageText: chosenPassage.passage_text,
+        passageStart: chosenPassage.start_offset,
+        passageEnd: chosenPassage.end_offset,
         startOffset: chosenPassage.start_offset,
         endOffset: chosenPassage.end_offset,
+        citationStart: chosenPassage.citation_start_offset,
+        citationEnd: chosenPassage.citation_end_offset,
         citationStartOffset: chosenPassage.citation_start_offset,
         citationEndOffset: chosenPassage.citation_end_offset,
         citationText: chosenPassage.citation_text,
@@ -2359,6 +2471,7 @@ async function searchParadeHybrid(pool, {
         passageSimilarity: item.passageSim || 0,
         discoverySimilarity: item.discoverySim || 0,
         discoveryScore: item.discoverySim || 0,
+        lexicalScore: Math.min(0.35, Math.max((item.bm25PassScore || 0) / 140, (item.bm25DocScore || 0) / 200)),
         lexicalRank: item.bm25PassScore > 0 ? Math.min(0.35, item.bm25PassScore / 140) : 0,
         titleLexicalRank: item.bm25DocScore > 0 ? Math.min(0.35, item.bm25DocScore / 200) : 0,
         exactPhraseMatch: hasQuoted,
@@ -2439,10 +2552,13 @@ async function searchParadeHybrid(pool, {
         const titleHdr = parentT && parentT.toLowerCase() !== (m.title || '').toLowerCase()
           ? `${m.title} (${parentT})`
           : (m.title || '');
-        // Score Title + best matched passage (so long compositions are judged on their actual
-        // matching passage rather than only Verse 1 / opening 780 chars!).
-        const bestEvidence = (m.bestPassage?.text || m.snippet || rec?.answer || '').replace(/\s+/g, ' ').trim();
-        return `${titleHdr}\n${bestEvidence.slice(0, 780)}`;
+        // Score Title + best matched passage (use query-centered snippet when passage exceeds 650 chars
+        // so matches in the second half of a passage aren't truncated at the 224-token CE window).
+        const rawEvidence = (m.bestPassage?.text || m.snippet || rec?.answer || '').replace(/\s+/g, ' ').trim();
+        const centeredEvidence = rawEvidence.length > 650 && m.snippet
+          ? m.snippet.replace(/\s+/g, ' ').trim()
+          : rawEvidence;
+        return `${titleHdr}\n${centeredEvidence.slice(0, 780)}`;
       });
       const logits = await reranker.scorePairs(question, passagesForCe, { maxLength: 224, batchSize: 6 });
       if (logits.length === topSlice.length) {
@@ -2479,39 +2595,49 @@ async function searchParadeHybrid(pool, {
           relevanceScore: Number(Math.max(0.01, Math.min(1, m.ceCombined / maxComb)).toFixed(4)),
           score: Number(Math.max(0.01, Math.min(0.99, (m.ceCombined / maxComb) * 0.92 + (m.passageSimilarity || 0) * 0.08)).toFixed(4)),
         }));
-        finalMatches = [...normalizedTop, ...matches.slice(rerankCount)];
+        const tailCeiling = Math.max(0.01, (normalizedTop.at(-1)?.score || 0.5) - 0.01);
+        const tail = matches.slice(rerankCount).map((m, ti) => ({
+          ...m,
+          score: Number(Math.max(0.01, Math.min(tailCeiling, (m.score || 0) * tailCeiling)).toFixed(4)),
+          relevanceScore: Number(Math.max(0.01, Math.min(tailCeiling, tailCeiling / (1 + ti * 0.04))).toFixed(4)),
+        }));
+        finalMatches = [...normalizedTop, ...tail];
       }
     }
   }
 
   // Grounded Abstention Gate:
-  // - When Cross-Encoder ran (Latin Semantic): natural CE logit + dense similarity separation (0/111 Controls!),
-  //   plus tight multi-term lexical/phonetic phrase grounding for Sanskrit verses that English-only MiniLM can't read.
+  // - When Cross-Encoder ran (Latin Semantic): verify top0's OWN CE logit & dense similarity (never certify
+  //   top0 using a lower-ranked doc's logit!), plus tight multi-term lexical/phonetic grounding for Sanskrit.
   // - Otherwise (Indic scripts or fallback without reranker): proven core.js grounded abstention gate.
+  const verifyQuotesOn = (m) => !hasQuoted || (m && quoted.every((q) => {
+    const qFold = foldText(q);
+    return foldText(`${m.title || ''} ${m.answer || ''}`).includes(qFold);
+  }));
   let acceptedMatch = null;
   if (crossEncoderApplied && finalMatches.length) {
-    const bestCe = finalMatches.slice(0, 20).reduce((a, b) => ((b.ceLogit ?? -99) > (a.ceLogit ?? -99) ? b : a), finalMatches[0]);
-    const topCeLogit = bestCe?.ceLogit ?? -99;
-    const topMaxVec = Math.max(bestCe?.passageSimilarity || 0, bestCe?.discoverySimilarity || 0,
-      finalMatches[0]?.passageSimilarity || 0, finalMatches[0]?.discoverySimilarity || 0);
     const top0 = finalMatches[0];
+    const topCeLogit = top0?.ceLogit ?? -99;
+    const topMaxVec = Math.max(top0?.passageSimilarity || 0, top0?.discoverySimilarity || 0);
     const hasTightPhraseMatch = semTermInfos.length >= 2
       && (top0?.lexIdfCov || 0) >= 0.78
       && (top0?.lexMinSpan || 0) >= 0.50
       && (top0?.lexMatchedCount || 0) >= 2
       && Math.max(top0?.bm25DocScore || 0, top0?.bm25PassageScore || 0) >= 8;
-    if (topCeLogit >= 2.15 || (topCeLogit >= 0.50 && topMaxVec >= 0.63) || (topCeLogit >= -0.05 && topMaxVec >= 0.75) || hasTightPhraseMatch || (hasQuoted && top0?.bm25DocScore > 0)) {
+    const quotedMatch = hasQuoted && verifyQuotesOn(top0) && top0?.bm25DocScore > 0;
+    if (verifyQuotesOn(top0) && (topCeLogit >= 2.15 || (topCeLogit >= 0.50 && topMaxVec >= 0.63) || (topCeLogit >= -0.05 && topMaxVec >= 0.75) || hasTightPhraseMatch || quotedMatch)) {
       acceptedMatch = top0;
     }
   } else if (useVector && coreVerificationRows.length) {
     const coreRanked = rerankPassageMatches(coreVerificationRows, question, Math.min(limit, 25), threshold);
     const coreAccepted = findAcceptedMatch(coreRanked, threshold, question);
     if (coreAccepted) {
-      acceptedMatch = finalMatches.find((m) => m.sourceId === coreAccepted.sourceId) || finalMatches[0];
-    } else if (hasQuoted && finalMatches[0]?.bm25DocScore > 0) {
+      const candidate = finalMatches.find((m) => m.sourceId === coreAccepted.sourceId) || finalMatches[0];
+      if (verifyQuotesOn(candidate)) acceptedMatch = candidate;
+    } else if (hasQuoted && verifyQuotesOn(finalMatches[0]) && finalMatches[0]?.bm25DocScore > 0) {
       acceptedMatch = finalMatches[0];
     }
-  } else if (finalMatches.length && (finalMatches[0].bm25DocScore > 8 || finalMatches[0].bm25PassageScore > 8)) {
+  } else if (finalMatches.length && verifyQuotesOn(finalMatches[0]) && (finalMatches[0].bm25DocScore > 8 || finalMatches[0].bm25PassageScore > 8)) {
     acceptedMatch = finalMatches[0];
   }
 

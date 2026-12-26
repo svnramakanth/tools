@@ -256,6 +256,18 @@ function findMultiWordSpiritualTerms(text) {
   return matches;
 }
 
+function getEquivalentGroups() {
+  initSpiritualEquivalents();
+  const groups = [];
+  for (const variants of canonicalToVariantsMap.values()) {
+    const arr = Array.from(variants).filter(Boolean);
+    if (arr.length >= 2) groups.push(arr);
+  }
+  return groups;
+}
+
+const EQUIVALENT_GROUPS = getEquivalentGroups();
+
 module.exports = {
   foldDiacritics,
   cleanToken,
@@ -265,4 +277,5 @@ module.exports = {
   findMultiWordSpiritualTerms,
   termToCanonicalMap,
   canonicalToVariantsMap,
+  EQUIVALENT_GROUPS,
 };

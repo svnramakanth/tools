@@ -566,3 +566,14 @@ test('getParadeCapabilities detects full_text BM25 index capability', async () =
   };
   assert.deepEqual(await getParadeCapabilities(poolLegacy), { available: true, hasFullText: false });
 });
+
+test('spiritual equivalents export EQUIVALENT_GROUPS and tokenizeQuery retains digits and canonicalizeSpiritualTerm preserves compound names', () => {
+  const { EQUIVALENT_GROUPS } = require('../src/spiritualEquivalents');
+  const { canonicalizeSpiritualTerm } = require('../src/distanceSearch');
+  assert.ok(Array.isArray(EQUIVALENT_GROUPS) && EQUIVALENT_GROUPS.length >= 20, 'EQUIVALENT_GROUPS must be exported and populated');
+  assert.ok(tokenizeQuery('chapter 1 and 3 gunas').includes('1'));
+  assert.ok(tokenizeQuery('chapter 1 and 3 gunas').includes('3'));
+  assert.equal(canonicalizeSpiritualTerm('dattaswami'), 'dattaswami');
+  assert.equal(canonicalizeSpiritualTerm('swami'), 'swami');
+  assert.equal(canonicalizeSpiritualTerm('svami'), 'swami');
+});

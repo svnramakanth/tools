@@ -1104,6 +1104,8 @@ async function commitIncremental(client, {
     await client.query(`
       INSERT INTO semantic_qa.source_aliases (alias_id, source_id, answer_unit_id)
       SELECT alias_id, source_id, answer_unit_id FROM semantic_qa.${quoteIdentifier(names.aliases)}
+      ON CONFLICT (alias_id) DO UPDATE
+      SET source_id = excluded.source_id, answer_unit_id = excluded.answer_unit_id
     `);
     const invalidPassages = await countInvalidVerbatimPassages(client);
     if (invalidPassages) throw new Error(`Verbatim offset validation failed for ${invalidPassages} passages`);
@@ -2096,7 +2098,9 @@ async function searchTextIndex(connection, queryText, limit, sourceType = 'all')
 
 async function searchReferenceIndex(connection, question, vector, limit, sourceType = 'all') {
   const query = String(question).normalize('NFKC').replace(/\s+/gu, ' ').trim();
-  const terms = buildLexicalQuery(query) || query;
+  const safeFallback = query.replace(/[&|<>!():*']/gu, ' ').replace(/\s+/gu, ' ').trim();
+  const terms = buildLexicalQuery(query) || safeFallback;
+  if (!terms) return [];
   const predicates = `${sourceTypePredicate('r', sourceType)} AND r.metadata->>'reference_only' = 'true'`;
   return withDistancePool(connection, async (pool) => {
     const client = await pool.connect();

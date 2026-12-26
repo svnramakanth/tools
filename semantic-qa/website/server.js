@@ -39,8 +39,17 @@ const sync = createSyncManager({ onIndexCommitted: () => {
 } });
 let job = null;
 let operationRunning = false;
-let activeSearches = 0;
+let activeDistanceSearches = 0;
+let activeSemanticSearches = 0;
 let scheduler = null;
+const EXPLICIT_IAST_DIACRITIC_RE = /[āīūṛṝḷḹṁṃḥṭḍṇṣñṅśćĀĪŪṚṜḶḸṀṂḤṬḌṆṢÑṄŚĆ]/u;
+const SERVER_SNIPPET_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'what', 'when', 'where', 'which', 'who',
+  'whom', 'why', 'how', 'are', 'was', 'were', 'has', 'have', 'had', 'not', 'but', 'can', 'could',
+  'does', 'did', 'will', 'would', 'should', 'shall', 'may', 'might', 'about', 'into', 'onto',
+  'upon', 'over', 'under', 'between', 'through', 'during', 'before', 'after', 'your', 'our',
+  'their', 'his', 'her', 'its', 'they', 'them', 'then', 'than', 'also', 'very', 'just', 'only',
+]);
 // Separate lane for the Datta Swami GPT service so Ask can never use Search's slots.
 const embedLane = createEmbedLane({
   model,
@@ -218,7 +227,8 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
     console.warn('Website IAST lookup unavailable', sanitizeError(error));
     return [];
   }) : [];
-  const directIastHits = transliteration?.complete ? await iastLookup : [];
+  const hasExplicitDiacritics = EXPLICIT_IAST_DIACRITIC_RE.test(question.normalize('NFC'));
+  const directIastHits = hasExplicitDiacritics && transliteration?.complete ? await iastLookup : [];
   if (directIastHits.length) {
     response = { acceptedMatch: directIastHits[0], rankingProfile: 'iast-lexical' };
     candidates = directIastHits;
@@ -265,6 +275,8 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
           sourceType: scope,
           languages: paradeLanguages,
           publishedOnly: true,
+          dateFrom,
+          dateTo,
           limit,
           threshold: 0.49,
         }), { keepWarm: true }),
@@ -282,7 +294,7 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
       const paradeSeen = new Set(paradeRes.matches.map(item => item.sourceId));
       const extraRefs = references.filter(item => !paradeSeen.has(item.sourceId));
       candidates = [...paradeRes.matches, ...extraRefs].slice(0, limit);
-      documents = chapterHits;
+      documents = chapterHits.map(item => ({ ...item, relevanceScore: item.relevanceScore ?? 1, score: item.score ?? 1 }));
       distanceEvidence = null;
     } else if (mode === 'distance') {
       const chapter = ['all', 'series'].includes(type) && sort === 'relevance' ? parseChapterReference(question) : null;
@@ -356,11 +368,15 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
   }) : mergeWebsiteDocumentResults(lexical, lexicalDocuments, limit);
   const withIastEvidence = !directIastHits.length && iastHits.length
     ? mergeIastEvidence(ranked, iastHits.filter(eligible), limit, sort === 'relevance' && transliteration.coversQuery) : ranked;
-  const snippetTerms = [...new Set(normalizeSpiritual(question).split(/\s+/u).filter(word => word.length > 2))];
+  const rawSnippetWords = normalizeSpiritual(question).split(/\s+/u).filter(word => word.length > 2 || /^\d+$/.test(word) || word === 'om');
+  const filteredSnippetWords = rawSnippetWords.filter(word => !SERVER_SNIPPET_STOPWORDS.has(word));
+  const snippetTerms = [...new Set(filteredSnippetWords.length ? filteredSnippetWords : rawSnippetWords)];
   const extractCenteredExcerpt = (text) => {
-    if (!text || text.length <= 320 || !snippetTerms.length) return text;
+    if (!text) return '';
+    if (text.length <= 320 || !snippetTerms.length) return text.slice(0, 520);
     const { snippetText } = extractMultiSentenceSnippet(text, snippetTerms, [], text);
-    return snippetText && snippetText.length >= 24 ? snippetText : text;
+    const picked = snippetText && snippetText.length >= 24 ? snippetText : text;
+    return picked.length > 560 ? `${picked.slice(0, 557).trimEnd()}…` : picked;
   };
   const results = withIastEvidence.map((item, idx) => {
     const { source, displayType, date } = sources.get(item.sourceId);
@@ -368,19 +384,22 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
     const passage = item.passageOffset || item.matchedPassages?.[0];
     const literalStart = item.nativeLiteral ? source.answer.indexOf(item.nativeLiteral) : -1;
     let excerpt = item.matchingPassages?.[0] || null;
-    if (!excerpt && passage && source.answer.slice(passage.start, passage.end) === passage.text) {
-      excerpt = item.passageOffset ? passage.text : extractCenteredExcerpt(passage.text);
-    } else if (literalStart >= 0) {
-      excerpt = source.answer.slice(Math.max(0, literalStart - 120), literalStart + 330);
-    } else if (item.referenceOnly || item.documentLexical) {
-      excerpt = extractCenteredExcerpt(source.answer) || source.answer.slice(0, 450);
+    if (!excerpt) {
+      if (passage && source.answer.slice(passage.start, passage.end) === passage.text) {
+        excerpt = item.passageOffset ? passage.text : extractCenteredExcerpt(passage.text);
+      } else if (literalStart >= 0) {
+        excerpt = source.answer.slice(Math.max(0, literalStart - 120), literalStart + 330);
+      } else if (item.referenceOnly || item.documentLexical) {
+        excerpt = extractCenteredExcerpt(source.answer) || source.answer.slice(0, 450);
+      }
     }
     const rawScore = Number(item.relevanceScore ?? item.score ?? 0);
     const normalizedRank = supportedDistance
       ? Number((1 / (1 + idx * 0.08)).toFixed(4))
       : rawScore;
+    const cleanHrefPath = String(source.href || '').split('?')[0];
     return { id: metadata.original_record_id, parentId: metadata.parent_id, sourceId: item.sourceId,
-      title: source.question, href: source.href, slug: source.href.split('/').at(-1), type: displayType, excerpt,
+      title: source.question, href: source.href, slug: cleanHrefPath.split('/').at(-1) || '', type: displayType, excerpt,
       ...(item.highlightTerms && { highlightTerms: item.highlightTerms, matchingPassages: item.matchingPassages }),
       match_location: excerpt ? 'content' : 'title', date, rank: normalizedRank };
   });
@@ -394,8 +413,10 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
   }
   const eligiblePrimaryAccepted = response.acceptedMatch && eligible(response.acceptedMatch)
     ? response.acceptedMatch
-    : (!response.paradeSearch && mode === 'semantic' && Array.isArray(response.matches)
-      ? findAcceptedMatch(response.matches.filter(eligible), 0.49, question)
+    : (Array.isArray(response.matches)
+      ? (response.paradeSearch
+        ? (response.strongMatch ? response.matches.find(eligible) || null : null)
+        : (mode === 'semantic' ? findAcceptedMatch(response.matches.filter(eligible), 0.49, question) : null))
       : null);
   const acceptedId = eligiblePrimaryAccepted?.sourceId || eligibleSemanticAccepted?.sourceId || null;
   return { ready: true, results: results.slice(0, limit), rankingProfile: supportedDistance ? 'distance-hybrid' : response.rankingProfile,
@@ -438,11 +459,20 @@ app.post('/embed', embedLane.handler);
 app.post('/search', async (req, res) => {
   const input = searchRequest.safeParse(req.body);
   if (!input.success) return res.sendStatus(400);
-  if (activeSearches >= 3) return res.status(429).json({ error: 'The search service is busy' });
-  activeSearches++;
+  const isSemantic = input.data.mode === 'semantic';
+  if (isSemantic) {
+    if (activeSemanticSearches >= 3) return res.status(429).json({ error: 'The search service is busy' });
+    activeSemanticSearches++;
+  } else {
+    if (activeDistanceSearches >= 8) return res.status(429).json({ error: 'The search service is busy' });
+    activeDistanceSearches++;
+  }
   try { res.json(await search(input.data)); }
   catch (error) { console.error(sanitizeError(error)); res.status(503).json({ error: 'Search temporarily unavailable' }); }
-  finally { activeSearches--; }
+  finally {
+    if (isSemantic) activeSemanticSearches--;
+    else activeDistanceSearches--;
+  }
 });
 
 async function start() {

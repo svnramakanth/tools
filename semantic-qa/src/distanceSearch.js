@@ -679,7 +679,7 @@ function canonicalizeSpiritualTerm(term) {
   else if (/^k[rṛ]s[h]?[nṇ][aā]$/i.test(s)) res = 'krishna';
   else if (/^(j|g)[nñ][aā]n[aā]?(m)?$/i.test(s)) res = 'jnana';
   else if (/^[aā]t[h]?m[aā]?(n)?$/i.test(s)) res = 'atma';
-  else if (/^sv[aā]m[iī]|sw[aā]m[iī]$/i.test(s)) res = 'swami';
+  else if (/^(?:sv|sw)[aā]m[iī]$/i.test(s)) res = 'swami';
   else if (/^up[aā]n[aā]y[aā]n[aā]?(m)?$/i.test(s)) res = 'upanayanam';
   else if (/^s[aā]nd[h]?y[aā]v[aā]nd[aā]n[aā]?(m)?$/i.test(s)) res = 'sandhyavandanam';
   else if (/^s[aā]nd[h]?y[aā]$/i.test(s)) res = 'sandhya';
@@ -1722,7 +1722,7 @@ function splitIntoCleanSentences(text) {
   const masked = text.replace(/\b(?:w\.r\.t|e\.g|i\.e|Mr|Mrs|Ms|Miss|Dr|Prof|Shri|Smt|Swami|etc|vs|viz|ch|no|vol|p|pp)\.|(?<=\d)\.(?=\d)/gi,
     match => match.replace(/\./g, '\uE000'));
   const sentences = [];
-  const boundaries = /[.!?]+['”’")\]]*(?=\s|$)|$/gu;
+  const boundaries = /[.!?।॥]+['”’")\]]*(?=\s|$)|$/gu;
   let previousEnd = 0;
   for (const boundary of masked.matchAll(boundaries)) {
     const nextEnd = boundary.index + boundary[0].length;
@@ -1832,7 +1832,8 @@ function extractMultiSentenceSnippet(fullText, contentWords, weightedPhrases, fa
     };
   }
 
-  const contentSet = new Set(contentWords);
+  const filteredContentWords = (contentWords || []).filter((w) => w && !GENERIC_WORDS.has(w));
+  const contentSet = new Set(filteredContentWords.length ? filteredContentWords : contentWords);
 
   const scored = sentences.map((sObj, idx) => {
     const norm = normalizeSpiritual(sObj.text);

@@ -39,7 +39,7 @@ const languageCodes = {
   ml: 'MAM', mal: 'MAM', mam: 'MAM', malayalam: 'MAM', hi: 'HIN', hin: 'HIN', hindi: 'HIN',
   sa: 'SAN', san: 'SAN', sanskrit: 'SAN', ta: 'TAM', tam: 'TAM', tamil: 'TAM',
 };
-const teachingAuthor = /^(?:(?:shri|sri|shree)\s+)?(?:datta\s*)?swami$/iu;
+const teachingAuthor = /^(?:(?:(?:his\s+holiness|h\.?\s*h\.?|parama\s+pujya|pujya)\s+)?(?:(?:shri|sri|shree)\s+)?(?:datta\s*)?swami(?:ji)?)$/iu;
 const authority = ['qa', 'series', 'discourse', 'blog', 'miracle'];
 
 function normalized(value) {
@@ -209,7 +209,7 @@ function projectWebsite(rows, options) {
   for (const row of rows.qna.filter(eligible)) {
     const children = (questions.get(row.id) || []).sort((a, b) => a.order_index - b.order_index);
     const aliases = [row.qa_id && 'qa:' + row.qa_id, row.dc_id && 'discourse:' + row.dc_id, 'qa:' + row.id].filter(Boolean);
-    if (!children.length) add('qa', 'qna', row, { aliases, context: combine(row.brief_question, row.introduction) });
+    if (!children.length) add('qa', 'qna', row, { aliases, teaching: true, context: combine(row.brief_question, row.introduction) });
     for (const [index, child] of children.entries()) {
       add('qa', 'qna_questions', child, {
         parent: row, title: questionHeading(child.question_title) || htmlToPlainText(child.question_content), body: child.answer_content, teaching: true,
@@ -223,7 +223,8 @@ function projectWebsite(rows, options) {
     const parent = qaParents.get(entry.collection_id);
     if (parent && !eligible(parent)) continue;
     add('qa', 'qna_entries', entry, {
-      parent: parent || entry, prefix: 'qa-entry', title: entry.question_heading || entry.question_content,
+      parent: parent || entry, prefix: 'qa-entry', teaching: true,
+      title: htmlToPlainText(entry.question_heading) || htmlToPlainText(entry.question_content),
       body: entry.answer_content, context: combine(entry.question_content),
     });
   }

@@ -47,9 +47,8 @@ class BertWordPieceTokenizer {
     const cleaned = this.normalize(text);
     const out = [];
     let current = '';
-    for (let i = 0; i < cleaned.length; i++) {
-      const ch = cleaned[i];
-      const code = ch.charCodeAt(0);
+    for (const ch of cleaned) {
+      const code = ch.codePointAt(0);
       const isSpace = ch === ' ' || /\s/.test(ch);
       const isPunct = (code >= 33 && code <= 47) || (code >= 58 && code <= 64)
         || (code >= 91 && code <= 96) || (code >= 123 && code <= 126)
@@ -233,9 +232,11 @@ async function loadCrossEncoderReranker(modelDir = resolveRerankerModelDir()) {
 
         const output = await session.run(feeds);
         const firstKey = session.outputNames[0];
-        const data = output[firstKey].data;
+        const tensor = output[firstKey];
+        const data = tensor.data;
+        const cols = Array.isArray(tensor.dims) && tensor.dims.length >= 2 ? Number(tensor.dims[1]) : 1;
         for (let row = 0; row < bs; row++) {
-          logits[batch[row].idx] = Number(data[row]);
+          logits[batch[row].idx] = Number(cols >= 2 ? data[(row * cols) + (cols - 1)] : data[row]);
         }
       }
       return logits;

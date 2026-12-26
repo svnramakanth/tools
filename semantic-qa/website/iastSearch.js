@@ -125,7 +125,8 @@ async function searchWebsiteIast(pool, query, { sourceType, languages, dateFrom,
           END AS lexical_rank
         FROM anchor_hits JOIN semantic_qa.records r USING (source_id)
         WHERE r.search_vector @@ $1::tsquery AND ${sourceTypePredicate('r', sourceType)}
-          AND (cardinality($2::text[]) = 0 OR lower(r.metadata->>'language') = ANY($2::text[]))
+          AND (cardinality($2::text[]) = 0 OR lower(coalesce(r.metadata->>'language', '')) = ANY($2::text[])
+            OR ('eng' = ANY($2::text[]) AND coalesce(trim(r.metadata->>'language'), '') = ''))
           AND ($3::text IS NULL OR left(r.metadata->>'record_date', 10) >= $3)
           AND ($4::text IS NULL OR left(r.metadata->>'record_date', 10) <= $4)
       )

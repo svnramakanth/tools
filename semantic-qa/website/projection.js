@@ -33,7 +33,7 @@ const catalog = [
     LEFT JOIN public.content_parts part ON part.id=c.part_id
     LEFT JOIN LATERAL (SELECT string_agg(verse.xmin::text, ',' ORDER BY verse.id) AS revision
       FROM public.content_verses verse WHERE verse.chapter_id=c.id AND verse.content_type='series' AND verse.content_id=p.id) v ON true
-    WHERE c.content_type='series' AND c.slug ~ '^[[:alnum:]_-]+$' AND ${published('p')}`,
+    WHERE c.content_type='series' AND c.slug ~ '^[[:alnum:]_-]+$' AND c.slug NOT ILIKE '%to-be-deleted%' AND ${published('p')}`,
   `SELECT 'playlists', a.id::text, '/playlist/' || a.id::text, a.id::text, md5(a.xmin::text), ${noChapter}
     FROM public.playlists a WHERE a.is_active IS TRUE`,
 ].join('\nUNION ALL\n');
