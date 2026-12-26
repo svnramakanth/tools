@@ -652,7 +652,9 @@ async function initializeIndex(connection, { model, modelDigest = null, dimensio
         }
       }
       if (exists && (await passagesTableExists(client))) {
-        await ensureParadeSearchIndexes(client).catch(() => undefined);
+        await ensureParadeSearchIndexes(client).catch((err) => {
+          console.warn('[semantic-qa] ParadeDB index ensure failed during initializeIndex:', err?.message || err);
+        });
       }
       await grantV5ReadAccess(client);
       if (!existingCorpus) {
@@ -1110,7 +1112,8 @@ async function commitIncremental(client, {
     try {
       await ensureParadeSearchIndexes(client);
       await client.query('RELEASE SAVEPOINT parade_idx_sync').catch(() => undefined);
-    } catch {
+    } catch (paradeErr) {
+      console.warn('[semantic-qa] ParadeDB index sync failed during commit:', paradeErr?.message || paradeErr);
       await client.query('ROLLBACK TO SAVEPOINT parade_idx_sync').catch(() => undefined);
     }
     await refreshSearchLexemes(client);
@@ -1191,7 +1194,8 @@ async function commitRebuild(client, {
     try {
       await ensureParadeSearchIndexes(client);
       await client.query('RELEASE SAVEPOINT parade_idx_sync').catch(() => undefined);
-    } catch {
+    } catch (paradeErr) {
+      console.warn('[semantic-qa] ParadeDB index sync failed during commit:', paradeErr?.message || paradeErr);
       await client.query('ROLLBACK TO SAVEPOINT parade_idx_sync').catch(() => undefined);
     }
     await refreshSearchLexemes(client);

@@ -143,12 +143,13 @@ test('phrase matching requires adjacent terms in the same field', () => {
   assert.deepEqual(collectIastResults(sources, query, 10), []);
 });
 
-test('website IAST query checks live revisions and applies filters before the result cap', async () => {
+test('website IAST query checks live published records without xmin revision drops and applies filters before the result cap', async () => {
   const sources = [on('answer', 'Śānti.'), on('alternate', 'Shaanti.')];
   const query = iastQuery('shanti', corpusVocabulary(sources));
   const pool = { async query(request) {
     assert.match(request.text, /r.search_vector @@ \$1::tsquery/);
-    assert.match(request.text, /l.source_revision=r.metadata->>'source_revision'/);
+    assert.match(request.text, /JOIN semantic_source\.usp_live_documents l ON l\.source_table=r\.metadata->>'source_table'/);
+    assert.doesNotMatch(request.text, /source_revision/);
     assert.match(request.text, /source_type/);
     assert.deepEqual(request.values, [query.tsquery, ['eng'], '2023-01-01', '2025-01-01', 'relevance', 20, query.anchor, query.primaryQuery]);
     return { rows: sources };

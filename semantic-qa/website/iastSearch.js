@@ -133,7 +133,7 @@ async function searchWebsiteIast(pool, query, { sourceType, languages, dateFrom,
         coalesce(r.metadata->>'question_context', r.metadata->>'source_context', '') AS context
       FROM candidates r
       JOIN semantic_source.usp_live_documents l ON l.source_table=r.metadata->>'source_table'
-        AND l.origin=r.metadata->>'original_record_id' AND l.source_revision=r.metadata->>'source_revision'
+        AND l.origin=r.metadata->>'original_record_id'
       ORDER BY CASE WHEN $5 = 'newest' THEN r.metadata->>'record_date' END DESC NULLS LAST,
         CASE WHEN $5 = 'oldest' THEN r.metadata->>'record_date' END ASC NULLS LAST,
         r.lexical_rank DESC NULLS LAST, r.source_id

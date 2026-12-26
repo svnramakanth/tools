@@ -331,8 +331,10 @@ class CorpusReader {
   }
 
   /**
-   * Filter candidates to records that are currently published and match the live
-   * website revision in semantic_source.usp_live_documents, attaching canonical hrefs.
+   * Filter candidates to records that are currently published and active in
+   * semantic_source.usp_live_documents, attaching their latest canonical hrefs.
+   * Deliberately does NOT filter on xmin-derived source_revision so URL slug
+   * renames or metadata/content edits never blacklist live published content.
    */
   async filterLiveCandidates(items) {
     const list = Array.isArray(items) ? items : [];
@@ -345,7 +347,6 @@ class CorpusReader {
       JOIN semantic_source.usp_live_documents l
         ON l.source_table = r.metadata->>'source_table'
        AND l.origin = r.metadata->>'original_record_id'
-       AND (r.metadata->>'source_revision' IS NULL OR l.source_revision = r.metadata->>'source_revision')
       WHERE r.source_id = ANY($1::text[])
         AND coalesce((r.metadata->>'published_on_website')::boolean, true) = true
     `, [sourceIds]);
@@ -690,11 +691,15 @@ class CorpusReader {
    */
   async expandDistinctSources(candidates, limit = 8, maxChars = 2800) {
     const distinct = [];
-    const seenGroups = new Set();
+    const seenPassagesByGroup = new Map();
     for (const item of candidates || []) {
       const group = String(item.sourceGroup || item.sourceId);
-      if (seenGroups.has(group)) continue;
-      seenGroups.add(group);
+      const pIdx = Number(item.passageIndex ?? 0);
+      const prev = seenPassagesByGroup.get(group) || [];
+      // Allow up to 2 passages from a long chapter/book only if they are genuinely separate sections (>= 4 passages apart).
+      if (prev.length >= 2 || prev.some((existing) => Math.abs(existing - pIdx) < 4)) continue;
+      prev.push(pIdx);
+      seenPassagesByGroup.set(group, prev);
       distinct.push(item);
       if (distinct.length >= limit) break;
     }
@@ -787,7 +792,6 @@ class CorpusReader {
         JOIN semantic_source.usp_live_documents l
           ON l.source_table = r.metadata->>'source_table'
          AND l.origin = r.metadata->>'original_record_id'
-         AND (r.metadata->>'source_revision' IS NULL OR l.source_revision = r.metadata->>'source_revision')
         WHERE r.source_id = $1
           AND coalesce((r.metadata->>'published_on_website')::boolean, true) = true
         LIMIT 1

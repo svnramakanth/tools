@@ -6,7 +6,7 @@ const ollama = require('../src/ollama');
 const { buildLexicalQuery, buildQueryEmbeddingText, rerankPassageMatches, findAcceptedMatch, buildSearchResponse, contentHash, RETRIEVAL_SCHEMA_VERSION, isAnswerUnitSchemaVersion } = require('../src/core');
 const { createDistanceSearchService } = require('../src/distanceSearchService');
 const { extractMultiSentenceSnippet, normalizeSpiritual } = require('../src/distanceSearch');
-const { hasParadeSearch, invalidateParadeCache, loadSupportData, resolveEffectiveLanguages, resolveQueryEmbeddingCached, searchParadeHybrid } = require('../src/paradeSearch');
+const { ensureParadeSearchIndexes, getParadeCapabilities, hasParadeSearch, invalidateParadeCache, loadSupportData, resolveEffectiveLanguages, resolveQueryEmbeddingCached, searchParadeHybrid } = require('../src/paradeSearch');
 const { preloadCrossEncoderReranker } = require('../src/crossEncoderReranker');
 const { WEBSITE_DISCOURSES, matchesSourceType } = require('../src/sourceScope');
 const { mixDistanceWebsiteResults, mixSemanticWebsiteResults } = require('../src/websiteResultMixing');
@@ -17,6 +17,7 @@ const { tokenizeIastQuery, resolveIastQuery, searchWebsiteIast, mergeIastEvidenc
 const { createIastVocabularyCache, loadIastVocabulary } = require('./iastVocabulary');
 const { createSyncManager, sanitizeError } = require('../src/syncManager');
 const { catalog, compare, hashes, mapping, readProjection, storeProjection } = require('./projection');
+const { createSyncScheduler } = require('./syncScheduler');
 
 const token = Buffer.from(process.env.USP_SEARCH_TOKEN || '');
 const writer = { connectionString: process.env.USP_SEARCH_WRITER_URL };
@@ -39,6 +40,7 @@ const sync = createSyncManager({ onIndexCommitted: () => {
 let job = null;
 let operationRunning = false;
 let activeSearches = 0;
+let scheduler = null;
 // Separate lane for the Datta Swami GPT service so Ask can never use Search's slots.
 const embedLane = createEmbedLane({
   model,
@@ -155,6 +157,7 @@ async function run(action) {
       client.release(true);
     }
     operationRunning = false;
+    scheduler?.onOperationFinished();
   }
 }
 
@@ -317,10 +320,13 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
   const verifiedSources = new Map(iastHits.map(item => [item.sourceId, item.source]));
   const ids = [...new Set([...candidates, ...documents, ...additional].map(item => item.sourceId))]
     .filter(id => !verifiedSources.has(id));
+  // Join on (source_table, origin) ONLY — NEVER on xmin-derived source_revision!
+  // usp_live_documents already enforces published/unarchived/undeleted visibility and returns
+  // the live canonical href, so slug renames or content edits NEVER blacklist live documents.
   const valid = ids.length ? (await db.withDistancePool(reader, pool => pool.query(`
     SELECT r.source_id, r.question, r.answer, r.metadata, l.href FROM semantic_qa.records r
     JOIN semantic_source.usp_live_documents l ON l.source_table=r.metadata->>'source_table'
-      AND l.origin=r.metadata->>'original_record_id' AND l.source_revision=r.metadata->>'source_revision'
+      AND l.origin=r.metadata->>'original_record_id'
     WHERE r.source_id=ANY($1::text[])
   `, [ids]), { keepWarm: true })).rows : [];
   const sources = new Map();
@@ -411,15 +417,19 @@ app.get('/status', async (_req, res) => {
     const status = await db.getSearchIndexStatus(reader);
     const previous = job || (await mutablePool.query('SELECT latest_job FROM semantic_source.website_index_status')).rows[0]?.latest_job;
     res.json({ job: previous || null, records: status?.recordCount || 0, revision: status?.corpus?.lastSyncedAt || null,
-      embedLane: embedLane.stats() });
+      embedLane: embedLane.stats(), scheduler: scheduler?.status() || null });
   } catch (error) {
     console.error(sanitizeError(error));
     res.sendStatus(503);
   }
 });
 app.post('/operation', (req, res) => {
-  const { action } = req.body || {};
+  const { action, auto = false, reason = 'manual' } = req.body || {};
   if (!['sync', 'rebuild', 'verify'].includes(action)) return res.sendStatus(400);
+  if (action === 'sync' && auto && scheduler) {
+    const outcome = scheduler.scheduleAutoSync(String(reason || 'content-edit'));
+    return res.status(202).json({ job, ...outcome, scheduler: scheduler.status() });
+  }
   if (operationRunning) return res.sendStatus(409);
   void run(action);
   res.status(202).json({ job });
@@ -441,6 +451,33 @@ async function start() {
   )`);
   await mutablePool.query(`CREATE OR REPLACE VIEW semantic_source.usp_live_documents AS ${catalog}`);
   await mutablePool.query('GRANT SELECT ON semantic_source.usp_live_documents TO usp_search_reader');
+  // Automatically upgrade ParadeDB BM25 index to include unified cross-field full_text on startup if needed
+  void (async () => {
+    try {
+      const caps = await getParadeCapabilities(mutablePool, { forceRefresh: true });
+      const { rows: [tbl] } = await mutablePool.query("SELECT to_regclass('semantic_qa.records') AS recs");
+      if (tbl?.recs && (!caps.available || !caps.hasFullText)) {
+        const upgradeClient = await mutablePool.connect();
+        try {
+          const result = await ensureParadeSearchIndexes(upgradeClient);
+          if (result?.enabled) {
+            invalidateParadeCache(mutablePool);
+            await db.withDistancePool(reader, pool => invalidateParadeCache(pool), { keepWarm: true }).catch(() => {});
+            console.log('ParadeDB cross-field full_text BM25 index verified/upgraded on startup');
+          }
+        } finally {
+          upgradeClient.release();
+        }
+      }
+    } catch (err) {
+      console.warn('Startup ParadeDB full_text index check deferred:', sanitizeError(err));
+    }
+  })();
+  scheduler = createSyncScheduler({
+    isRunning: () => operationRunning,
+    startSync: () => run('sync'),
+  });
+  scheduler.start();
   app.listen(Number(process.env.PORT || 8790), '0.0.0.0', () => {
     console.log('USP search is listening on the private container network');
     void ollama.embedTexts({

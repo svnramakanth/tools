@@ -3,8 +3,8 @@ const { sha256 } = require('../src/corpusStructure');
 const { contentHash } = require('../src/core');
 
 const routes = {
-  blogs: '/discourses/', discourses: '/discourses/', qna: '/qa/', series: '/series/',
-  books: '/books/', miracles: '/miracles/', events: '/events/', songs: '/songs',
+  blogs: '/discourses/', discourses: '/discourses/', qna: '/qa/', series: '/compositions/',
+  books: '/books/', miracles: '/miracles/', events: '/satsanga/', songs: '/songs',
 };
 const published = alias => `${alias}.published IS TRUE AND ${alias}.archived IS NOT TRUE
   AND ${alias}.deleted_at IS NULL AND ${alias}.slug ~ '^[[:alnum:]_-]+$' AND ${alias}.slug NOT ILIKE '%to-be-deleted%'`;
@@ -23,7 +23,11 @@ const catalog = [
     FROM public.qna_questions c JOIN public.qna p ON p.id=c.qna_id WHERE ${published('p')}`,
   `SELECT 'qna_entries', c.id::text, '/qa/' || p.slug, p.id::text, md5(concat_ws(':', c.xmin::text, p.xmin::text)), ${noChapter}
     FROM public.qna_entries c JOIN public.qna p ON p.id=c.collection_id WHERE ${published('p')}`,
-  `SELECT 'content_chapters', c.id::text, '/series/' || p.slug || '/chapter/' || c.slug, p.id::text,
+  `SELECT 'content_chapters', c.id::text,
+    CASE WHEN part.slug ~ '^[[:alnum:]_-]+$' AND part.slug NOT ILIKE '%to-be-deleted%'
+      THEN '/compositions/' || p.slug || '/' || part.slug || '/' || c.slug
+      ELSE '/compositions/' || p.slug || '/chapter/' || c.slug END,
+    p.id::text,
     md5(concat_ws(':', c.xmin::text, p.xmin::text, part.xmin::text, v.revision)), p.title, part.title, c.order_index + 1
     FROM public.content_chapters c JOIN public.series p ON p.id=c.content_id
     LEFT JOIN public.content_parts part ON part.id=c.part_id

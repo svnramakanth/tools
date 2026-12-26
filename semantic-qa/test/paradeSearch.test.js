@@ -11,8 +11,11 @@ const {
   buildSmartShingles,
   buildContentBigrams,
   zNormalize,
+  getParadeCapabilities,
   hasParadeSearch,
   invalidateParadeCache,
+  computeBestTitleMetrics,
+  buildCrossFieldQuery,
   fuseParadeChannels,
   resolveEffectiveLanguages,
   resolveQueryEmbeddingCached,
@@ -328,4 +331,209 @@ test('crossEncoderReranker scores relevant spiritual passages far above off-topi
     assert.ok(pos > 3.0, `expected high positive logit, got ${pos}`);
     assert.ok(neg < -3.0, `expected strongly negative logit, got ${neg}`);
   }
+});
+
+test('long composition matching cross-field Title + deep Body terms (>17k chars) ranks #1 over partial-match short Q&A with zero truncation', async () => {
+  // Build a realistic 30,000+ char chapter modeled on Shri RaadhaaKrishna Gita Chapter 11:
+  // - "RaadhaaKrishna Gita" in Title (alternate phonetic spelling of "radhakrishna")
+  // - "sex" at ~7k chars, "ojas" at ~8k chars, and "limited" deep at ~18k chars (past the old 14k/1800-token cutoff!)
+  const fillerA = 'Spiritual philosophy discusses devotion, detachment, knowledge, sacrifice, and grace of God. '.repeat(75); // ~6,900 chars
+  const midSection = 'Lust is fascination for sex related to worldly bonds. The seventh tissue generates the eighth item called ojas, the vital energy of the body. ';
+  const fillerB = 'Ancient sages explained the nature of awareness, creation, soul, cosmic energy, and meditation in detail. '.repeat(105); // ~11,000 chars
+  const deepSection = 'This transformation moves the soul from Dushpravrutti to Pravrutti, where attraction is limited to justified worldly bonds, conserving ojas. ';
+  const longCompositionBody = fillerA + midSection + fillerB + deepSection + 'End of chapter.';
+  assert.ok(longCompositionBody.indexOf('limited') > 17000, 'limited must appear past 17,000 chars');
+
+  const shortQaBody = 'God said that sex which does not oppose justice is divine. Even justified worldly pleasure has a limitation in Pravrutti so that the soul progresses peacefully.';
+
+  const records = [
+    {
+      source_id: 'series-chapter:srkg-ch11',
+      source_group: 'series-chapter:srkg-ch11',
+      source_order: null,
+      question: 'Shri RaadhaaKrishna Gita · Shri RaadhaaKrishna Gita · The Association Of Enquiry About The Attainment Of Salvation',
+      parent_title: '',
+      question_context: '',
+      answer: longCompositionBody,
+      metadata: { source_type: 'series', language: 'ENG', published_on_website: true },
+    },
+    {
+      source_id: 'qa:sex-limitation',
+      source_group: 'qa:sex-limitation',
+      source_order: null,
+      question: 'God said that the sex, which does not oppose justice is divine. Is there any limitation to that?',
+      parent_title: '',
+      question_context: '',
+      answer: shortQaBody,
+      metadata: { source_type: 'qa', language: 'ENG', published_on_website: true },
+    },
+  ];
+
+  const sqlSeen = [];
+  const mockPool = {
+    async query(sql) {
+      sqlSeen.push(sql);
+      if (sql.includes('has_full_text')) {
+        return { rows: [{ has_ext: true, has_rec_idx: true, has_pass_idx: true, has_full_text: true }] };
+      }
+      if (sql.includes('SELECT question, parent_title, answer AS ans')) {
+        return { rows: records.map((r) => ({ question: r.question, parent_title: r.parent_title, ans: r.answer })) };
+      }
+      if (sql.includes('search_synonyms') || sql.includes('search_concept_graph')) return { rows: [] };
+      if (sql.includes('pdb.score(r)')) {
+        // Simulate realistic BM25 where short Q&A has a higher raw single-field BM25 score on title/body,
+        // while the composition hits titleQ ("RaadhaaKrishna Gita") + bodyQ + fullQ (all 5 terms across full_text).
+        if (sql.includes('r.full_text')) {
+          return { rows: [{ source_id: 'series-chapter:srkg-ch11', sc: 32 }, { source_id: 'qa:sex-limitation', sc: 20 }] };
+        }
+        return { rows: [{ source_id: 'qa:sex-limitation', sc: 28 }, { source_id: 'series-chapter:srkg-ch11', sc: 22 }] };
+      }
+      if (sql.includes('pdb.score(p)')) {
+        return { rows: [{ source_id: 'qa:sex-limitation', best_passage_index: 0, sc: 30 }, { source_id: 'series-chapter:srkg-ch11', best_passage_index: 1, sc: 18 }] };
+      }
+      if (sql.includes('FROM semantic_qa.records r')) {
+        return { rows: records };
+      }
+      if (sql.includes('FROM semantic_qa.passages')) {
+        const start1 = longCompositionBody.indexOf(midSection);
+        const start2 = longCompositionBody.indexOf(deepSection);
+        return {
+          rows: [
+            {
+              source_id: 'series-chapter:srkg-ch11',
+              passage_index: 0,
+              answer_unit_id: 'u-srkg',
+              passage_text: fillerA.slice(0, 300),
+              start_offset: 0,
+              end_offset: 300,
+              citation_start_offset: 0,
+              citation_end_offset: 300,
+              citation_text: fillerA.slice(0, 300),
+              author: 'Swami',
+              unit_kind: 'swami_teaching',
+              associated_question: '',
+              context_complete: true,
+              story_complete: true,
+            },
+            {
+              source_id: 'series-chapter:srkg-ch11',
+              passage_index: 1,
+              answer_unit_id: 'u-srkg',
+              passage_text: midSection,
+              start_offset: start1,
+              end_offset: start1 + midSection.length,
+              citation_start_offset: start1,
+              citation_end_offset: start1 + midSection.length,
+              citation_text: midSection,
+              author: 'Swami',
+              unit_kind: 'swami_teaching',
+              associated_question: '',
+              context_complete: true,
+              story_complete: true,
+            },
+            {
+              source_id: 'series-chapter:srkg-ch11',
+              passage_index: 2,
+              answer_unit_id: 'u-srkg',
+              passage_text: deepSection,
+              start_offset: start2,
+              end_offset: start2 + deepSection.length,
+              citation_start_offset: start2,
+              citation_end_offset: start2 + deepSection.length,
+              citation_text: deepSection,
+              author: 'Swami',
+              unit_kind: 'swami_teaching',
+              associated_question: '',
+              context_complete: true,
+              story_complete: true,
+            },
+            {
+              source_id: 'qa:sex-limitation',
+              passage_index: 0,
+              answer_unit_id: 'u-qa',
+              passage_text: shortQaBody,
+              start_offset: 0,
+              end_offset: shortQaBody.length,
+              citation_start_offset: 0,
+              citation_end_offset: shortQaBody.length,
+              citation_text: shortQaBody,
+              author: 'Swami',
+              unit_kind: 'swami_reply',
+              associated_question: '',
+              context_complete: true,
+              story_complete: true,
+            },
+          ],
+        };
+      }
+      return { rows: [] };
+    },
+  };
+
+  const res = await searchParadeHybrid(mockPool, {
+    question: 'radhakrishna gita ojas limited sex',
+    mode: 'distance',
+    limit: 10,
+  });
+
+  assert.equal(res.matches.length, 2);
+  assert.equal(res.matches[0].sourceId, 'series-chapter:srkg-ch11', '30k-char composition matching all 5 cross-field terms must rank #1 over partial-match short Q&A');
+  assert.ok(sqlSeen.some((s) => s.includes('r.full_text')), 'Stage-1 must query unified cross-field full_text channel');
+});
+
+test('buildCrossFieldQuery builds phonetic-aware cross-field conjunctions with and without full_text index', () => {
+  const withFull = buildCrossFieldQuery({
+    contentText: 'radhakrishna gita ojas limited sex',
+    rawText: 'radhakrishna gita ojas limited sex',
+    chanLimit: 180,
+    anchorGroups: ['ojas', 'radhakrishna raadhaakrishna', 'sex', 'limited'],
+    bigrams: ['radhakrishna gita'],
+    phoneticBigrams: ['raadhaakrishna gita'],
+    trigrams: [],
+    quoted: [],
+    indicText: 'raadhaakrishna',
+    compoundText: '',
+    synText: '',
+    oovToks: [],
+    hasFullText: true,
+    filterOpts: { publishedOnly: true, languages: ['ENG'], sourceType: 'all' },
+  });
+  assert.match(withFull.where, /r\.full_text \|\|\| \$4::pdb\.boost\(1\.4\) AND r\.full_text \|\|\| \$5::pdb\.boost\(1\.4\)/);
+  assert.ok(withFull.params.includes('radhakrishna raadhaakrishna'));
+
+  const fallback = buildCrossFieldQuery({
+    contentText: 'radhakrishna gita ojas limited sex',
+    rawText: 'radhakrishna gita ojas limited sex',
+    chanLimit: 180,
+    anchorGroups: ['ojas', 'radhakrishna raadhaakrishna', 'sex'],
+    bigrams: [],
+    phoneticBigrams: [],
+    trigrams: [],
+    quoted: [],
+    indicText: '',
+    compoundText: '',
+    synText: '',
+    oovToks: [],
+    hasFullText: false,
+    filterOpts: { publishedOnly: true, languages: ['ENG'], sourceType: 'all' },
+  });
+  assert.match(fallback.where, /r\.question \|\|\| \$4/);
+  assert.match(fallback.where, /r\.answer \|\|\| \$4/);
+  assert.match(fallback.where, / AND /);
+});
+
+test('getParadeCapabilities detects full_text BM25 index capability', async () => {
+  const poolWithFull = {
+    async query() {
+      return { rows: [{ has_ext: true, has_rec_idx: true, has_pass_idx: true, has_full_text: true }] };
+    },
+  };
+  assert.deepEqual(await getParadeCapabilities(poolWithFull), { available: true, hasFullText: true });
+
+  const poolLegacy = {
+    async query() {
+      return { rows: [{ has_ext: true, has_rec_idx: true, has_pass_idx: true, has_full_text: false }] };
+    },
+  };
+  assert.deepEqual(await getParadeCapabilities(poolLegacy), { available: true, hasFullText: false });
 });

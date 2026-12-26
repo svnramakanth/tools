@@ -38,7 +38,6 @@ async function searchWebsiteChapterReference(pool, reference, languages) {
   const { rows } = await pool.query(`SELECT r.source_id AS "sourceId", l.series_title, l.series_part
     FROM semantic_source.usp_live_documents l JOIN semantic_qa.records r
       ON r.metadata->>'source_table'=l.source_table AND r.metadata->>'original_record_id'=l.origin
-      AND r.metadata->>'source_revision'=l.source_revision
     WHERE l.chapter_number=$1 AND (cardinality($2::text[])=0 OR lower(r.metadata->>'language')=ANY($2::text[]))`,
   [reference.number, languages]);
   return bestChapterReference(rows, reference.name);
