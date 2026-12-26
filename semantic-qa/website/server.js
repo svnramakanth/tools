@@ -11,6 +11,7 @@ const { preloadCrossEncoderReranker } = require('../src/crossEncoderReranker');
 const { WEBSITE_DISCOURSES, matchesSourceType } = require('../src/sourceScope');
 const { mixDistanceWebsiteResults, mixSemanticWebsiteResults } = require('../src/websiteResultMixing');
 const { mergeWebsiteDocumentResults, searchWebsiteDocuments } = require('./documentSearch');
+const { createEmbedLane } = require('./embedLane');
 const { canUseVectorDistance, collectWebsiteVectorDistances, parseChapterReference, rankWebsiteDistance, searchWebsiteChapterReference } = require('./distanceRanking');
 const { tokenizeIastQuery, resolveIastQuery, searchWebsiteIast, mergeIastEvidence } = require('./iastSearch');
 const { createIastVocabularyCache, loadIastVocabulary } = require('./iastVocabulary');
@@ -38,6 +39,16 @@ const sync = createSyncManager({ onIndexCommitted: () => {
 let job = null;
 let operationRunning = false;
 let activeSearches = 0;
+// Separate lane for the Datta Swami GPT service so Ask can never use Search's slots.
+const embedLane = createEmbedLane({
+  model,
+  maxActive: Number(process.env.USP_EMBED_LANE_SLOTS || 2),
+  getCorpus: async () => (await db.getSearchIndexStatus(reader))?.corpus,
+  getIdentity: () => ollama.getModelIdentity({ baseUrl: ollamaBaseUrl, model, timeoutMs: 15000 }),
+  embedTexts: texts => ollama.embedTexts({ baseUrl: ollamaBaseUrl, model, keepAlive: -1, timeoutMs: 12000, maxAttempts: 1, texts }),
+  resolveCached: resolveQueryEmbeddingCached,
+  log: error => console.warn('Embedding lane failure', sanitizeError(error)),
+});
 
 async function inspect(client) {
   const expected = hashes(await readProjection(client));
@@ -394,12 +405,13 @@ app.use((req, res, next) => {
   res.set('Cache-Control', 'no-store');
   next();
 });
-app.use(express.json({ limit: '16kb' }));
+app.use(express.json({ limit: '32kb' }));
 app.get('/status', async (_req, res) => {
   try {
     const status = await db.getSearchIndexStatus(reader);
     const previous = job || (await mutablePool.query('SELECT latest_job FROM semantic_source.website_index_status')).rows[0]?.latest_job;
-    res.json({ job: previous || null, records: status?.recordCount || 0, revision: status?.corpus?.lastSyncedAt || null });
+    res.json({ job: previous || null, records: status?.recordCount || 0, revision: status?.corpus?.lastSyncedAt || null,
+      embedLane: embedLane.stats() });
   } catch (error) {
     console.error(sanitizeError(error));
     res.sendStatus(503);
@@ -412,6 +424,7 @@ app.post('/operation', (req, res) => {
   void run(action);
   res.status(202).json({ job });
 });
+app.post('/embed', embedLane.handler);
 app.post('/search', async (req, res) => {
   const input = searchRequest.safeParse(req.body);
   if (!input.success) return res.sendStatus(400);
