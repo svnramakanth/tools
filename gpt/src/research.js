@@ -1320,16 +1320,7 @@ class ResearchEngine {
           embedding: embeddingMetrics,
           degradedRetrievalProbes: degradedProbes,
         };
-        if (!abstained && rewritten.needsRetrieval && rendered.answer) {
-        const finalizedText = ensureSwamiAnswerConventions(rendered.answer, { includeMantra: includeWorldlyMantra });
-        if (finalizedText !== rendered.answer) {
-          rendered = { ...rendered, answer: finalizedText };
-          emit('reset', { message: 'Finalizing response' });
-          emit('delta', { delta: rendered.answer, content: rendered.answer });
-        }
-      }
-
-      const memory = updatedMemory;
+        const memory = updatedMemory;
         await this.onCheckpoint(turnId, { stats, objective, probes: objective.probes });
         return {
           answer: ABSTENTION,

@@ -1340,3 +1340,61 @@ test('uncited conversational spiritual reply triggers grounding repair and cites
     global.fetch = originalFetch;
   }
 });
+
+test('conversational mode cleanly abstains when spiritual retrieval yields zero merged evidence', async () => {
+  const { ABSTENTION } = require('../src/research');
+  const originalFetch = global.fetch;
+  let chatCalled = false;
+  global.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith('/api/tags')) {
+      return new Response(JSON.stringify({ models: [
+        { name: 'bge-m3:latest', digest: 'bge-digest', size: 1200 },
+        { name: 'qwen2.5:7b', digest: 'qwen-digest', size: 2500 },
+      ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (u.endsWith('/api/embed')) {
+      const body = JSON.parse(init.body);
+      return new Response(JSON.stringify({ embeddings: body.input.map(() => [0.1, 0.2, 0.3]) }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.endsWith('/api/chat')) {
+      chatCalled = true;
+      return new Response(JSON.stringify({ message: { content: 'Should not synthesize' }, done: true }), { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+  const corpus = {
+    inspect: async () => ({ contract: {
+      retrievalSchemaVersion: 'answer-unit-v7', embeddingFormatVersion: 'generic-contextual-v4',
+      embeddingModel: 'bge-m3', embeddingModelDigest: 'bge-digest', embeddingDimension: 3, recordCount: 100,
+    } }),
+    currentContract: async () => ({
+      retrievalSchemaVersion: 'answer-unit-v7', embeddingFormatVersion: 'generic-contextual-v4',
+      embeddingModel: 'bge-m3', embeddingModelDigest: 'bge-digest', embeddingDimension: 3, recordCount: 100,
+    }),
+    searchProbe: async () => ([]),
+    fuseProbeResults: () => ([]),
+    expandDistinctSources: async () => ([]),
+    validateEvidence: async () => true,
+  };
+  const events = [];
+  const engine = new ResearchEngine({ corpus, onCheckpoint: async () => {} });
+  try {
+    const out = await engine.run({
+      turnId: 'turn-zero-evidence',
+      question: 'What did Swami teach about an obscure unindexed concept?',
+      context: { messages: [], priorEvidence: [], memory: {} },
+      settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', chatModel: 'qwen2.5:7b', embeddingModel: 'bge-m3', contextTokens: 16384, responseTemperature: 0.5 },
+      emit: (type, payload) => events.push({ type, payload }),
+    });
+    assert.equal(out.answer, ABSTENTION);
+    assert.equal(out.stats.abstained, true);
+    assert.deepEqual(out.sources, []);
+    assert.equal(chatCalled, false);
+    assert.ok(events.some((e) => e.type === 'delta' && e.payload.content === ABSTENTION));
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
