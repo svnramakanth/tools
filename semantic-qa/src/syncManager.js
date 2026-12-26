@@ -9,7 +9,7 @@ const {
 const { embedTexts, testOllama } = require('./ollama');
 const { buildAnswerPassages, buildDiscoveryTexts, cleanDiscoveryEmbeddingText, parseRecordAnswerUnits } = require('./corpusStructure');
 const { clearIdfCache } = require('./distanceSearch');
-const { availableCheckpoint, embedFromCheckpoint } = require('./embeddingCheckpoint');
+const { availableCheckpoint, embeddingInputHash, embedFromCheckpoint } = require('./embeddingCheckpoint');
 
 const MAX_SINGLE_PASSAGE_RETRIES = 5;
 
@@ -145,7 +145,83 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
     };
   }
 
-  async function embedJobBatch(job, config, indexClient, options) {
+  async function loadExistingBatchVectors(indexClient, sourceIds, config) {
+    const vectors = new Map();
+    if (!sourceIds.length) return vectors;
+    try {
+      const [{ rows: pRows }, { rows: dRows }] = await Promise.all([
+        indexClient.query(`
+          SELECT p.passage_text, p.associated_question, r.question AS doc_title, p.embedding::text AS embedding
+          FROM semantic_qa.passages p
+          JOIN semantic_qa.records r USING (source_id)
+          WHERE p.source_id = ANY($1::text[])
+        `, [sourceIds]),
+        indexClient.query(`
+          SELECT discovery_kind, discovery_text, embedding::text AS embedding
+          FROM semantic_qa.discovery_passages
+          WHERE source_id = ANY($1::text[])
+        `, [sourceIds]),
+      ]);
+      for (const row of pRows) {
+        if (!row.embedding) continue;
+        const input = buildPassageEmbeddingText({ text: row.passage_text }, {
+          model: config.model,
+          formatVersion: config.embeddingFormatVersion,
+          title: String(row.doc_title || '').trim(),
+          associatedQuestion: row.associated_question || '',
+        });
+        const key = embeddingInputHash(input);
+        if (!vectors.has(key)) vectors.set(key, JSON.parse(row.embedding));
+      }
+      for (const row of dRows) {
+        if (!row.embedding) continue;
+        const input = buildPassageEmbeddingText(
+          row.discovery_kind === 'title' ? row.discovery_text : cleanDiscoveryEmbeddingText(row.discovery_text),
+          {
+            model: config.model,
+            formatVersion: config.embeddingFormatVersion,
+          },
+        );
+        const key = embeddingInputHash(input);
+        if (!vectors.has(key)) vectors.set(key, JSON.parse(row.embedding));
+      }
+    } catch {
+      // Optional optimization; if tables don't exist yet or mock client lacks query, fall back cleanly.
+    }
+    return vectors;
+  }
+
+  async function embedJobBatch(job, config, indexClient, options, existingVectors = null) {
+    if (existingVectors && existingVectors.size) {
+      const keys = options.texts.map(embeddingInputHash);
+      const misses = [];
+      const missIndices = [];
+      const resolved = new Array(keys.length);
+      let reusedNow = 0;
+      for (let i = 0; i < keys.length; i += 1) {
+        const hit = existingVectors.get(keys[i]);
+        if (hit && hit.length === Number(config.embeddingDimension)) {
+          resolved[i] = hit;
+          reusedNow += 1;
+        } else {
+          misses.push(options.texts[i]);
+          missIndices.push(i);
+        }
+      }
+      if (reusedNow) job.reusedEmbeddings += reusedNow;
+      if (!misses.length) return resolved;
+      const missingOptions = { ...options, texts: misses };
+      const generated = config.availableEmbeddings
+        ? (await embedFromCheckpoint(indexClient, {
+          digest: config.embeddingModelDigest, dimension: config.embeddingDimension, options: missingOptions, embed,
+        }))
+        : { vectors: await embed(missingOptions), reused: 0 };
+      if (generated.reused) job.reusedEmbeddings += generated.reused;
+      for (let j = 0; j < missIndices.length; j += 1) {
+        resolved[missIndices[j]] = generated.vectors[j];
+      }
+      return resolved;
+    }
     if (!config.availableEmbeddings) return embed(options);
     const saved = await embedFromCheckpoint(indexClient, {
       digest: config.embeddingModelDigest, dimension: config.embeddingDimension, options, embed,
@@ -155,7 +231,7 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
     return saved.vectors;
   }
 
-  async function embedAndStagePassages(job, config, indexClient, tableName, rows, batchSize) {
+  async function embedAndStagePassages(job, config, indexClient, tableName, rows, batchSize, existingVectors = null) {
     async function embedBatch(batch, singlePassageAttempt = 0) {
       throwIfCancelled(job);
       try {
@@ -169,7 +245,7 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
             associatedQuestion: passage.associatedQuestion || '',
           })),
           timeoutMs: 300000,
-        });
+        }, existingVectors);
       } catch (error) {
         if (!isRetriableEmbeddingError(error)) throw error;
         if (batch.length > 1) {
@@ -208,7 +284,7 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
     }
   }
 
-  async function embedAndStageDiscovery(job, config, indexClient, tableName, rows, batchSize) {
+  async function embedAndStageDiscovery(job, config, indexClient, tableName, rows, batchSize, existingVectors = null) {
     async function embedBatch(batch, singleAttempt = 0) {
       throwIfCancelled(job);
       try {
@@ -223,7 +299,7 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
             },
           )),
           timeoutMs: 300000,
-        });
+        }, existingVectors);
       } catch (error) {
         if (!isRetriableEmbeddingError(error)) throw error;
         if (batch.length > 1) {
@@ -333,6 +409,9 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
           await db.insertStageRecords(indexClient, stageNames.stage, staged);
           job.changed += staged.length;
         }
+        const existingVectors = job.mode === 'incremental'
+          ? await loadExistingBatchVectors(indexClient, changed.map((record) => record.sourceId), config)
+          : null;
         const structured = structuralRows(changed, job);
         await db.insertStageAnswerUnits(indexClient, stageNames.answerUnits, structured.answerUnits);
         await db.insertStageAliases(indexClient, stageNames.aliases, structured.aliases);
@@ -343,8 +422,17 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
           stageNames.passages,
           structured.passages,
           embeddingBatchSize,
+          existingVectors,
         );
-        await embedAndStageDiscovery(job, config, indexClient, stageNames.discovery, structured.discovery, embeddingBatchSize);
+        await embedAndStageDiscovery(
+          job,
+          config,
+          indexClient,
+          stageNames.discovery,
+          structured.discovery,
+          embeddingBatchSize,
+          existingVectors,
+        );
 
         job.processed += records.length;
         await db.updateSyncRun(indexClient, job);
