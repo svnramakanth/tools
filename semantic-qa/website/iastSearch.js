@@ -98,11 +98,16 @@ function collectIastResults(rows, query, limit) {
     return [{ row, title, context, body, primaryAnswerMatch, score }];
   }).sort((a, b) => b.score - a.score || (b.row.lexicalRank || 0) - (a.row.lexicalRank || 0)
     || a.row.source_id.localeCompare(b.row.source_id)).slice(0, limit);
+  const maxScore = Math.max(1, matches[0]?.score || 1);
   return matches.map(({ row, title, context, body, primaryAnswerMatch, score }) => {
     const matchingPassages = [...new Set([...matchingPreviews(row.answer, body), ...matchingPreviews(row.context, context)])].slice(0, 3);
     const highlightTerms = [...new Set([...title.map(match => match.text),
       ...[...context, ...body].map(match => match.text).filter(text => matchingPassages.some(preview => preview.includes(text)))])];
-    return { sourceId: row.source_id, source: row, matchingPassages, highlightTerms, answerMatch: body.length > 0, primaryAnswerMatch, score };
+    return {
+      sourceId: row.source_id, source: row, matchingPassages, highlightTerms,
+      answerMatch: body.length > 0, primaryAnswerMatch, score,
+      relevanceScore: Number(Math.max(0.01, Math.min(1, score / maxScore)).toFixed(4)),
+    };
   });
 }
 
@@ -152,8 +157,15 @@ function mergeIastEvidence(ranked, matches, limit, preferAnswer = false) {
   const supplemental = matches.filter(item => item.answerMatch && !existing.has(item.sourceId));
   const results = ranked.map(item => {
     const match = bySource.get(item.sourceId);
-    return match ? { ...item, highlightTerms: match.highlightTerms, matchingPassages: match.matchingPassages,
-      answerMatch: match.answerMatch, primaryAnswerMatch: match.primaryAnswerMatch } : item;
+    if (!match) return item;
+    const nextPassages = match.matchingPassages?.length && (preferAnswer || !item.matchingPassages?.length)
+      ? match.matchingPassages
+      : item.matchingPassages;
+    const nextTerms = preferAnswer || !item.highlightTerms?.length
+      ? match.highlightTerms
+      : [...new Set([...(item.highlightTerms || []), ...(match.highlightTerms || [])])];
+    return { ...item, highlightTerms: nextTerms, matchingPassages: nextPassages,
+      answerMatch: match.answerMatch, primaryAnswerMatch: match.primaryAnswerMatch };
   });
   if (preferAnswer) {
     const verified = [...results.filter(item => item.answerMatch), ...supplemental];

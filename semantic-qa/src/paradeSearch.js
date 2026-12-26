@@ -79,7 +79,7 @@ function foldText(value) {
   const s = String(value || '');
   const base = ASCII_ONLY_RE.test(s)
     ? s
-    : s.normalize('NFKD').replace(/[\u0300-\u036f]/gu, '').replace(/[\u200B-\u200F\u2060\uFEFF]/gu, '');
+    : s.normalize('NFKD').replace(/[\u0300-\u036f]/gu, '').replace(/[\u200B-\u200F\u2060\uFEFF]/gu, '').normalize('NFC');
   return base.replace(/['’`´]s\b/giu, '').toLowerCase();
 }
 
@@ -769,7 +769,11 @@ async function loadSupportData(pool) {
   const addSyn = (a, b) => {
     const ka = foldText(a).trim();
     const kb = foldText(b).trim();
-    if (!ka || !kb || ka === kb || kb.includes(' ')) return;
+    if (!ka || !kb || ka === kb || ka.includes(' ') || kb.includes(' ')) return;
+    if (exactDfMap.size > 0 && (exactDfMap.get(kb) || 0) < 2) return;
+    const skA = indicSkeleton(ka);
+    const skB = indicSkeleton(kb);
+    if (skA && skA.length >= 4 && skA === skB) return;
     if (!synonyms.has(ka)) synonyms.set(ka, []);
     const arr = synonyms.get(ka);
     if (!arr.includes(kb)) arr.push(kb);
@@ -861,11 +865,11 @@ function buildRecordFilterSql(params, { publishedOnly = true, languages = [], so
   }
   if (dateFrom && /^\d{4}-\d{2}-\d{2}$/.test(String(dateFrom))) {
     params.push(String(dateFrom));
-    filters.push(`left(coalesce(r.metadata->>'record_date', ''), 10) >= $${params.length}`);
+    filters.push(`left(nullif(r.metadata->>'record_date', ''), 10) >= $${params.length}`);
   }
   if (dateTo && /^\d{4}-\d{2}-\d{2}$/.test(String(dateTo))) {
     params.push(String(dateTo));
-    filters.push(`left(coalesce(r.metadata->>'record_date', ''), 10) <= $${params.length}`);
+    filters.push(`left(nullif(r.metadata->>'record_date', ''), 10) <= $${params.length}`);
   }
   return filters.length ? filters.join(' AND ') : 'TRUE';
 }
@@ -881,6 +885,7 @@ function fuseParadeChannels(channels, {
   foldedQuery = '',
   recordTitles = null,
   recordLengths = null,
+  referenceOnlyIds = null,
 } = {}) {
   const zT = zNormalize(channels.title, 'sc');
   const zB = zNormalize(channels.body, 'sc');
@@ -1000,11 +1005,12 @@ function fuseParadeChannels(channels, {
     // cannot outrank documents whose actual answer directly addresses the query.
     const pvRaw = pv?.raw || 0;
     const pvCal = pv && pvRaw > 0.48 ? (((pvRaw - 0.48) / 0.35) * 1.95) + (pv.z * 0.68) : 0;
-    const answerSupportFactor = (pv && pvRaw < 0.60) ? 0.68 : 1.0;
+    const isRefOnly = Boolean(referenceOnlyIds && referenceOnlyIds.has(id));
+    const answerSupportFactor = isRefOnly ? 1.0 : ((!pv || pvRaw < 0.60) ? 0.68 : 1.0);
     // Reference-only documents (books, miracles, events, songs) live in discovery_passages without
-    // passages rows; do not penalize them relative to Q&As/discourses when pv is absent.
-    const dvScale = pv ? 1.55 : 1.85;
-    const dvCal = dv && dv.raw > 0.48 ? ((((dv.raw - 0.48) / 0.35) * dvScale) + (dv.z * 0.50)) * (pv ? discVecMult : 1.0) * answerSupportFactor : 0;
+    // passages rows; give them fair discovery weight without boosting off-topic Q&As whose answers missed HNSW.
+    const dvScale = isRefOnly ? 1.85 : 1.55;
+    const dvCal = dv && dv.raw > 0.48 ? ((((dv.raw - 0.48) / 0.35) * dvScale) + (dv.z * 0.50)) * (isRefOnly ? 1.0 : discVecMult) * answerSupportFactor : 0;
     const semDisMax = Math.max(pvCal, dvCal) + (0.36 * Math.min(pvCal, dvCal));
 
     // In semantic mode, penalize weakly-grounded lexical hits (<0.55) when strong vectors exist and BM25 is not a razor-sharp rare-phrase outlier
@@ -1113,7 +1119,10 @@ function computeBestTitleMetrics(rawTitle, titleToks, qNormExact, termInfos, mat
 function selectBestPassagesForRecord(allPassages, titleText, termInfos, matcher, rawBigramSet, queryTotalIdf, preferredPassageIndex = null, { pinPreferred = false } = {}) {
   if (!allPassages || !allPassages.length) return { best: null, selected: [] };
   if (allPassages.length === 1 || !termInfos?.length) {
-    return { best: allPassages[0], selected: [allPassages[0]] };
+    const preferred = (preferredPassageIndex != null
+      ? allPassages.find((p) => p.passage_index === preferredPassageIndex)
+      : null) || allPassages[0];
+    return { best: preferred, selected: [preferred] };
   }
 
   // Determine which query terms are already matched in the record title vs body-only.
@@ -1169,6 +1178,7 @@ function selectBestPassagesForRecord(allPassages, titleText, termInfos, matcher,
     let bestGain = -1;
     for (let i = 0; i < pool.length; i += 1) {
       const item = pool[i];
+      if (!item.matchedIdx.size) continue;
       if (hasAnyBodyMatch && item.bodyIdf <= 0) continue;
       let newBodyIdf = 0;
       let newAnyIdf = 0;
@@ -1199,8 +1209,8 @@ function selectBestPassagesForRecord(allPassages, titleText, termInfos, matcher,
     return { best: fallback, selected: fallback ? [fallback] : [] };
   }
   const best = pinnedBest || selected[0];
-  selected.sort((a, b) => a.passage_index - b.passage_index);
-  return { best, selected };
+  const rest = selected.filter((p) => p !== best).sort((a, b) => a.passage_index - b.passage_index);
+  return { best, selected: [best, ...rest] };
 }
 
 function buildCrossFieldQuery({
@@ -2321,9 +2331,11 @@ async function searchParadeHybrid(pool, {
 
   const recordTitles = new Map();
   const recordLengths = new Map();
+  const referenceOnlyIds = new Set();
   for (const [id, rec] of recordMap) {
     recordTitles.set(id, rec.question || '');
     recordLengths.set(id, (rec.answer || '').length);
+    if (rec.metadata?.reference_only === true || rec.metadata?.reference_only === 'true') referenceOnlyIds.add(id);
   }
   const { fused, lexSharpness } = fuseParadeChannels(channels, {
     mode,
@@ -2332,6 +2344,7 @@ async function searchParadeHybrid(pool, {
     foldedQuery: foldText(question),
     recordTitles,
     recordLengths,
+    referenceOnlyIds,
   });
   const topFused = fused.slice(0, Math.max(limit, 50));
   if (!topFused.length) {

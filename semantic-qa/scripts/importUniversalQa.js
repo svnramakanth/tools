@@ -39,7 +39,7 @@ function htmlToPlainText(value) {
     .replace(/<li\b[^>]*>/gi, '\n• ')
     .replace(/<(?:td|th)\b[^>]*>/gi, '\t')
     .replace(/<(?:p|div|h[1-6]|tr|blockquote|section|article|header|footer|dt|dd|pre|table)\b[^>]*>/gi, '\n')
-    .replace(/<\/(?:p|div|li|h[1-6]|tr|td|th|blockquote|section|article|header|footer|dt|dd|pre|table)>/gi, '\n\n')
+    .replace(/<\/(?:p|div|li|h[1-6]|tr|blockquote|section|article|header|footer|dt|dd|pre|table)>/gi, '\n\n')
     .replace(/<[^>]+>/g, '');
 
   const cleaned = decodeHtmlEntities(withLayout)

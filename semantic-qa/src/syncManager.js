@@ -208,14 +208,17 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
           missIndices.push(i);
         }
       }
-      if (reusedNow) job.reusedEmbeddings += reusedNow;
-      if (!misses.length) return resolved;
+      if (!misses.length) {
+        if (reusedNow) job.reusedEmbeddings += reusedNow;
+        return resolved;
+      }
       const missingOptions = { ...options, texts: misses };
       const generated = config.availableEmbeddings
         ? (await embedFromCheckpoint(indexClient, {
           digest: config.embeddingModelDigest, dimension: config.embeddingDimension, options: missingOptions, embed,
         }))
         : { vectors: await embed(missingOptions), reused: 0 };
+      if (reusedNow) job.reusedEmbeddings += reusedNow;
       if (generated.reused) job.reusedEmbeddings += generated.reused;
       for (let j = 0; j < missIndices.length; j += 1) {
         resolved[missIndices[j]] = generated.vectors[j];

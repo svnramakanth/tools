@@ -367,7 +367,9 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
     strongMatch: supportedDistance, limit,
   }) : mergeWebsiteDocumentResults(lexical, lexicalDocuments, limit);
   const withIastEvidence = !directIastHits.length && iastHits.length
-    ? mergeIastEvidence(ranked, iastHits.filter(eligible), limit, sort === 'relevance' && transliteration.coversQuery) : ranked;
+    ? mergeIastEvidence(ranked, iastHits.filter(eligible), limit,
+      sort === 'relevance' && transliteration.coversQuery && (!response.paradeSearch || hasExplicitDiacritics))
+    : ranked;
   const rawSnippetWords = normalizeSpiritual(question).split(/\s+/u).filter(word => word.length > 2 || /^\d+$/.test(word) || word === 'om');
   const filteredSnippetWords = rawSnippetWords.filter(word => !SERVER_SNIPPET_STOPWORDS.has(word));
   const snippetTerms = [...new Set(filteredSnippetWords.length ? filteredSnippetWords : rawSnippetWords)];
@@ -411,11 +413,19 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
       return a.date.localeCompare(b.date) * (sort === 'newest' ? -1 : 1);
     });
   }
+  const isStrongParadeFallback = (item) => {
+    if (!item) return false;
+    if (mode === 'semantic' && item.ceLogit != null) {
+      const maxVec = Math.max(item.passageSimilarity || 0, item.discoverySimilarity || 0);
+      return item.ceLogit >= 2.15 || (item.ceLogit >= 0.50 && maxVec >= 0.63) || (item.ceLogit >= -0.05 && maxVec >= 0.75);
+    }
+    return (item.bm25DocScore || 0) > 6 || (item.bm25PassageScore || 0) > 6;
+  };
   const eligiblePrimaryAccepted = response.acceptedMatch && eligible(response.acceptedMatch)
     ? response.acceptedMatch
     : (Array.isArray(response.matches)
       ? (response.paradeSearch
-        ? (response.strongMatch ? response.matches.find(eligible) || null : null)
+        ? (response.strongMatch ? response.matches.find(item => eligible(item) && isStrongParadeFallback(item)) || null : null)
         : (mode === 'semantic' ? findAcceptedMatch(response.matches.filter(eligible), 0.49, question) : null))
       : null);
   const acceptedId = eligiblePrimaryAccepted?.sourceId || eligibleSemanticAccepted?.sourceId || null;
