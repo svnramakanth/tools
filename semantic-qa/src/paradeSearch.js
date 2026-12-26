@@ -243,7 +243,7 @@ function buildQueryMatcher(termInfos) {
 function analyzeTokensProximity(docToks, termInfos, matcher, bigramSet, totalIdf) {
   const nTerms = termInfos.length;
   const matchedBest = new Float32Array(nTerms);
-  if (!docToks.length || !nTerms) return { idfCov: 0, minSpan: 0, bigramCov: 0 };
+  if (!docToks.length || !nTerms) return { idfCov: 0, winIdfCov: 0, minSpan: 0, bigramCov: 0, matchedCount: 0, matchedBest };
   const { exactMap, stemMap, skelMap, synLookup, compoundMap, oovList } = matcher;
   const hits = [];
   const seenBg = new Set();
@@ -343,7 +343,7 @@ function analyzeTokensProximity(docToks, termInfos, matcher, bigramSet, totalIdf
     bestWinIdfCov = idfCov;
     bestWindowScore = idfCov * 0.45;
   }
-  return { idfCov, winIdfCov: bestWinIdfCov, minSpan: bestWindowScore, bigramCov, matchedCount };
+  return { idfCov, winIdfCov: bestWinIdfCov, minSpan: bestWindowScore, bigramCov, matchedCount, matchedBest };
 }
 
 function buildPhoneticBigrams(rawToks, exactDfMap, skelToWords, compoundMaxDf = 500, rareMaxDf = 60) {
@@ -1090,6 +1090,93 @@ function computeBestTitleMetrics(rawTitle, titleToks, qNormExact, termInfos, mat
  * Title + Body terms (e.g. "radhakrishna gita ojas limited sex") match in Stage-1 even
  * when terms span fields or use alternate Sanskrit/IAST spellings ("raadhaakrishna").
  */
+/**
+ * Select the most informative passage(s) for a record using distinct query-term IDF coverage
+ * with strong preference for body-only query terms (terms NOT already present in the record title).
+ * Prevents short title-echo colophons (e.g., "Shri RadhaKrishna Gita ... chapter is completed")
+ * from overriding substantive passages that actually contain the user's topic terms (e.g., "ojas", "limited", "sex").
+ */
+function selectBestPassagesForRecord(allPassages, titleText, termInfos, matcher, rawBigramSet, queryTotalIdf, preferredPassageIndex = null) {
+  if (!allPassages || !allPassages.length) return { best: null, selected: [] };
+  if (allPassages.length === 1 || !termInfos?.length) {
+    return { best: allPassages[0], selected: [allPassages[0]] };
+  }
+
+  // Determine which query terms are already matched in the record title vs body-only.
+  const titleSt = analyzeTokensProximity(tokenizeAll(titleText || ''), termInfos, matcher, rawBigramSet, queryTotalIdf);
+  const bodyOnlyTermIds = new Set();
+  for (let i = 0; i < termInfos.length; i += 1) {
+    if (!(titleSt.matchedBest?.[i] > 0)) bodyOnlyTermIds.add(i);
+  }
+
+  const scored = allPassages.map((p) => {
+    const st = analyzeTokensProximity(tokenizeAll(p.passage_text || ''), termInfos, matcher, rawBigramSet, queryTotalIdf);
+    const matchedIdx = new Set();
+    let bodyIdf = 0;
+    let totalIdf = 0;
+    for (let i = 0; i < termInfos.length; i += 1) {
+      if (st.matchedBest?.[i] > 0) {
+        matchedIdx.add(i);
+        const idf = termInfos[i]?.idf || 1;
+        totalIdf += idf;
+        if (bodyOnlyTermIds.has(i)) bodyIdf += idf;
+      }
+    }
+    const isPreferred = preferredPassageIndex != null && p.passage_index === preferredPassageIndex;
+    return {
+      passage: p,
+      matchedIdx,
+      bodyIdf,
+      totalIdf,
+      baseScore: (bodyIdf * 2.5) + st.idfCov + (0.45 * st.minSpan) + (isPreferred && (bodyIdf > 0 || !bodyOnlyTermIds.size) ? 0.12 : 0),
+    };
+  });
+
+  // Greedy set-cover: pick up to 3 passages that cover every distinct body-only query term first.
+  const selected = [];
+  const covered = new Set();
+  const pool = [...scored];
+  const hasAnyBodyMatch = bodyOnlyTermIds.size > 0 && pool.some((s) => s.bodyIdf > 0);
+
+  while (selected.length < 3 && pool.length > 0) {
+    let bestPos = -1;
+    let bestGain = -1;
+    for (let i = 0; i < pool.length; i += 1) {
+      const item = pool[i];
+      if (hasAnyBodyMatch && item.bodyIdf <= 0) continue;
+      let newBodyIdf = 0;
+      let newAnyIdf = 0;
+      for (const idx of item.matchedIdx) {
+        if (!covered.has(idx)) {
+          const idf = termInfos[idx]?.idf || 1;
+          newAnyIdf += idf;
+          if (bodyOnlyTermIds.has(idx)) newBodyIdf += idf;
+        }
+      }
+      if (selected.length > 0 && newBodyIdf <= 0 && newAnyIdf <= 0) continue;
+      const gain = (newBodyIdf * 6.0) + (newAnyIdf * 1.5) + item.baseScore;
+      if (gain > bestGain) {
+        bestGain = gain;
+        bestPos = i;
+      }
+    }
+    if (bestPos < 0) break;
+    const chosen = pool.splice(bestPos, 1)[0];
+    selected.push(chosen.passage);
+    for (const idx of chosen.matchedIdx) covered.add(idx);
+  }
+
+  if (!selected.length) {
+    const fallback = (preferredPassageIndex != null
+      ? allPassages.find((p) => p.passage_index === preferredPassageIndex)
+      : null) || allPassages[0];
+    return { best: fallback, selected: fallback ? [fallback] : [] };
+  }
+  const best = selected[0];
+  selected.sort((a, b) => a.passage_index - b.passage_index);
+  return { best, selected };
+}
+
 function buildCrossFieldQuery({
   contentText,
   rawText,
@@ -1592,20 +1679,15 @@ async function searchParadeDistanceV2(pool, support, {
   const matches = topRescored.map((item) => {
     const rec = recordMap.get(item.sourceId);
     const allPassages = passagesBySource.get(item.sourceId) || [];
-    let chosenPassage = (item.passageIndex != null
-      ? allPassages.find((p) => p.passage_index === item.passageIndex)
-      : null) || null;
-    if (!chosenPassage && allPassages.length > 1) {
-      let bestP = allPassages[0];
-      let bestScore = -1;
-      for (const p of allPassages) {
-        const st = analyzeTokensProximity(tokenizeAll(p.passage_text || ''), termInfos, matcher, rawBigramSet, queryTotalIdf);
-        const sc = st.idfCov + (0.5 * st.minSpan);
-        if (sc > bestScore) { bestScore = sc; bestP = p; }
-      }
-      chosenPassage = bestP;
-    }
-    chosenPassage = chosenPassage || allPassages[0] || null;
+    const { best: chosenPassage, selected: selectedPassages } = selectBestPassagesForRecord(
+      allPassages,
+      rec.question,
+      termInfos,
+      matcher,
+      rawBigramSet,
+      queryTotalIdf,
+      item.passageIndex,
+    );
 
     let matchedPassages = [];
     let passageOffset = null;
@@ -1632,11 +1714,20 @@ async function searchParadeDistanceV2(pool, support, {
       };
     }
 
+    const extractCleanSnippet = (text) => {
+      if (!text) return '';
+      const { snippetText } = snippetTerms.length && text.length > 260
+        ? extractMultiSentenceSnippet(text, snippetTerms, [], text)
+        : { snippetText: text.slice(0, 420) };
+      return snippetText && snippetText.length >= 24 ? snippetText : text.slice(0, 420);
+    };
     const baseText = chosenPassage?.passage_text || rec.answer;
-    const { snippetText } = snippetTerms.length && baseText.length > 260
-      ? extractMultiSentenceSnippet(baseText, snippetTerms, [], baseText)
-      : { snippetText: baseText.slice(0, 420) };
-    const cleanSnippet = snippetText && snippetText.length >= 24 ? snippetText : baseText.slice(0, 420);
+    const cleanSnippet = extractCleanSnippet(baseText);
+    const diverseSnippets = [...new Set(
+      (selectedPassages.length ? selectedPassages : (chosenPassage ? [chosenPassage] : []))
+        .map((p) => extractCleanSnippet(p.passage_text || ''))
+        .filter(Boolean),
+    )];
     const normalizedScore = Number(Math.max(0.01, Math.min(1, item.fusedScore / topScore)).toFixed(4));
 
     return {
@@ -1660,7 +1751,7 @@ async function searchParadeDistanceV2(pool, support, {
       bm25PassageScore: Number((item.bm25PassScore || 0).toFixed(3)),
       matchedPassages,
       passageOffset,
-      matchingPassages: cleanSnippet ? [cleanSnippet] : [],
+      matchingPassages: diverseSnippets.length ? diverseSnippets : (cleanSnippet ? [cleanSnippet] : []),
       highlightTerms: snippetTerms.slice(0, 12),
       bestPassage: matchedPassages[0] || null,
     };
@@ -2168,15 +2259,37 @@ async function searchParadeHybrid(pool, {
   // Build standard passage rows compatible with core.js abstention gate (0/91 controls!)
   // AND build rich ParadeDB-ordered matches!
   const snippetTerms = [...new Set(normalizeSpiritual(question).split(/\s+/u).filter((w) => w.length > 2))];
+  const hybridRawToks = tokenizeAll(question);
+  const hybridBigrams = new Set(buildSmartShingles(hybridRawToks).bigrams);
+  const hybridTermInfos = qToks.map((t) => {
+    const stem = lightStem(t);
+    const skel = indicSkeleton(t);
+    const variants = [];
+    if (skel.length >= 4 && skelToWords.has(skel)) {
+      for (const c of skelToWords.get(skel).slice(0, 6)) {
+        if (c.w && c.w !== t) variants.push(c.w);
+      }
+    }
+    const idf = support.getIdf ? support.getIdf(t) : 1;
+    return { tok: t, stem, skel, idf, variants, syns: [], isOov: false };
+  });
+  const hybridMatcher = buildQueryMatcher(hybridTermInfos);
+  const hybridTotalIdf = hybridTermInfos.reduce((sum, ti) => sum + ti.idf, 0) || 1;
   const coreVerificationRows = [];
   const topFusedScore = Math.max(topFused[0].fusedScore, 1e-6);
 
   const matches = topFused.slice(0, limit).map((item, idx) => {
     const rec = recordMap.get(item.sourceId);
     const allPassages = passagesBySource.get(item.sourceId) || [];
-    const chosenPassage = (item.passageIndex != null
-      ? allPassages.find((p) => p.passage_index === item.passageIndex)
-      : null) || allPassages[0] || null;
+    const { best: chosenPassage, selected: selectedPassages } = selectBestPassagesForRecord(
+      allPassages,
+      rec.question,
+      hybridTermInfos,
+      hybridMatcher,
+      hybridBigrams,
+      hybridTotalIdf,
+      item.passageIndex,
+    );
 
     // Guarantee verbatim provenance: display_text.slice(start, end) === text
     let matchedPassages = [];
@@ -2204,12 +2317,21 @@ async function searchParadeHybrid(pool, {
       };
     }
 
-    // Extract focused multi-sentence excerpt for UI highlights (always grounded in verbatim answer!)
+    // Extract focused multi-sentence excerpt(s) for UI highlights (always grounded in verbatim answer!)
+    const extractCleanSnippet = (text) => {
+      if (!text) return '';
+      const { snippetText } = snippetTerms.length && text.length > 260
+        ? extractMultiSentenceSnippet(text, snippetTerms, [], text)
+        : { snippetText: text.slice(0, 420) };
+      return snippetText && snippetText.length >= 24 ? snippetText : text.slice(0, 420);
+    };
     const baseText = chosenPassage?.passage_text || rec.answer;
-    const { snippetText } = snippetTerms.length && baseText.length > 260
-      ? extractMultiSentenceSnippet(baseText, snippetTerms, [], baseText)
-      : { snippetText: baseText.slice(0, 420) };
-    const cleanSnippet = snippetText && snippetText.length >= 24 ? snippetText : baseText.slice(0, 420);
+    const cleanSnippet = extractCleanSnippet(baseText);
+    const diverseSnippets = [...new Set(
+      (selectedPassages.length ? selectedPassages : (chosenPassage ? [chosenPassage] : []))
+        .map((p) => extractCleanSnippet(p.passage_text || ''))
+        .filter(Boolean),
+    )];
 
     // Prepare row for core.js abstention check (keeps proven 0/91 out-of-corpus rejection!)
     if (chosenPassage && idx < 25) {
@@ -2269,7 +2391,7 @@ async function searchParadeHybrid(pool, {
       bm25PassageScore: Number((item.bm25PassScore || 0).toFixed(3)),
       matchedPassages,
       passageOffset,
-      matchingPassages: cleanSnippet ? [cleanSnippet] : [],
+      matchingPassages: diverseSnippets.length ? diverseSnippets : (cleanSnippet ? [cleanSnippet] : []),
       highlightTerms: snippetTerms.slice(0, 12),
       bestPassage: matchedPassages[0] || null,
     };
