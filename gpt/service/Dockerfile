@@ -1,7 +1,7 @@
 FROM node:22-bookworm-slim
 WORKDIR /app/gpt
-COPY gpt/package.json gpt/package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+COPY gpt/package.json ./
+RUN npm install --omit=dev --no-audit --no-fund && npm cache clean --force
 COPY gpt/requireToolDep.js ./
 COPY gpt/src ./src
 COPY gpt/service ./service
