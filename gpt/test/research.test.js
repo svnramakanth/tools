@@ -717,7 +717,7 @@ test('ResearchEngine streams grounded conversational turns against answer-unit-v
       },
       emit: (type, payload) => events.push({ type, payload }),
     });
-    assert.equal(out.answer, 'God enters a human body [1].');
+    assert.equal(out.answer, 'As per Shri Datta Swami, God enters a human body [1].');
     assert.equal(out.sources[0].sourceId, 'discourse:10');
     assert.equal(out.sources[0].cited, true);
     assert.ok(events.some((e) => e.type === 'delta'));
@@ -865,7 +865,7 @@ test('ResearchEngine streams grounded conversational answers via Gemini Cloud wh
       },
       emit: (type, payload) => events.push({ type, payload }),
     });
-    assert.equal(out.answer, 'God incarnates in human form [1].');
+    assert.equal(out.answer, 'As per Shri Datta Swami, God incarnates in human form [1].');
     assert.equal(out.stats.provider, 'gemini');
     assert.equal(out.stats.modelTag, 'gemini-2.5-flash');
     assert.ok(hitUrls.some((u) => u.endsWith('/api/embed')));

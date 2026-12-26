@@ -62,6 +62,9 @@ class ConfigurablePool {
       if (this.pool && next === this.fingerprint) return this.pool;
       const previous = this.pool;
       const created = new Pool(poolConfig(connection, this.options));
+      created.on('error', (err) => {
+        console.warn('[pg-pool] idle client error:', err?.code || err?.message || 'connection reset');
+      });
       this.pool = created;
       this.fingerprint = next;
       if (previous) await previous.end().catch(() => undefined);

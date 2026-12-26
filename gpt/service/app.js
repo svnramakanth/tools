@@ -80,7 +80,7 @@ function createAskServiceApp({
   indexConnection,
   geminiApiKey,
   cloudModel = DEFAULT_SETTINGS.cloudModel,
-  contextTokens = 16384,
+  contextTokens = 32768,
   minSimilarity = null,
   embedder = null,
   embedServiceUrl = '',
@@ -233,7 +233,7 @@ function createAskServiceApp({
 
     const turnSettings = {
       ...baseSettings,
-      responseTemperature: mode === 'exact' ? 0.1 : 0.5,
+      responseTemperature: mode === 'exact' ? 0.1 : 0.15,
     };
 
     try {

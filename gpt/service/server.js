@@ -14,7 +14,7 @@ function start() {
     embedServiceUrl: requiredEnv('USP_SEARCH_URL'),
     embedServiceToken: requiredEnv('USP_SEARCH_TOKEN'),
     cloudModel: String(process.env.USP_ASK_CLOUD_MODEL || 'gemini-3-flash-preview').trim(),
-    contextTokens: Number(process.env.USP_ASK_CONTEXT_TOKENS || 16384),
+    contextTokens: Number(process.env.USP_ASK_CONTEXT_TOKENS || 32768),
     minSimilarity: process.env.USP_ASK_MIN_SIMILARITY != null && process.env.USP_ASK_MIN_SIMILARITY !== ''
       ? Number(process.env.USP_ASK_MIN_SIMILARITY)
       : null,

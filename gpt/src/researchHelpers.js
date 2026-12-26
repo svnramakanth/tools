@@ -276,7 +276,7 @@ function evidenceBudgetForContext(value) {
     followupReviewed: 24,
     accepted: 56, selections: 24, verificationCandidates: 32,
     channelLimit: 120, resultLimit: 260, fuseLimit: 320, completeAnswerBatches: 4,
-    conversationalSources: 10, historyCharBudget: 16000, maxExcerptChars: 3200,
+    conversationalSources: 14, historyCharBudget: 16000, maxExcerptChars: 3600,
   };
   if (context >= 16384) return {
     candidates: 240, reviewed: 128, reviewBatchSize: 64, questionExpansions: 56,

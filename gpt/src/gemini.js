@@ -196,12 +196,16 @@ function toGeminiPayload({ model, messages = [], schema = null, think = false, o
       : { thinking_budget: 0, include_thoughts: false };
   } else if (/^(?:gemini-3-flash-preview|gemini-3\.5-flash-lite)$/iu.test(cleanModel)) {
     generationConfig.thinking_config = think
-      ? { include_thoughts: false }
+      ? { thinking_level: 'MEDIUM', include_thoughts: false }
       : { thinking_level: 'MINIMAL', include_thoughts: false };
   } else if (/^(?:gemini-3\.[6-9]-flash|gemini-3\.5-flash)$/iu.test(cleanModel)) {
     generationConfig.thinking_config = think
-      ? { include_thoughts: false }
+      ? { thinking_level: 'MEDIUM', include_thoughts: false }
       : { thinking_level: 'LOW', include_thoughts: false };
+  } else if (/^gemini-3\.1-flash-lite/iu.test(cleanModel)) {
+    generationConfig.thinking_config = think
+      ? { thinking_level: 'MEDIUM', include_thoughts: false }
+      : { include_thoughts: false };
   } else if (/^gemini-(?:2\.5|3|4|flash-latest|flash-lite-latest|pro-latest)/iu.test(cleanModel)) {
     generationConfig.thinking_config = { include_thoughts: false };
   }
@@ -281,10 +285,14 @@ const FLASH_FALLBACK_ORDER = [
   'gemini-3-flash-preview',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
+  'gemini-3.1-flash-lite-preview',
   'gemini-flash-lite-latest',
   'gemini-3.8-flash',
 ];
+const PLANNER_FLASH_LITE_MODEL = 'gemini-3.1-flash-lite';
 const MODEL_OVERLOAD_COOLDOWN_MS = 2 * 60 * 1000;
+const MODEL_QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
+const MODEL_MISSING_COOLDOWN_MS = 60 * 60 * 1000;
 const modelCooldownUntil = new Map();
 
 function markModelOverloaded(model, ttlMs = MODEL_OVERLOAD_COOLDOWN_MS) {
@@ -310,7 +318,7 @@ function clearModelCooldowns() {
 function flashCandidatesFor(model) {
   const clean = String(model || '').trim();
   const isFlashFamily = FLASH_FALLBACK_ORDER.includes(clean)
-    || /^gemini-(?:3(?:\.\d+)?-)?flash(?:-lite)?(?:-latest|-preview)?$/iu.test(clean);
+    || /^gemini-(?:(?:2\.5|3(?:\.\d+)?)-)?flash(?:-lite)?(?:-latest|-preview)?$/iu.test(clean);
   if (!isFlashFamily) return [clean];
   const ordered = [clean, ...FLASH_FALLBACK_ORDER.filter((item) => item !== clean)];
   const healthy = ordered.filter((item) => !isModelCoolingDown(item));
@@ -325,7 +333,7 @@ async function runWithFlashFallback({ model, onFallback, maxRetries = 2 }, fn) {
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
     if (i === 0 && candidate !== requested) {
-      onFallback?.({ from: requested, to: candidate, reason: 'recent high demand (503) cooldown' });
+      onFallback?.({ from: requested, to: candidate, reason: 'recent cooldown' });
     } else if (i > 0) {
       const reason = lastError?.statusCode === 429
         ? 'quota/rate limit (429)'
@@ -338,18 +346,22 @@ async function runWithFlashFallback({ model, onFallback, maxRetries = 2 }, fn) {
     }
     try {
       const isLastCandidate = i === candidates.length - 1;
-      return await fn(candidate, i === 0 ? maxRetries : 1, isLastCandidate);
+      // When multiple Free-Tier fallback models remain, fail over quickly on 429/503 instead of sleeping through retries.
+      const candidateRetries = isLastCandidate ? maxRetries : 0;
+      return await fn(candidate, candidateRetries, isLastCandidate);
     } catch (error) {
       lastError = error;
+      const isQuota = error?.statusCode === 429;
+      const isMissing = error?.statusCode === 404;
       const isOverloadOrTimeout = error?.statusCode === 503
         || error?.statusCode === 504
         || (error?.statusCode !== 401 && error?.statusCode !== 403 && /\(503\)|high demand|overloaded|timed out/iu.test(String(error?.message || '')));
-      if (isOverloadOrTimeout && candidates.length > 1) {
-        markModelOverloaded(candidate);
+      if (candidates.length > 1) {
+        if (isQuota) markModelOverloaded(candidate, MODEL_QUOTA_COOLDOWN_MS);
+        else if (isMissing) markModelOverloaded(candidate, MODEL_MISSING_COOLDOWN_MS);
+        else if (isOverloadOrTimeout) markModelOverloaded(candidate, MODEL_OVERLOAD_COOLDOWN_MS);
       }
-      const retryableFailover = isOverloadOrTimeout
-        || error?.statusCode === 429
-        || error?.statusCode === 404;
+      const retryableFailover = isOverloadOrTimeout || isQuota || isMissing;
       if (retryableFailover && i < candidates.length - 1) continue;
       throw error;
     }
@@ -470,7 +482,7 @@ async function chatStream({ apiKey, model, messages, think = false, options = {}
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
           body: JSON.stringify(body),
         },
-        { signal, timeoutMs: isLastCandidate ? timeoutMs : Math.min(timeoutMs, 25000), model: activeModel, maxRetries: retries, retry503: isLastCandidate },
+        { signal, timeoutMs: isLastCandidate ? timeoutMs : Math.min(timeoutMs, think ? 45000 : 25000), model: activeModel, maxRetries: retries, retry503: isLastCandidate },
       );
     } catch (error) {
       if (error?.statusCode === 429) onUsage?.({ model: activeModel, kind: usageKind, statusCode: 429, promptTokens: 0, outputTokens: 0, estimatedCostUsd: 0 });
@@ -607,6 +619,7 @@ module.exports = {
   GEMINI_API_BASE,
   CLOUD_MODEL_PRICING,
   FLASH_FALLBACK_ORDER,
+  PLANNER_FLASH_LITE_MODEL,
   clearModelCooldowns,
   pacificQuotaWindow,
   estimateCostUsd,

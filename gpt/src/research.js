@@ -73,6 +73,48 @@ function conversationText(context) {
   return (context.messages || []).map((message) => `${message.role.toUpperCase()}: ${compact(message.content, 1800)}`).join('\n\n');
 }
 
+const WORLDLY_MANTRA_GUIDANCE =
+  'Swami says that one can chant “Shri Aanjaneya Shri Subrahmanya” mahaa mantra as many times as possible to solve our worldly problems so that we can put efforts in spiritual life with peace of mind.';
+
+function involvesWorldlyProblemOrAspiration(question, memory = {}) {
+  const text = `${String(question || '')} ${String(memory?.userSituation || '')}`.normalize('NFKC');
+  if (!text.trim()) return false;
+  const hasWorldlyProblem = /\b(worldly\s+problem\w*|bad\s+time\w*|tough\s+time\w*|hard\s+time\w*|difficult\s+time\w*|struggl\w*|suffer\w*|hardship\w*|trouble\w*|crisis|crises|problem\w*\s+in\s+(?:my\s+)?life|life\s+problem\w*|no\s+good\s+happened|nothing\s+good|bad\s+luck|misfortune\w*|obstacle\w*|financial|money|debt\w*|job\s+loss|unemploy\w*|career|promotion|business\s+loss|health\s+issue\w*|illness|disease|sick\w*|pain|anxiety|anxious|depress\w*|stress\w*|heartbreak|divorce|marriage\s+problem\w*|family\s+(?:problem|issue|fight|conflict)|court\s+case|legal\s+problem|unfair\s+boss|planet\w*\s+(?:effect|dosha|problem)|dosha|parihar\w*|remed(?:y|ies)|cancel\s+(?:my\s+)?punishment\w*|remove\s+(?:my\s+)?(?:bad|sin|karma|problem))\b/iu.test(text);
+  const hasWorldlyAspiration = /\b(aspir\w*\s+(?:for|something|from\s+god|worldly|material|fruit|benefit|favor|favour|boon|wish|desire)|get\s+good\s+(?:items|things|results|luck|fortune)|grant\s+(?:my\s+)?(?:wish|desire|boon|favor|favour)|fulfill\s+(?:my\s+)?desire\w*|worldly\s+(?:desire|benefit|gain|favor|favour|success|fruit)|material\s+(?:desire|benefit|gain|wealth|success|item|favor|favour)|pray(?:ing)?\s+for\s+(?:money|wealth|job|health|success|marriage|child|boon|favor|favour)|break(?:ing|en)?\s+\d*\s*coconut\w*|brib\w*\s+god|ask(?:ing)?\s+god\s+for\s+(?:help|money|job|health|success|favor|favour|boon|good))\b/iu.test(text);
+  return hasWorldlyProblem || hasWorldlyAspiration;
+}
+
+function ensureSwamiAnswerConventions(answer, { includeMantra = false } = {}) {
+  let text = String(answer || '').trim();
+  if (!text || looksLikeAbstentionText(text)) return text;
+
+  // 1. Replace any residual clinical corpus jargon with personal Swami attribution.
+  text = text
+    .replace(/\b(?:in|from)\s+(?:the\s+|this\s+)?(?:local\s+)?(?:corpus|database|library|provided\s+passages|retrieved\s+passages)\b/giu, 'in Shri Datta Swami\'s words')
+    .replace(/\b(?:the\s+|these\s+)?(?:provided\s+|retrieved\s+)?passages\s+(?:state|say|explain|mention|indicate|show)\b/giu, 'Shri Datta Swami explains')
+    .replace(/\b(?:this|the)\s+(?:local\s+)?corpus\s+(?:states|says|explains|mentions|teaches)\b/giu, 'Shri Datta Swami says');
+
+  // 2. Guarantee opening caveat "As per Shri Datta Swami" at the start of every answer.
+  if (!/^(?:\*{0,2})as\s+per\s+(?:h\.?\s*h\.?\s*)?(?:shri\s+|sri\s+)?datta\s+swami\b/iu.test(text)) {
+    const startsWithHeadingOrList = /^(?:#{1,6}\s|[-*•]\s|\d+\.\s|>)/u.test(text);
+    if (startsWithHeadingOrList) {
+      text = `As per Shri Datta Swami:\n\n${text}`;
+    } else {
+      const loweredFirst = /^[A-Z][a-z]/.test(text) && !/^(?:God|Lord|Swami|Shri|Sri|Datta|Veda|Gita|Krishna|Rama|Shiva|Hanuman|Ravana|Pandavas|Karma|Bhakti|Jnana|Pravritti|Nivritti|I\b)/u.test(text)
+        ? `${text[0].toLowerCase()}${text.slice(1)}`
+        : text;
+      text = `As per Shri Datta Swami, ${loweredFirst}`;
+    }
+  }
+
+  // 3. Guarantee the worldly problems / aspiration mahaa mantra guidance when relevant.
+  if (includeMantra && !/aanjaneya|anjaney\w*|subrahmanya/iu.test(text)) {
+    text = `${text}\n\n${WORLDLY_MANTRA_GUIDANCE}`;
+  }
+
+  return text;
+}
+
 function isSimpleGreeting(question) {
   const text = String(question || '').normalize('NFKC').trim().toLocaleLowerCase();
   return /^(?:hi|hello|hey|namaste|namaskaram|good (?:morning|afternoon|evening|night)|ok|okay|got it|thanks|thank you|thanks a lot|thank you so much|bye|goodbye)[!.,?\s]*$/iu.test(text);
@@ -494,6 +536,98 @@ class ResearchEngine {
     });
   }
 
+  async extractRelevantSourceNotes({ question, evidence, settings, signal }) {
+    const list = Array.isArray(evidence) ? evidence : [];
+    if (list.length < 3 || settings?.provider !== 'gemini') return null;
+    const notesSchema = {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        sources: {
+          type: 'array',
+          maxItems: 14,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              source_number: { type: 'integer', minimum: 1, maximum: 14 },
+              topic_angle: { type: 'string', maxLength: 80 },
+              points: {
+                type: 'array',
+                minItems: 1,
+                maxItems: 2,
+                items: { type: 'string', maxLength: 280 },
+              },
+            },
+            required: ['source_number', 'topic_angle', 'points'],
+          },
+        },
+      },
+      required: ['sources'],
+    };
+    const evidenceBlock = list.map((item, idx) =>
+      `[${idx + 1}] ${compact(item.title || item.sourceId, 160)}\n${compact(String(item.excerpt || '').trim(), 2200)}`
+    ).join('\n\n');
+    const extractorSettings = { ...settings, cloudModel: gemini.PLANNER_FLASH_LITE_MODEL };
+    try {
+      const res = await chatProvider(extractorSettings).chatJson({
+        baseUrl: settings.ollamaBaseUrl,
+        model: activeChatModelTag(extractorSettings),
+        schema: notesSchema,
+        think: false,
+        usageKind: 'extract',
+        hardwarePreference: settings.hardwarePreference,
+        timeoutMs: 18000,
+        signal,
+        messages: [
+          {
+            role: 'system',
+            content: [
+              'You are a strict, high-precision research analyst reading ALL numbered answers of Shri Datta Swami below.',
+              'Inspect EVERY SINGLE numbered source from [1] to the last one (do NOT stop after the first few!).',
+              'STRICT RELEVANCE GATE: Include a source ONLY if it directly answers the seeker\'s ACTUAL subject, practice, or sub-question, OR states a direct governing spiritual principle/proof that resolves their exact question.',
+              'REJECT tangential keyword-overlap sources! Never include a source merely because it shares generic words like "result", "procedure", "God", or "worship" if its actual topic is something the seeker did NOT ask about (for example, do not include mantra pronunciation/sound-wave errors, astrology, after-death rites, or unrelated debates unless the seeker actually asked about them).',
+              'For each genuinely relevant source, set topic_angle (short label of its distinct angle) and extract 1–2 concise points preserving Shri Datta Swami\'s EXACT key phrases/quotes ("...") and concrete analogies with minimal paraphrasing.',
+              'Prioritize Swami\'s strongest, most unique philosophical proofs and concrete illustrations directly relevant to the question. Never invent anything not in the text. Return JSON only.',
+            ].join(' '),
+          },
+          {
+            role: 'user',
+            content: `Seeker's Question:\n${question}\n\nNumbered Answers of Shri Datta Swami:\n\n${evidenceBlock}`,
+          },
+        ],
+        options: {
+          num_ctx: Math.min(32768, Number(settings.contextTokens) || 32768),
+          num_predict: 1400,
+          temperature: 0.1,
+          ...(settings.benchmarkSeed != null ? { seed: settings.benchmarkSeed } : {}),
+        },
+      });
+      const rawSources = Array.isArray(res?.value?.sources) ? res.value.sources : [];
+      const seen = new Set();
+      const cleaned = [];
+      for (const entry of rawSources) {
+        const num = Number(entry?.source_number);
+        if (!Number.isInteger(num) || num < 1 || num > list.length || seen.has(num)) continue;
+        const points = (Array.isArray(entry?.points) ? entry.points : [])
+          .map((p) => String(p || '').trim())
+          .filter(Boolean)
+          .slice(0, 2);
+        if (!points.length) continue;
+        seen.add(num);
+        cleaned.push({
+          source_number: num,
+          topic_angle: String(entry?.topic_angle || '').trim().slice(0, 80),
+          points,
+        });
+      }
+      return cleaned.length ? { notes: cleaned, metrics: res.metrics } : null;
+    } catch (error) {
+      if (error?.name === 'AbortError' || signal?.aborted) throw error;
+      return null;
+    }
+  }
+
   async repairUncitedAnswer({ question, draftAnswer, evidence, settings, signal }) {
     const evidenceBlock = (evidence || []).map((item, idx) =>
       `[${idx + 1}] ${compact(item.title || item.sourceId, 180)}\n${compact(String(item.excerpt || '').trim(), 1600)}`
@@ -761,7 +895,7 @@ class ResearchEngine {
         needs_retrieval: { type: 'boolean' },
         standalone_question: { type: 'string' },
         chat_title: { type: 'string', maxLength: 64 },
-        probes: { type: 'array', minItems: 1, maxItems: 3, items: { type: 'string' } },
+        probes: { type: 'array', minItems: 1, maxItems: 4, items: { type: 'string' } },
         response_depth: { type: 'string', enum: ['brief', 'balanced', 'detailed'] },
         user_situation: { type: 'string', maxLength: 260 },
         preferences: { type: 'array', maxItems: 6, items: { type: 'string', maxLength: 60 } },
@@ -770,12 +904,17 @@ class ResearchEngine {
     };
     const recentText = history.map((m) => `${m.role.toUpperCase()}: ${compact(m.content, 700)}`).join('\n');
     const priorMemoryText = formatMemoryContext(prevMemory);
+    // Preserve primary synthesis model Free-Tier RPD by running lightweight JSON planning on Flash-Lite.
+    const plannerSettings = settings?.provider === 'gemini'
+      ? { ...settings, cloudModel: gemini.PLANNER_FLASH_LITE_MODEL }
+      : settings;
     try {
-      const res = await chatProvider(settings).chatJson({
+      const res = await chatProvider(plannerSettings).chatJson({
         baseUrl: settings.ollamaBaseUrl,
-        model: activeChatModelTag(settings),
+        model: activeChatModelTag(plannerSettings),
         schema: rewriteSchema,
         think: false,
+        usageKind: 'plan',
         hardwarePreference: settings.hardwarePreference,
         timeoutMs: settings.provider === 'gemini' ? 18000 : 35000,
         signal,
@@ -789,7 +928,7 @@ class ResearchEngine {
               '- "meta_chat": simplifying, summarizing, translating, reformatting, making a short daily checklist/reminder, or clarifying what was ALREADY discussed in chat history without needing new corpus teachings (needs_retrieval=false).',
               '- "corpus_guidance" or "followup_guidance": the user describes a real-life situation/dilemma/emotional struggle seeking spiritual guidance, pushes back on a point, or asks about spiritual philosophy, ethics, devotion, karma, relationships, work, peace, or scripture (needs_retrieval=true).',
               '- "out_of_scope": clearly non-spiritual trivia, coding, weather, recipes, or sports scores with NO spiritual or moral guidance angle (needs_retrieval=false).',
-              'CRITICAL FOR NATURAL LIFE SITUATIONS: Users speak in everyday language (e.g. unfair boss, family fight, anxiety about money, guilt, heartbreak, stress). Translate their situation into 2–3 concise, corpus-native spiritual search queries in probes that target the underlying spiritual principles, virtues, emotions, and doctrines Shri Datta Swami teaches (e.g. karma, Nishkama Karma / detachment from fruit, controlling anger/jealousy, patience, forgiveness, Pravritti / worldly duty, devotion without aspiration, surrender to God, peace of mind).',
+              'CRITICAL FOR NATURAL LIFE SITUATIONS & MULTI-PART QUESTIONS: Users often speak in everyday language or ask 2–3 distinct questions in one message (e.g. a concrete ritual/practice AND a deeper philosophical doubt). Generate 2–3 concise, corpus-native search queries in probes so EVERY distinct question/facet gets its own dedicated probe. IMPORTANT: Preserve the user\'s concrete objects, practices, or situations (e.g. coconut, astrology, food, marriage, debt, temple) in at least one probe alongside abstract doctrinal probes (e.g. karma, Nishkama Karma, proof of existence of God, reformation vs punishment) so Swami\'s specific analyses and analogies on those exact items are retrieved. NEVER append "Datta Swami", "Shri Datta Swami", or "Swami" to probes.',
               'Set response_depth: "brief" for short clarifications/summaries/quick questions, "balanced" for natural life guidance and dialogue, "detailed" for deep philosophical comparisons or explicit requests for thorough coverage.',
               'Update user_situation (1 concise sentence summarizing the user\'s ongoing real-life context, preserving prior context if still relevant, or empty string if none) and preferences (explicit style/language preferences like "brief answers", "simple English", "Telugu"). Set chat_title to a clean 3–6 word topic title.',
               'Return JSON only.',
@@ -809,14 +948,24 @@ class ResearchEngine {
       });
       const val = res.value || {};
       const standalone = String(val.standalone_question || question).trim() || question;
+      const isBiographical = /\b(?:biography|life of|birth|childhood|parents?|father|mother|who is (?:shri )?datta swami|incarnation of datta|about (?:shri )?datta swami)\b/iu.test(trimmed);
+      const cleanProbe = (text) => {
+        const raw = String(text || '').trim();
+        if (!raw || isBiographical) return raw;
+        const stripped = raw
+          .replace(/\b(?:h\.?\s*h\.?\s*)?(?:shri\s+|sri\s+)?(?:datta\s+)?swami(?:'s|ji)?\b/giu, ' ')
+          .replace(/\s+/gu, ' ')
+          .trim();
+        return stripped.length >= 6 ? stripped : raw;
+      };
       const modelProbes = (Array.isArray(val.probes) ? val.probes : [])
-        .map((p) => String(p || '').trim())
+        .map(cleanProbe)
         .filter(Boolean);
-      const probesList = [...new Set(
-        hasPersonalLifeSituation && modelProbes.length
-          ? [...modelProbes, standalone]
-          : [standalone, ...modelProbes],
-      )].slice(0, 3);
+      // ALWAYS keep the user's concrete standalone question as Probe #0 so specific nouns/practices are never abstracted away.
+      const probesList = [...new Set([
+        cleanProbe(standalone),
+        ...modelProbes,
+      ])].filter(Boolean).slice(0, 4);
       const modelSkippedRetrieval = val.needs_retrieval === false;
       const rawKind = ['social', 'meta_chat', 'corpus_guidance', 'followup_guidance', 'out_of_scope'].includes(val.turn_kind)
         ? val.turn_kind
@@ -846,7 +995,7 @@ class ResearchEngine {
         },
         objective: {
           ...baseObj,
-          probes: probesList.map((text, idx) => ({ text, purpose: idx === 0 ? 'primary' : 'relationship' })),
+          probes: probesList.map((text) => ({ text, purpose: 'primary' })),
         },
         metrics: res.metrics,
       };
@@ -1012,7 +1161,7 @@ class ResearchEngine {
         // Also run in Exact quotes mode whenever stored title vectors are available (zero runtime embedding CPU).
         const allowRerank = Number(settings.responseTemperature) !== 0.1 || typeof this.corpus.getTitleEmbeddings === 'function';
         if (allowRerank && relevantCandidates.length > 3 && initial.queryEmbeddings?.length) {
-          const rerankWindow = Math.min(20, relevantCandidates.length);
+          const rerankWindow = Math.min(24, relevantCandidates.length);
           const head = relevantCandidates.slice(0, rerankWindow);
           const titledCount = head.filter((item) => String(item.title || '').trim().length >= 8).length;
           if (titledCount >= Math.ceil(head.length / 2)) {
@@ -1031,9 +1180,14 @@ class ResearchEngine {
 
         if (Number(settings.responseTemperature) !== 0.1 && relevantCandidates.length) {
           emit('status', { stage: 'reading', message: 'Reading full teachings for accurate context' });
+          const balancedCandidates = balanceCandidatesAcrossProbes(
+            relevantCandidates,
+            objective.probes.length,
+            budget.conversationalSources,
+          );
           expandedEvidence = typeof this.corpus.expandDistinctSources === 'function'
-            ? await this.corpus.expandDistinctSources(relevantCandidates, budget.conversationalSources, budget.maxExcerptChars)
-            : await this.expandSelected(relevantCandidates.slice(0, budget.conversationalSources), [], budget.conversationalSources);
+            ? await this.corpus.expandDistinctSources(balancedCandidates, budget.conversationalSources, budget.maxExcerptChars)
+            : await this.expandSelected(balancedCandidates.slice(0, budget.conversationalSources), [], budget.conversationalSources);
         }
       }
 
@@ -1166,7 +1320,16 @@ class ResearchEngine {
           embedding: embeddingMetrics,
           degradedRetrievalProbes: degradedProbes,
         };
-        const memory = updatedMemory;
+        if (!abstained && rewritten.needsRetrieval && rendered.answer) {
+        const finalizedText = ensureSwamiAnswerConventions(rendered.answer, { includeMantra: includeWorldlyMantra });
+        if (finalizedText !== rendered.answer) {
+          rendered = { ...rendered, answer: finalizedText };
+          emit('reset', { message: 'Finalizing response' });
+          emit('delta', { delta: rendered.answer, content: rendered.answer });
+        }
+      }
+
+      const memory = updatedMemory;
         await this.onCheckpoint(turnId, { stats, objective, probes: objective.probes });
         return {
           answer: ABSTENTION,
@@ -1211,52 +1374,72 @@ class ResearchEngine {
         });
       }
 
+      const synthesisTemp = Number.isFinite(Number(settings.responseTemperature)) && Number(settings.responseTemperature) > 0
+        ? Number(settings.responseTemperature)
+        : 0.15;
+      const isFaithfulMode = synthesisTemp <= 0.35;
+      const enableDeepThinking = settings?.provider === 'gemini';
+      const includeWorldlyMantra = rewritten.needsRetrieval && involvesWorldlyProblemOrAspiration(question, updatedMemory);
+
+      let extractedNotes = null;
+      let extractionStageMetrics = null;
+      if (enableDeepThinking && rewritten.needsRetrieval && mergedEvidence.length >= 3) {
+        emit('status', { stage: 'extracting', message: 'Analyzing all relevant answers of Shri Datta Swami' });
+        const extracted = await this.extractRelevantSourceNotes({
+          question,
+          evidence: mergedEvidence,
+          settings: effectiveSettings,
+          signal,
+        });
+        if (extracted?.notes?.length) {
+          extractedNotes = extracted.notes;
+          extractionStageMetrics = extracted.metrics || null;
+        }
+      }
+
       const promptMessages = buildConversationalMessages({
         question,
         context: { ...context, memory: updatedMemory },
         evidence: mergedEvidence,
+        extractedNotes,
         historyCharBudget: budget.historyCharBudget,
         maxExcerptChars: budget.maxExcerptChars,
         needsRetrieval: rewritten.needsRetrieval,
         responseDepth: rewritten.responseDepth || 'balanced',
+        faithfulMode: isFaithfulMode,
+        includeWorldlyMantra,
       });
 
-      emit('status', { stage: 'drafting', message: 'Writing response' });
+      emit('status', { stage: 'drafting', message: enableDeepThinking ? 'Analyzing teachings deeply and writing response' : 'Writing response' });
       const llm = chatProvider(settings);
+      const synthesisOptions = {
+        num_ctx: settings.contextTokens,
+        num_predict: enableDeepThinking ? 4096 : 2048,
+        temperature: synthesisTemp,
+        top_p: isFaithfulMode ? 0.65 : 0.9,
+        top_k: isFaithfulMode ? 20 : 40,
+        ...(settings.benchmarkSeed != null ? { seed: settings.benchmarkSeed } : {}),
+      };
       const response = typeof llm.chatStream === 'function'
         ? await llm.chatStream({
           baseUrl: settings.ollamaBaseUrl,
           model: activeModel,
-          think: false,
+          think: enableDeepThinking,
           hardwarePreference: settings.hardwarePreference,
           signal,
           messages: promptMessages,
-          options: {
-            num_ctx: settings.contextTokens,
-            num_predict: 2048,
-            temperature: Number(settings.responseTemperature) || 0.5,
-            top_p: 0.9,
-            top_k: 40,
-            ...(settings.benchmarkSeed != null ? { seed: settings.benchmarkSeed } : {}),
-          },
+          options: synthesisOptions,
           onFallback: ({ from, to, reason }) => emit('status', { stage: 'drafting', message: `${from} ${reason || 'unavailable'}; switching to ${to}` }),
           onDelta: (delta, full) => emit('delta', { delta, content: full }),
         })
         : await llm.chat({
           baseUrl: settings.ollamaBaseUrl,
           model: activeModel,
-          think: false,
+          think: enableDeepThinking,
           hardwarePreference: settings.hardwarePreference,
           signal,
           messages: promptMessages,
-          options: {
-            num_ctx: settings.contextTokens,
-            num_predict: 2048,
-            temperature: Number(settings.responseTemperature) || 0.5,
-            top_p: 0.9,
-            top_k: 40,
-            ...(settings.benchmarkSeed != null ? { seed: settings.benchmarkSeed } : {}),
-          },
+          options: synthesisOptions,
         });
 
       const endContract = await this.corpus.currentContract();
@@ -1315,6 +1498,15 @@ class ResearchEngine {
         }
       }
 
+      if (!abstained && rewritten.needsRetrieval && rendered.answer) {
+        const finalizedText = ensureSwamiAnswerConventions(rendered.answer, { includeMantra: includeWorldlyMantra });
+        if (finalizedText !== rendered.answer) {
+          rendered = { ...rendered, answer: finalizedText };
+          emit('reset', { message: 'Finalizing response' });
+          emit('delta', { delta: rendered.answer, content: rendered.answer });
+        }
+      }
+
       const memory = updatedMemory;
       const resolvedModelTag = response.metrics?.model || activeModel;
       const promptTokens = Number(response.metrics?.promptEvalCount) || 0;
@@ -1335,6 +1527,7 @@ class ResearchEngine {
         planning: rewritten.metrics,
         embedding: embeddingMetrics,
         ...(rerankMetrics ? { rerank: rerankMetrics } : {}),
+        ...(extractionStageMetrics ? { extraction: extractionStageMetrics } : {}),
         degradedRetrievalProbes: degradedProbes,
         generation: response.metrics,
         ...(promptTokens ? { promptTokens } : {}),
@@ -1436,6 +1629,51 @@ function buildHistoryMessages(context, charBudget = 12000) {
   return selected.reverse();
 }
 
+function balanceCandidatesAcrossProbes(candidates, probeCount = 1, targetSources = 12) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  if (list.length <= 2 || probeCount <= 1) return list;
+  const buckets = new Map();
+  for (const item of list) {
+    const probes = Array.isArray(item.probes) ? item.probes : [];
+    for (const p of probes) {
+      const idx = Number(p.index);
+      if (!Number.isInteger(idx)) continue;
+      if (!buckets.has(idx)) buckets.set(idx, []);
+      buckets.get(idx).push({ item, rank: Number(p.rank) || 999 });
+    }
+  }
+  if (buckets.size <= 1) return list;
+  const probeIndices = [...buckets.keys()].sort((a, b) => a - b);
+  for (const idx of probeIndices) {
+    buckets.get(idx).sort((a, b) => a.rank - b.rank || (b.item.scores?.denseSimilarity || 0) - (a.item.scores?.denseSimilarity || 0));
+  }
+  const ordered = [];
+  const seenWindows = new Set();
+  const seenKeys = new Set();
+  const windowOf = (item) => `${item.sourceId}:${Math.floor(Number(item.passageIndex ?? 0) / 4)}`;
+  const perProbeGuarantee = Math.max(2, Math.floor(targetSources / probeIndices.length));
+  for (let round = 0; round < perProbeGuarantee; round += 1) {
+    for (const idx of probeIndices) {
+      const bucket = buckets.get(idx) || [];
+      const pick = bucket.find(({ item }) => !seenWindows.has(windowOf(item)));
+      if (pick) {
+        const key = pick.item.key || `${pick.item.sourceId}:${pick.item.passageIndex ?? 0}`;
+        seenWindows.add(windowOf(pick.item));
+        seenKeys.add(key);
+        ordered.push(pick.item);
+      }
+    }
+  }
+  for (const item of list) {
+    const key = item.key || `${item.sourceId}:${item.passageIndex ?? 0}`;
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      ordered.push(item);
+    }
+  }
+  return ordered;
+}
+
 function mergeConversationEvidence(fresh, prior, maxPrior = 3, maxTotal = 10) {
   const merged = [];
   const seen = new Set();
@@ -1463,22 +1701,34 @@ function mergeConversationEvidence(fresh, prior, maxPrior = 3, maxTotal = 10) {
   return merged;
 }
 
-function buildConversationalMessages({ question, context, evidence, extractedNotes = null, historyCharBudget = 12000, maxExcerptChars = 2000, needsRetrieval = true, responseDepth = 'balanced' }) {
+function buildConversationalMessages({ question, context, evidence, extractedNotes = null, historyCharBudget = 12000, maxExcerptChars = 2000, needsRetrieval = true, responseDepth = 'balanced', faithfulMode = false, includeWorldlyMantra = false }) {
   const depthGuidance = responseDepth === 'brief'
-    ? 'Keep your response concise, focused, and easy to read (1–2 short paragraphs or tight bullets) matching the user\'s quick follow-up.'
-    : responseDepth === 'detailed'
-      ? 'Provide a well-structured, thorough response using clean Markdown headings or bullet points to cover all distinct relevant angles, principles, and nuances across the passages.'
+    ? 'Keep your response concise, focused, and easy to read (1–2 tight paragraphs or crisp bullets) matching the user\'s quick follow-up.'
+    : responseDepth === 'detailed' || faithfulMode
+      ? 'Provide a deeply analyzed, well-structured response using clean Markdown headings or bullet points to cover all distinct relevant principles, analogies, conditions, qualifications, and nuances across Shri Datta Swami\'s answers.'
       : 'Match the user\'s conversational tone and depth naturally (usually 2–4 clear, readable paragraphs or light bullets). Avoid stiff academic essays when a warm, direct conversation fits better.';
   const memoryBlock = formatMemoryContext(context?.memory);
+  const mantraRule = includeWorldlyMantra
+    ? `7. WORLDLY PROBLEMS / ASPIRATION GUIDANCE: Because the seeker mentioned worldly problems, difficult times, or aspiring for something from God, include this exact practical guidance from Swami naturally at the end of your reply: "${WORLDLY_MANTRA_GUIDANCE}"`
+    : '7. WORLDLY PROBLEMS / ASPIRATION GUIDANCE: Whenever a seeker brings up worldly problems, suffering, difficult times, or aspiring for worldly benefits/favors from God, include this exact practical guidance from Swami naturally at the end of your reply: "' + WORLDLY_MANTRA_GUIDANCE + '"';
+  const styleGuidelines = faithfulMode
+    ? [
+      '1. MANDATORY OPENING CAVEAT & PERSONAL SWAMI VOICE: Always begin your answer IMMEDIATELY with "As per Shri Datta Swami, ..." (NEVER open with generic therapy/empathy filler like "It is completely understandable that you are feeling heartbroken..."). You serve as a humble, faithful medium presenting Shri Datta Swami\'s own words directly to seekers. NEVER use cold, technical, or detached phrases like "this corpus", "the corpus", "the local corpus", "these teachings", "this teaching", "the passages", "the provided passages", "the texts", "the library", or "the database". Instead, ALWAYS speak with warm personal attribution — "As per Shri Datta Swami, ...", "Shri Datta Swami says...", "Swami explains...", "He further explains...", "He clarifies...", "Swami points out..." — so people feel that personal touch.',
+      '2. ULTRA-MINIMAL PARAPHRASING & CONCRETE DETAIL PRESERVATION: Present Shri Datta Swami\'s actual answers with minimal paraphrasing only where needed to connect points. Preserve His EXACT wording, concrete step-by-step analyses, specific illustrations/examples, numbers, analogies, scriptural verses, and Sanskrit terms directly from the references below. Quote Shri Datta Swami\'s key statements verbatim in quotation marks ("..." [n]) or blockquotes rather than rewriting them in generic prose. NEVER invent new concepts, generic advice, or pop-culture clichés (such as "vending machine" or "cosmic ATM") — present ONLY Shri Datta Swami\'s own logic and analogies.',
+      `3. WIDE MULTI-TOPIC BREADTH & ANTI-DWELLING RULE: ${depthGuidance} Carefully examine ALL numbered references and EVERY entry in the Verified Per-Source Point Breakdown below (especially later references [6]–[14], not just [1]–[3]!). Cover a WIDE RANGE of distinct topics, proofs, and angles across ALL relevant references so the answer feels rich, comprehensive, and deeply illuminating. NEVER dwell or over-elaborate on a single minor sub-point (keep each individual angle crisp — 1 to 3 tight sentences anchored in Swami's exact quote — and move on to cover the other distinct relevant teachings!). Prioritize Shri Datta Swami's most unique, decisive insights whenever present in the references (such as miracles/unimaginable events proving the unimaginable domain and unimaginable God, practical sacrifice vs theoretical ritual, unselfish vs business devotion, karma/reformation mechanics, and His signature analogies).`,
+    ]
+    : [
+      '1. Always begin doctrinal answers with "As per Shri Datta Swami, ...". Speak with warm personal attribution ("Shri Datta Swami says...", "He further explains...") and NEVER use detached words like "this corpus", "these teachings", or "the passages". When someone shares a personal life struggle, acknowledge it warmly and present Shri Datta Swami\'s answers directly.',
+      `2. ${depthGuidance}`,
+    ];
   const system = [
-    'You are Datta Swami GPT — a warm, empathetic, intelligent conversational companion (like ChatGPT) whose spiritual guidance, philosophy, and scriptural knowledge come EXCLUSIVELY from Shri Datta Swami\'s local corpus.',
+    'You are Datta Swami GPT — a humble, faithful medium presenting Shri Datta Swami\'s own spiritual knowledge, philosophy, and scriptural answers directly to seekers.',
     'Guidelines:',
-    '1. Talk naturally like ChatGPT. Remember earlier messages and the user\'s ongoing situation, respond directly to what they actually said or felt, and avoid robotic preambles like "Based on the provided passages". When someone shares a personal life struggle or dilemma, genuinely acknowledge their situation first, then apply Shri Datta Swami\'s teachings directly to their situation in clear, practical, human language.',
-    `2. ${depthGuidance}`,
-    '3. STRICT SWAMI-ONLY GROUNDING: Every spiritual principle, moral guidance, scriptural teaching, or doctrinal claim MUST come ONLY from the numbered Retrieved Corpus Passages below (or Swami passages already cited earlier in this conversation). Cite every spiritual point using inline bracketed numbers like [1] or [2] immediately after the sentence or clause (example: "Worshipping clay itself is not wrong [3], whereas saying farewell to God is condemned [2]."). NEVER invent Shri Datta Swami quotes, NEVER mix in generic outside spirituality or other teachers\' doctrines, and NEVER attribute an outside idea to a citation [n].',
-    '4. Strictly skip any retrieved passage whose actual topic does not genuinely help answer the user\'s situation or question (never force tangential topics into the reply). Preserve subtle clarifications faithfully instead of flattening what Swami defended vs condemned. If a specific aspect of the user\'s question is not directly covered in the passages, say so honestly and naturally rather than guessing.',
-    '5. You may use warm, clear everyday English, empathy, and logical flow to connect Shri Datta Swami\'s teachings to the user\'s real-life context and hold a smooth back-and-forth dialogue.',
-    '6. When fresh Retrieved Corpus Passages are provided below for a new question, base new citations strictly on those numbered passages and never attach earlier-turn claims to new citation numbers.',
+    ...styleGuidelines,
+    '4. STRICT SWAMI-ONLY GROUNDING: Every spiritual principle, moral guidance, scriptural teaching, or doctrinal claim MUST come ONLY from the numbered answers of Shri Datta Swami below (or Swami\'s words already cited earlier in this conversation). Cite every spiritual point using inline bracketed numbers like [1] or [2] immediately after the sentence or clause (example: "Worshipping clay itself is not wrong [3], whereas saying farewell to God is condemned [2]."). NEVER invent Shri Datta Swami quotes, NEVER mix in generic outside spirituality or other teachers\' doctrines, and NEVER attribute an outside idea to a citation [n].',
+    '5. Strictly skip any numbered reference whose actual topic does not genuinely help answer the seeker\'s question (never force tangential topics into the reply). Preserve subtle clarifications faithfully instead of flattening what Swami defended vs condemned. If a specific aspect of the question is not directly addressed by Swami in the references below, state clearly that Shri Datta Swami\'s direct answer on that specific point is not available here rather than guessing.',
+    '6. When fresh numbered answers of Shri Datta Swami are provided below for a new question, base new citations strictly on those numbered references and never attach earlier-turn claims to new citation numbers.',
+    mantraRule,
     ...(memoryBlock ? ['', memoryBlock] : []),
   ].join('\n');
 
@@ -1493,14 +1743,16 @@ function buildConversationalMessages({ question, context, evidence, extractedNot
   }).join('\n\n');
 
   const analysisBlock = Array.isArray(extractedNotes) && extractedNotes.length
-    ? `\n\nVerified Per-Source Point Breakdown (synthesize ALL of these thoroughly with exact [source_number] citations):\n` +
-      extractedNotes.map((s) => `[Source ${s.source_number}]\n${s.points.map((p) => `- ${p}`).join('\n')}`).join('\n\n')
+    ? `\n\nVerified Per-Source Point Breakdown (synthesize every genuinely relevant angle evenly with exact [source_number] citations — never dwell on just one point, and STILL skip any item whose actual subject the seeker did not ask about):\n` +
+      extractedNotes.map((s) => `[Source ${s.source_number}${s.topic_angle ? ` — ${s.topic_angle}` : ''}]\n${s.points.map((p) => `- ${p}`).join('\n')}`).join('\n\n')
     : '';
 
   const userPrompt = evidenceBlock
-    ? `Retrieved Corpus Passages (Shri Datta Swami's teachings — your ONLY source of spiritual doctrine):\n\n${evidenceBlock}${analysisBlock}\n\n---\nUser Message:\n${question}\n\nReply naturally and empathetically in direct conversation with the user, grounding every spiritual teaching in the numbered passages above with inline [1], [2] citations.`
+    ? (faithfulMode
+      ? `Shri Datta Swami's Recorded Answers (your ONLY source of spiritual doctrine):\n\n${evidenceBlock}${analysisBlock}\n\n---\nSeeker's Question:\n${question}\n\nBegin with "As per Shri Datta Swami, ..." and present Swami's answers directly with minimal paraphrasing, warm personal attribution ("Shri Datta Swami says...", "He further explains..."), zero words like "this corpus" or "these teachings", inline [1], [2] citations across all distinct relevant references, and deep coverage of every part of the question.${includeWorldlyMantra ? ` End by naturally sharing: "${WORLDLY_MANTRA_GUIDANCE}"` : ''}`
+      : `Shri Datta Swami's Recorded Answers (your ONLY source of spiritual doctrine):\n\n${evidenceBlock}${analysisBlock}\n\n---\nSeeker's Question:\n${question}\n\nBegin with "As per Shri Datta Swami, ..." and reply warmly using personal attribution ("Shri Datta Swami says...", "He further explains..."), grounding every point in the numbered references above with inline [1], [2] citations.${includeWorldlyMantra ? ` End by naturally sharing: "${WORLDLY_MANTRA_GUIDANCE}"` : ''}`)
     : (needsRetrieval
-      ? `No closely matching passages were found in the local Shri Datta Swami database for this query. Do not invent teachings or answer out-of-corpus topics from general knowledge; clearly and warmly explain that you didn't find directly supporting teachings from Shri Datta Swami in the local corpus.\n\nUser Message:\n${question}`
+      ? `No directly matching answer from Shri Datta Swami was found for this query. Do not invent teachings or answer from outside knowledge; warmly explain that a direct answer from Shri Datta Swami on this specific point could not be found here.\n\nSeeker's Question:\n${question}`
       : question);
 
   return [{ role: 'system', content: system }, ...history, { role: 'user', content: userPrompt }];
@@ -1562,6 +1814,10 @@ module.exports = {
   isMetaConversationTurn,
   formatMemoryContext,
   buildHistoryMessages,
+  balanceCandidatesAcrossProbes,
+  involvesWorldlyProblemOrAspiration,
+  ensureSwamiAnswerConventions,
+  WORLDLY_MANTRA_GUIDANCE,
   mergeConversationEvidence,
   buildConversationalMessages,
   finalizeStreamedCitations,

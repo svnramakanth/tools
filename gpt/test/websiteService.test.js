@@ -337,3 +337,62 @@ test('buildBalancedParagraphPool interleaves across sources and prioritizes matc
   assert.equal(pool[1].start, 500);
   assert.deepEqual(pool.map((p) => p.evidenceId), ['P1', 'P2', 'P3', 'P4', 'P5', 'P6']);
 });
+
+test('faithful minimal-paraphrasing mode, Swami personal voice, mantra guidance, 32K 12-source budget, and Free-Tier Flash pool are configured', () => {
+  const {
+    buildConversationalMessages,
+    involvesWorldlyProblemOrAspiration,
+    ensureSwamiAnswerConventions,
+    WORLDLY_MANTRA_GUIDANCE,
+  } = require('../src/research');
+  const { evidenceBudgetForContext } = require('../src/researchHelpers');
+  const { FLASH_FALLBACK_ORDER, PLANNER_FLASH_LITE_MODEL } = require('../src/gemini');
+
+  const msgs = buildConversationalMessages({
+    question: 'What is Karma Phala Tyaga?',
+    context: { messages: [], memory: {} },
+    evidence: [{ sourceId: 'qa:1', title: 'Karma Phala Tyaga', excerpt: 'Sacrifice of fruit of work is Karma Phala Tyaga.' }],
+    faithfulMode: true,
+    includeWorldlyMantra: false,
+  });
+  assert.match(msgs[0].content, /As per Shri Datta Swami/u);
+  assert.match(msgs[0].content, /ULTRA-MINIMAL PARAPHRASING/u);
+  assert.match(msgs[0].content, /WIDE MULTI-TOPIC BREADTH/u);
+  assert.match(msgs[msgs.length - 1].content, /As per Shri Datta Swami/u);
+
+  // Worldly problems / aspiration detection
+  assert.equal(involvesWorldlyProblemOrAspiration('I have broken 100 coconut for God but no good happened in life why is this?'), true);
+  assert.equal(involvesWorldlyProblemOrAspiration('I am facing severe financial problems and stress in my family'), true);
+  assert.equal(involvesWorldlyProblemOrAspiration('Explain the difference between Advaita and Dvaita philosophy'), false);
+
+  // Deterministic caveat + jargon scrubbing + mantra guardrail
+  const cleaned = ensureSwamiAnswerConventions(
+    'The provided passages state that devotion must be without expectation [1].',
+    { includeMantra: true },
+  );
+  assert.match(cleaned, /^As per Shri Datta Swami,/u);
+  assert.doesNotMatch(cleaned, /provided passages/iu);
+  assert.ok(cleaned.includes(WORLDLY_MANTRA_GUIDANCE));
+
+  const budget = evidenceBudgetForContext(32768);
+  assert.equal(budget.conversationalSources, 14);
+  assert.equal(budget.maxExcerptChars, 3600);
+
+  assert.ok(FLASH_FALLBACK_ORDER.includes('gemini-3-flash-preview'));
+  assert.ok(FLASH_FALLBACK_ORDER.includes('gemini-3.5-flash-lite'));
+  assert.ok(FLASH_FALLBACK_ORDER.includes('gemini-3.1-flash-lite'));
+  assert.equal(PLANNER_FLASH_LITE_MODEL, 'gemini-3.1-flash-lite');
+
+  const { balanceCandidatesAcrossProbes } = require('../src/research');
+  const balanced = balanceCandidatesAcrossProbes([
+    { sourceId: 's1', probes: [{ index: 0, rank: 1 }] },
+    { sourceId: 's2', probes: [{ index: 0, rank: 2 }] },
+    { sourceId: 's3', probes: [{ index: 0, rank: 3 }] },
+    { sourceId: 's4', probes: [{ index: 0, rank: 4 }] },
+    { sourceId: 'g1', probes: [{ index: 1, rank: 1 }] },
+    { sourceId: 'g2', probes: [{ index: 1, rank: 2 }] },
+  ], 2, 4);
+  // Guarantees round-robin representation from BOTH probe 0 and probe 1 in the top 4!
+  const top4 = balanced.slice(0, 4).map((x) => x.sourceId);
+  assert.ok(top4.includes('s1') && top4.includes('g1') && top4.includes('s2') && top4.includes('g2'));
+});
