@@ -138,6 +138,23 @@ function contractFingerprint(contract) {
 
 function sameFingerprint(left, right) { return JSON.stringify(contractFingerprint(left)) === JSON.stringify(contractFingerprint(right)); }
 
+function sameContractSchema(left, right) {
+  if (!left || !right) return false;
+  return left.retrievalSchemaVersion === right.retrievalSchemaVersion
+    && left.embeddingFormatVersion === right.embeddingFormatVersion
+    && left.embeddingModel === right.embeddingModel
+    && left.embeddingModelDigest === right.embeddingModelDigest
+    && Number(left.embeddingDimension) === Number(right.embeddingDimension);
+}
+
+function parsePgVector(raw) {
+  if (Array.isArray(raw)) return raw.map(Number);
+  const text = String(raw || '').trim();
+  if (!text.startsWith('[') || !text.endsWith(']')) return null;
+  const values = text.slice(1, -1).split(',').map(Number);
+  return values.length && values.every(Number.isFinite) ? values : null;
+}
+
 const REPLY_MARKER = /(?:^|\n)\s*(?:Swami\s+Replied|Answer|Reply)(?:\s*:\s*-?|\s+-)\s*/iu;
 
 function replyMarkerEnd(value) {
@@ -219,8 +236,12 @@ function snapSliceBounds(text, start, end) {
 }
 
 class CorpusReader {
-  constructor() {
+  constructor({ liveOnly = false, cacheInspectMs = 0 } = {}) {
     this.holder = new ConfigurablePool({ readOnly: true, applicationName: 'local-corpus-gpt-index-reader' });
+    this.liveOnly = Boolean(liveOnly);
+    this.cacheInspectMs = Math.max(0, Number(cacheInspectMs) || 0);
+    this._inspectStatusCache = null;
+    this._inspectStatusAt = 0;
   }
 
   async configure(connection) { return this.holder.configure(connection); }
@@ -231,34 +252,44 @@ class CorpusReader {
 
   async inspect(connection) {
     const pool = await this.configure(connection);
-    const result = await pool.query(`
-      SELECT current_database() AS database, current_user AS "user",
-             to_regclass('semantic_qa.corpus') IS NOT NULL AS "hasCorpus",
-             to_regclass('semantic_qa.records') IS NOT NULL AS "hasRecords",
-             to_regclass('semantic_qa.passages') IS NOT NULL AS "hasPassages",
-             to_regclass('semantic_qa.answer_units') IS NOT NULL AS "hasAnswerUnits",
-             to_regclass('semantic_qa.discovery_passages') IS NOT NULL AS "hasDiscoveryPassages",
-             to_regclass('semantic_qa.source_aliases') IS NOT NULL AS "hasSourceAliases",
-             has_schema_privilege(current_user, 'semantic_qa', 'USAGE') AS "schemaUsage",
-             CASE WHEN to_regclass('semantic_qa.corpus') IS NULL THEN false
-                  ELSE has_table_privilege(current_user, 'semantic_qa.corpus', 'SELECT') END AS "corpusSelect",
-             CASE WHEN to_regclass('semantic_qa.records') IS NULL THEN false
-                  ELSE has_table_privilege(current_user, 'semantic_qa.records', 'SELECT') END AS "recordsSelect",
-             CASE WHEN to_regclass('semantic_qa.passages') IS NULL THEN false
-                  ELSE has_table_privilege(current_user, 'semantic_qa.passages', 'SELECT') END AS "passagesSelect",
-             CASE WHEN to_regclass('semantic_qa.answer_units') IS NULL THEN false
-                  ELSE has_table_privilege(current_user, 'semantic_qa.answer_units', 'SELECT') END AS "answerUnitsSelect",
-             CASE WHEN to_regclass('semantic_qa.discovery_passages') IS NULL THEN false
-                  ELSE has_table_privilege(current_user, 'semantic_qa.discovery_passages', 'SELECT') END AS "discoveryPassagesSelect",
-             CASE WHEN to_regclass('semantic_qa.source_aliases') IS NULL THEN false
-                  ELSE has_table_privilege(current_user, 'semantic_qa.source_aliases', 'SELECT') END AS "sourceAliasesSelect"
-    `);
-    const status = result.rows[0];
-    if (!status.hasCorpus || !status.hasRecords || !status.hasPassages || !status.hasAnswerUnits || !status.hasDiscoveryPassages || !status.hasSourceAliases) {
-      throw Object.assign(new Error('The corpus index is incomplete; corpus, records, passages, answer_units, discovery_passages, and source_aliases are required.'), { statusCode: 409 });
-    }
-    if (!status.schemaUsage || !status.corpusSelect || !status.recordsSelect || !status.passagesSelect || !status.answerUnitsSelect || !status.discoveryPassagesSelect || !status.sourceAliasesSelect) {
-      throw Object.assign(new Error('The configured corpus account needs read-only SELECT access to the semantic_qa index tables.'), { statusCode: 403 });
+    const now = Date.now();
+    let status = (this.cacheInspectMs > 0 && this._inspectStatusCache && (now - this._inspectStatusAt) < this.cacheInspectMs)
+      ? this._inspectStatusCache
+      : null;
+    if (!status) {
+      const result = await pool.query(`
+        SELECT current_database() AS database, current_user AS "user",
+               to_regclass('semantic_qa.corpus') IS NOT NULL AS "hasCorpus",
+               to_regclass('semantic_qa.records') IS NOT NULL AS "hasRecords",
+               to_regclass('semantic_qa.passages') IS NOT NULL AS "hasPassages",
+               to_regclass('semantic_qa.answer_units') IS NOT NULL AS "hasAnswerUnits",
+               to_regclass('semantic_qa.discovery_passages') IS NOT NULL AS "hasDiscoveryPassages",
+               to_regclass('semantic_qa.source_aliases') IS NOT NULL AS "hasSourceAliases",
+               has_schema_privilege(current_user, 'semantic_qa', 'USAGE') AS "schemaUsage",
+               CASE WHEN to_regclass('semantic_qa.corpus') IS NULL THEN false
+                    ELSE has_table_privilege(current_user, 'semantic_qa.corpus', 'SELECT') END AS "corpusSelect",
+               CASE WHEN to_regclass('semantic_qa.records') IS NULL THEN false
+                    ELSE has_table_privilege(current_user, 'semantic_qa.records', 'SELECT') END AS "recordsSelect",
+               CASE WHEN to_regclass('semantic_qa.passages') IS NULL THEN false
+                    ELSE has_table_privilege(current_user, 'semantic_qa.passages', 'SELECT') END AS "passagesSelect",
+               CASE WHEN to_regclass('semantic_qa.answer_units') IS NULL THEN false
+                    ELSE has_table_privilege(current_user, 'semantic_qa.answer_units', 'SELECT') END AS "answerUnitsSelect",
+               CASE WHEN to_regclass('semantic_qa.discovery_passages') IS NULL THEN false
+                    ELSE has_table_privilege(current_user, 'semantic_qa.discovery_passages', 'SELECT') END AS "discoveryPassagesSelect",
+               CASE WHEN to_regclass('semantic_qa.source_aliases') IS NULL THEN false
+                    ELSE has_table_privilege(current_user, 'semantic_qa.source_aliases', 'SELECT') END AS "sourceAliasesSelect"
+      `);
+      status = result.rows[0];
+      if (!status.hasCorpus || !status.hasRecords || !status.hasPassages || !status.hasAnswerUnits || !status.hasDiscoveryPassages || !status.hasSourceAliases) {
+        throw Object.assign(new Error('The corpus index is incomplete; corpus, records, passages, answer_units, discovery_passages, and source_aliases are required.'), { statusCode: 409 });
+      }
+      if (!status.schemaUsage || !status.corpusSelect || !status.recordsSelect || !status.passagesSelect || !status.answerUnitsSelect || !status.discoveryPassagesSelect || !status.sourceAliasesSelect) {
+        throw Object.assign(new Error('The configured corpus account needs read-only SELECT access to the semantic_qa index tables.'), { statusCode: 403 });
+      }
+      if (this.cacheInspectMs > 0) {
+        this._inspectStatusCache = status;
+        this._inspectStatusAt = now;
+      }
     }
     const corpus = await pool.query(`
       SELECT id, embedding_model AS "embeddingModel", embedding_model_digest AS "embeddingModelDigest",
@@ -270,12 +301,64 @@ class CorpusReader {
     if (!corpus.rows[0]) throw Object.assign(new Error('No active corpus index was found.'), { statusCode: 409 });
     const contract = corpus.rows[0];
     if (!SUPPORTED_SCHEMA_VERSIONS.has(contract.retrievalSchemaVersion)) {
-      throw Object.assign(new Error(`GPT supports answer-unit v5–v8 retrieval schemas; the index reports ${contract.retrievalSchemaVersion || 'unknown'}.`), { statusCode: 409 });
+      throw Object.assign(new Error(`GPT supports answer-unit v5–v9 retrieval schemas; the index reports ${contract.retrievalSchemaVersion || 'unknown'}.`), { statusCode: 409 });
     }
     if (contract.embeddingFormatVersion && !EMBEDDING_FORMATS.has(contract.embeddingFormatVersion)) {
       throw Object.assign(new Error(`GPT cannot query embedding format ${contract.embeddingFormatVersion || 'unknown'} safely.`), { statusCode: 409 });
     }
     return { ...status, contract: contractFingerprint(contract) };
+  }
+
+  /**
+   * Read pre-computed title embeddings from semantic_qa.discovery_passages so
+   * source-question reranking requires zero runtime embedding CPU.
+   */
+  async getTitleEmbeddings(sourceIds) {
+    const uniqueIds = [...new Set((sourceIds || []).map(String).filter(Boolean))];
+    if (!uniqueIds.length) return new Map();
+    const result = await this.pool().query(`
+      SELECT DISTINCT ON (source_id) source_id AS "sourceId", embedding::text AS embedding
+      FROM semantic_qa.discovery_passages
+      WHERE discovery_kind = 'title' AND source_id = ANY($1::text[])
+      ORDER BY source_id, discovery_index ASC
+    `, [uniqueIds]);
+    const vectors = new Map();
+    for (const row of result.rows) {
+      const vec = parsePgVector(row.embedding);
+      if (vec) vectors.set(String(row.sourceId), vec);
+    }
+    return vectors;
+  }
+
+  /**
+   * Filter candidates to records that are currently published and match the live
+   * website revision in semantic_source.usp_live_documents, attaching canonical hrefs.
+   */
+  async filterLiveCandidates(items) {
+    const list = Array.isArray(items) ? items : [];
+    if (!list.length) return [];
+    const sourceIds = [...new Set(list.map((item) => String(item.sourceId || '')).filter(Boolean))];
+    if (!sourceIds.length) return [];
+    const result = await this.pool().query(`
+      SELECT r.source_id AS "sourceId", l.href
+      FROM semantic_qa.records r
+      JOIN semantic_source.usp_live_documents l
+        ON l.source_table = r.metadata->>'source_table'
+       AND l.origin = r.metadata->>'original_record_id'
+       AND (r.metadata->>'source_revision' IS NULL OR l.source_revision = r.metadata->>'source_revision')
+      WHERE r.source_id = ANY($1::text[])
+        AND coalesce((r.metadata->>'published_on_website')::boolean, true) = true
+    `, [sourceIds]);
+    const liveHrefById = new Map(result.rows.map((row) => [String(row.sourceId), row.href || null]));
+    return list
+      .filter((item) => liveHrefById.has(String(item.sourceId)))
+      .map((item) => {
+        const href = liveHrefById.get(String(item.sourceId)) || item.href || item.metadata?.destination_url || null;
+        return {
+          ...item,
+          ...(href ? { href, metadata: { ...(item.metadata || {}), href } } : {}),
+        };
+      });
   }
 
   async currentContract() {
@@ -696,6 +779,22 @@ class CorpusReader {
     `, [sourceId]);
     if (!selected.rows[0]) throw Object.assign(new Error('Source not found'), { statusCode: 404 });
     const resolvedSourceId = selected.rows[0].sourceId;
+    let liveHref = selected.rows[0].metadata?.href || selected.rows[0].metadata?.destination_url || null;
+    if (this.liveOnly) {
+      const liveCheck = await this.pool().query(`
+        SELECT l.href
+        FROM semantic_qa.records r
+        JOIN semantic_source.usp_live_documents l
+          ON l.source_table = r.metadata->>'source_table'
+         AND l.origin = r.metadata->>'original_record_id'
+         AND (r.metadata->>'source_revision' IS NULL OR l.source_revision = r.metadata->>'source_revision')
+        WHERE r.source_id = $1
+          AND coalesce((r.metadata->>'published_on_website')::boolean, true) = true
+        LIMIT 1
+      `, [resolvedSourceId]);
+      if (!liveCheck.rows[0]) throw Object.assign(new Error('Source not found'), { statusCode: 404 });
+      liveHref = liveCheck.rows[0].href || liveHref;
+    }
     const group = selected.rows[0].sourceGroup;
     const records = await this.pool().query(`
       SELECT source_id AS "sourceId", question AS title, answer, metadata, source_order AS "sourceOrder"
@@ -721,7 +820,7 @@ class CorpusReader {
       [resolvedSourceId, Number(passageIndex)]);
       highlight = passage.rows[0] || null;
     }
-    return { ...selected.rows[0], records: records.rows, highlight };
+    return { ...selected.rows[0], ...(liveHref ? { href: liveHref } : {}), records: records.rows, highlight };
   }
 
   async validateEvidence(items) {
@@ -747,6 +846,6 @@ class CorpusReader {
 }
 
 module.exports = {
-  CorpusReader, quotedPhrases, toVectorLiteral, contractFingerprint, sameFingerprint,
+  CorpusReader, quotedPhrases, toVectorLiteral, contractFingerprint, sameFingerprint, sameContractSchema, parsePgVector,
   replyMarkerEnd, sharedBoundaryLength, completeAnswerUnit, foldDiacritics, expandSpiritualQuery, buildLexicalTsQuery,
 };
