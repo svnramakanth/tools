@@ -404,13 +404,85 @@ function paragraphEvidenceFromBatch(evidence) {
   return paragraphs;
 }
 
+function resolveEvidenceId(rawId, byId, pattern) {
+  const clean = String(rawId || '').trim();
+  if (!clean) return null;
+  if (byId.has(clean)) return byId.get(clean);
+  const match = clean.match(pattern);
+  if (match && byId.has(match[1])) return byId.get(match[1]);
+  return null;
+}
+
+/**
+ * Interleave exact paragraphs across distinct source groups so one long discourse
+ * can never crowd out later top-ranked sources, prioritizing paragraphs that overlap
+ * or sit closest to the retrieved passage span within each source.
+ */
+function buildBalancedParagraphPool(batches, seeds = [], maxParagraphs = 36) {
+  const flat = (batches || []).flat();
+  if (!flat.length) return [];
+  const seedSpansBySource = new Map();
+  for (const seed of seeds || []) {
+    const sid = String(seed.sourceId || '');
+    const start = Number(seed.start);
+    const end = Number(seed.end);
+    if (!sid || !Number.isFinite(start) || !Number.isFinite(end)) continue;
+    if (!seedSpansBySource.has(sid)) seedSpansBySource.set(sid, []);
+    seedSpansBySource.get(sid).push({ start, end });
+  }
+  const distanceToSeed = (para) => {
+    const spans = seedSpansBySource.get(String(para.sourceId || ''));
+    if (!spans?.length) return 0;
+    const pStart = Number(para.start) || 0;
+    const pEnd = Number(para.end) || pStart;
+    let best = Infinity;
+    for (const s of spans) {
+      if (pStart <= s.end && pEnd >= s.start) return 0;
+      const d = pEnd < s.start ? (s.start - pEnd) : (pStart - s.end);
+      if (d < best) best = d;
+    }
+    return best;
+  };
+  const groups = [];
+  const byGroup = new Map();
+  for (const para of flat) {
+    const groupKey = String(para.sourceGroup || para.sourceId || '');
+    if (!byGroup.has(groupKey)) {
+      const bucket = [];
+      byGroup.set(groupKey, bucket);
+      groups.push(bucket);
+    }
+    byGroup.get(groupKey).push(para);
+  }
+  const orderedGroups = groups.map((bucket) =>
+    [...bucket].sort((a, b) => distanceToSeed(a) - distanceToSeed(b) || (Number(a.start) || 0) - (Number(b.start) || 0)));
+  const pool = [];
+  const limit = Math.max(1, Number(maxParagraphs) || 36);
+  for (let round = 0; pool.length < limit; round += 1) {
+    let added = false;
+    for (const bucket of orderedGroups) {
+      if (round < bucket.length) {
+        pool.push(bucket[round]);
+        added = true;
+        if (pool.length >= limit) break;
+      }
+    }
+    if (!added) break;
+  }
+  return pool.map((item, idx) => ({
+    ...item,
+    evidenceId: `P${idx + 1}`,
+    answerParagraphIndex: idx + 1,
+  }));
+}
+
 function validateParagraphSelections(value, evidence, limit = 8) {
   if (!value?.answerable) return [];
   const byId = new Map((evidence || []).map((item) => [String(item.evidenceId), item]));
   const used = new Set();
   const selected = [];
   for (const selection of value.selections || []) {
-    const item = byId.get(String(selection?.evidence_id || ''));
+    const item = resolveEvidenceId(selection?.evidence_id, byId, /\b(P\d+)\b/u);
     if (!item) continue;
     const excerpt = String(item.excerpt || '').trim();
     const identity = `${String(item.sourceGroup || item.sourceId)}:${excerpt.normalize('NFKC').replace(/\s+/gu, ' ')}`;
@@ -431,7 +503,14 @@ function validateParagraphSelections(value, evidence, limit = 8) {
 }
 
 function filterVerifiedExtractiveSelections(value, evidence, limit = 8, { allowExamples = false } = {}) {
-  const verdicts = new Map((value?.judgments || []).map((item) => [String(item.evidence_id), item]));
+  const verdicts = new Map();
+  for (const item of value?.judgments || []) {
+    const raw = String(item?.evidence_id || '').trim();
+    if (!raw) continue;
+    verdicts.set(raw, item);
+    const shortMatch = raw.match(/\b(Q\d+)\b/u);
+    if (shortMatch && !verdicts.has(shortMatch[1])) verdicts.set(shortMatch[1], item);
+  }
   const acceptedTypes = new Set(['direct_answer', 'governing_principle', 'qualification', ...(allowExamples ? ['relevant_example'] : [])]);
   const typeRank = new Map(['direct_answer', 'governing_principle', 'qualification', 'relevant_example'].map((type, index) => [type, index]));
   const verified = (evidence || []).map((item) => ({ ...item, answerVerification: verdicts.get(String(item.evidenceId)) || null }))
@@ -577,6 +656,7 @@ function buildLocator(metadata = {}) {
 function renderExtractiveAnswer(evidence) {
   const sources = evidence.map((item, index) => ({
     ...item,
+    href: item.href || item.metadata?.href || item.metadata?.destination_url || null,
     citationNumber: index + 1,
     cited: true,
     locator: buildLocator(item.metadata),
@@ -884,6 +964,7 @@ module.exports = {
   completeParagraphRange,
   validateExtractiveSelections,
   paragraphEvidenceFromBatch,
+  buildBalancedParagraphPool,
   validateParagraphSelections,
   filterVerifiedExtractiveSelections,
   mergeExactEvidence,
