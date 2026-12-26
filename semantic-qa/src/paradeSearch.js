@@ -1115,19 +1115,20 @@ function buildCrossFieldQuery({
     clauses.push(`${stemCol} ||| $1::pdb.boost(1.0)`);
     clauses.push(`${exactCol} ||| $2::pdb.boost(0.55)`);
 
-    // Phonetic-aware cross-field anchor conjunctions (top 2, top 3, and top 4 high-IDF anchors)
-    const anchorRefs = anchorGroups.slice(0, 4).map((grp) => {
-      params.push(grp);
-      return `$${params.length}`;
-    });
-    if (anchorRefs.length >= 2) {
+    // Phonetic-aware cross-field anchor conjunctions (top 2, top 3, and top 4 high-IDF anchors).
+    // Only bind anchor parameters when >= 2 anchors exist so PostgreSQL never sees an unreferenced $N.
+    if (anchorGroups.length >= 2) {
+      const anchorRefs = anchorGroups.slice(0, 4).map((grp) => {
+        params.push(grp);
+        return `$${params.length}`;
+      });
       clauses.push(`(${anchorRefs.slice(0, 2).map((ref) => `${stemCol} ||| ${ref}::pdb.boost(1.4)`).join(' AND ')})`);
-    }
-    if (anchorRefs.length >= 3) {
-      clauses.push(`(${anchorRefs.slice(0, 3).map((ref) => `${stemCol} ||| ${ref}::pdb.boost(2.0)`).join(' AND ')})`);
-    }
-    if (anchorRefs.length >= 4) {
-      clauses.push(`(${anchorRefs.slice(0, 4).map((ref) => `${stemCol} ||| ${ref}::pdb.boost(2.6)`).join(' AND ')})`);
+      if (anchorRefs.length >= 3) {
+        clauses.push(`(${anchorRefs.slice(0, 3).map((ref) => `${stemCol} ||| ${ref}::pdb.boost(2.0)`).join(' AND ')})`);
+      }
+      if (anchorRefs.length >= 4) {
+        clauses.push(`(${anchorRefs.slice(0, 4).map((ref) => `${stemCol} ||| ${ref}::pdb.boost(2.6)`).join(' AND ')})`);
+      }
     }
 
     for (const bg of bigrams) {
@@ -1168,21 +1169,20 @@ function buildCrossFieldQuery({
     // Backward-compatible cross-field conjunction across title + parent_title + question_context + answer
     // even before the full_text BM25 index upgrade completes.
     const acrossFields = (ref, boost) => `(r.question ||| ${ref}::pdb.boost(${boost}) OR r.parent_title ||| ${ref}::pdb.boost(${Number((boost * 0.85).toFixed(2))}) OR r.question_context ||| ${ref}::pdb.boost(${Number((boost * 0.75).toFixed(2))}) OR r.answer ||| ${ref}::pdb.boost(${boost}))`;
-    const anchorRefs = anchorGroups.slice(0, 4).map((grp) => {
-      params.push(grp);
-      return `$${params.length}`;
-    });
-    if (anchorRefs.length >= 2) {
+    clauses.push(acrossFields('$1', 1.0));
+    clauses.push(acrossFields('$2', 0.55));
+    if (anchorGroups.length >= 2) {
+      const anchorRefs = anchorGroups.slice(0, 4).map((grp) => {
+        params.push(grp);
+        return `$${params.length}`;
+      });
       clauses.push(`(${anchorRefs.slice(0, 2).map((ref) => acrossFields(ref, 1.4)).join(' AND ')})`);
-    }
-    if (anchorRefs.length >= 3) {
-      clauses.push(`(${anchorRefs.slice(0, 3).map((ref) => acrossFields(ref, 2.0)).join(' AND ')})`);
-    }
-    if (anchorRefs.length >= 4) {
-      clauses.push(`(${anchorRefs.slice(0, 4).map((ref) => acrossFields(ref, 2.6)).join(' AND ')})`);
-    }
-    if (!clauses.length) {
-      clauses.push(acrossFields('$1', 1.0));
+      if (anchorRefs.length >= 3) {
+        clauses.push(`(${anchorRefs.slice(0, 3).map((ref) => acrossFields(ref, 2.0)).join(' AND ')})`);
+      }
+      if (anchorRefs.length >= 4) {
+        clauses.push(`(${anchorRefs.slice(0, 4).map((ref) => acrossFields(ref, 2.6)).join(' AND ')})`);
+      }
     }
   }
 

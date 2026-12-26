@@ -520,6 +520,35 @@ test('buildCrossFieldQuery builds phonetic-aware cross-field conjunctions with a
   assert.match(fallback.where, /r\.question \|\|\| \$4/);
   assert.match(fallback.where, /r\.answer \|\|\| \$4/);
   assert.match(fallback.where, / AND /);
+
+  // Single-word queries (anchorGroups.length === 1) must never leave unreferenced $N bind parameters.
+  for (const hasFullText of [true, false]) {
+    const single = buildCrossFieldQuery({
+      contentText: 'raadhaakrishna',
+      rawText: 'raadhaakrishna',
+      chanLimit: 180,
+      anchorGroups: ['raadhaakrishna radhakrishna'],
+      bigrams: [],
+      phoneticBigrams: [],
+      trigrams: [],
+      quoted: [],
+      indicText: '',
+      compoundText: '',
+      synText: '',
+      oovToks: [],
+      hasFullText,
+      filterOpts: { publishedOnly: true, languages: ['ENG'], sourceType: 'all' },
+    });
+    const combinedSql = `${single.filterSql} AND ${single.where}`;
+    for (let idx = 1; idx <= single.params.length; idx += 1) {
+      if (idx === 3) continue; // $3 is LIMIT $3 in caller SQL
+      assert.match(
+        combinedSql,
+        new RegExp(`\\$${idx}(?!\\d)`),
+        `Expected $${idx} to be referenced in SQL when hasFullText=${hasFullText}`,
+      );
+    }
+  }
 });
 
 test('getParadeCapabilities detects full_text BM25 index capability', async () => {
