@@ -226,7 +226,7 @@ function extractTextParts(candidate) {
     .join('');
 }
 
-function buildMetrics(model, usageMetadata = {}, durationNs = 0) {
+function buildMetrics(model, usageMetadata = {}, durationNs = 0, finishReason = '') {
   const promptTokens = Number(usageMetadata?.promptTokenCount || 0) || null;
   const evalTokens = Number(usageMetadata?.candidatesTokenCount || 0) || null;
   const thoughtsTokens = Number(usageMetadata?.thoughtsTokenCount || 0) || 0;
@@ -239,6 +239,7 @@ function buildMetrics(model, usageMetadata = {}, durationNs = 0) {
     evalCount: evalTokens,
     thoughtsTokenCount: thoughtsTokens || null,
     estimatedCostUsd: estimateCostUsd(model, promptTokens || 0, (evalTokens || 0) + thoughtsTokens),
+    ...(finishReason ? { finishReason, truncated: finishReason === 'MAX_TOKENS' } : {}),
   };
 }
 
@@ -283,11 +284,20 @@ async function fetchWithRetry(url, init, { signal, timeoutMs = 120000, model = '
 
 const FLASH_FALLBACK_ORDER = [
   'gemini-3-flash-preview',
+  'gemini-3.5-flash',
+  'gemini-3.8-flash',
+  'gemini-flash-latest',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
   'gemini-3.1-flash-lite-preview',
   'gemini-flash-lite-latest',
-  'gemini-3.8-flash',
+];
+const PLANNER_FALLBACK_ORDER = [
+  'gemini-3.1-flash-lite',
+  'gemini-3.1-flash-lite-preview',
+  'gemini-3.5-flash-lite',
+  'gemini-flash-lite-latest',
+  'gemini-3-flash-preview',
 ];
 const PLANNER_FLASH_LITE_MODEL = 'gemini-3.1-flash-lite';
 const MODEL_OVERLOAD_COOLDOWN_MS = 2 * 60 * 1000;
@@ -315,20 +325,22 @@ function clearModelCooldowns() {
   modelCooldownUntil.clear();
 }
 
-function flashCandidatesFor(model) {
+function flashCandidatesFor(model, fallbackOrder = FLASH_FALLBACK_ORDER) {
   const clean = String(model || '').trim();
-  const isFlashFamily = FLASH_FALLBACK_ORDER.includes(clean)
+  const pool = Array.isArray(fallbackOrder) && fallbackOrder.length ? fallbackOrder : FLASH_FALLBACK_ORDER;
+  const isFlashFamily = pool.includes(clean)
+    || FLASH_FALLBACK_ORDER.includes(clean)
     || /^gemini-(?:(?:2\.5|3(?:\.\d+)?)-)?flash(?:-lite)?(?:-latest|-preview)?$/iu.test(clean);
   if (!isFlashFamily) return [clean];
-  const ordered = [clean, ...FLASH_FALLBACK_ORDER.filter((item) => item !== clean)];
+  const ordered = [clean, ...pool.filter((item) => item !== clean)];
   const healthy = ordered.filter((item) => !isModelCoolingDown(item));
   const cooling = ordered.filter((item) => isModelCoolingDown(item));
   return [...healthy, ...cooling];
 }
 
-async function runWithFlashFallback({ model, onFallback, maxRetries = 2 }, fn) {
+async function runWithFlashFallback({ model, onFallback, maxRetries = 2, fallbackOrder = FLASH_FALLBACK_ORDER }, fn) {
   const requested = String(model || '').trim();
-  const candidates = flashCandidatesFor(requested);
+  const candidates = flashCandidatesFor(requested, fallbackOrder);
   let lastError;
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
@@ -417,10 +429,10 @@ async function modelIdentity({ apiKey, model, baseUrl = GEMINI_API_BASE, signal 
   return { model: cleanModel, resolvedModel: cleanModel, digest: 'gemini-v1beta', provider: 'gemini', size: null };
 }
 
-async function chat({ apiKey, model, messages, schema, think = false, options = {}, signal, timeoutMs = 180000, baseUrl = GEMINI_API_BASE, onUsage = null, onFallback = null, usageKind = 'chat' }) {
+async function chat({ apiKey, model, messages, schema, think = false, options = {}, signal, timeoutMs = 180000, baseUrl = GEMINI_API_BASE, onUsage = null, onFallback = null, usageKind = 'chat', fallbackOrder = FLASH_FALLBACK_ORDER }) {
   const key = sanitizeApiKey(apiKey);
   if (!key) throw Object.assign(new Error('Gemini API key is required for Cloud mode.'), { statusCode: 409 });
-  return runWithFlashFallback({ model, onFallback }, async (activeModel, retries, isLastCandidate) => {
+  return runWithFlashFallback({ model, onFallback, fallbackOrder }, async (activeModel, retries, isLastCandidate) => {
     const started = performance.now();
     const body = toGeminiPayload({ model: activeModel, messages, schema, think, options });
     let respObj;
@@ -442,17 +454,19 @@ async function chat({ apiKey, model, messages, schema, think = false, options = 
     try {
       const payload = await response.json();
       const candidate = payload?.candidates?.[0];
+      const finishReason = String(candidate?.finishReason || '');
       const content = extractTextParts(candidate).trim();
       if (!content && payload?.promptFeedback?.blockReason) {
         throw new Error(`Gemini blocked response (${payload.promptFeedback.blockReason}).`);
       }
-      const metrics = buildMetrics(activeModel, payload?.usageMetadata, Math.round((performance.now() - started) * 1e6));
+      const metrics = buildMetrics(activeModel, payload?.usageMetadata, Math.round((performance.now() - started) * 1e6), finishReason);
       onUsage?.({
         model: activeModel,
         kind: usageKind,
         statusCode: 200,
         promptTokens: metrics.promptEvalCount || 0,
         outputTokens: (metrics.evalCount || 0) + (metrics.thoughtsTokenCount || 0),
+        thoughtsTokens: metrics.thoughtsTokenCount || 0,
         estimatedCostUsd: metrics.estimatedCostUsd || 0,
       });
       return {
@@ -467,10 +481,31 @@ async function chat({ apiKey, model, messages, schema, think = false, options = 
   });
 }
 
-async function chatStream({ apiKey, model, messages, think = false, options = {}, signal, timeoutMs = 180000, onDelta = () => {}, baseUrl = GEMINI_API_BASE, onUsage = null, onFallback = null, usageKind = 'stream' }) {
+async function readWithIdleTimeout(reader, idleMs, signal) {
+  if (!idleMs || idleMs <= 0) return reader.read();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      fn(value);
+    };
+    const onAbort = () => done(reject, Object.assign(new Error('Generation cancelled'), { name: 'AbortError' }));
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => {
+      done(reject, Object.assign(new Error('Gemini stream idle timeout'), { name: 'TimeoutError', isTimeout: true }));
+    }, idleMs);
+    reader.read().then((res) => done(resolve, res), (err) => done(reject, err));
+  });
+}
+
+async function chatStream({ apiKey, model, messages, think = false, options = {}, signal, timeoutMs = 180000, streamIdleTimeoutMs = 40000, onDelta = () => {}, baseUrl = GEMINI_API_BASE, onUsage = null, onFallback = null, usageKind = 'stream', fallbackOrder = FLASH_FALLBACK_ORDER }) {
   const key = sanitizeApiKey(apiKey);
   if (!key) throw Object.assign(new Error('Gemini API key is required for Cloud mode.'), { statusCode: 409 });
-  return runWithFlashFallback({ model, onFallback, maxRetries: 2 }, async (activeModel, retries, isLastCandidate) => {
+  return runWithFlashFallback({ model, onFallback, maxRetries: 2, fallbackOrder }, async (activeModel, retries, isLastCandidate) => {
     const started = performance.now();
     const body = toGeminiPayload({ model: activeModel, messages, think, options });
     let respObj;
@@ -489,13 +524,16 @@ async function chatStream({ apiKey, model, messages, think = false, options = {}
       throw error;
     }
     const { response, closeTimeout, wasParentAbort, wasTimeout } = respObj;
+    // Once headers arrive, release the fixed TTFB timer and guard reading with a per-chunk idle timer
+    // so long, thorough thinking+streaming answers are never aborted mid-sentence.
+    closeTimeout();
 
+    let content = '';
     try {
       if (!response.body) throw new Error('Gemini did not return a response stream.');
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
-      let content = '';
       let usageMetadata = {};
       let blockReason = '';
       let finishReason = '';
@@ -529,8 +567,9 @@ async function chatStream({ apiKey, model, messages, think = false, options = {}
         }
       };
 
+      const idleLimit = Math.min(timeoutMs, Math.max(15000, Number(streamIdleTimeoutMs) || 40000));
       while (true) {
-        const { done, value } = await reader.read();
+        const { done, value } = await readWithIdleTimeout(reader, idleLimit, signal);
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const frames = buffer.split(/\r?\n\r?\n/u);
@@ -543,13 +582,14 @@ async function chatStream({ apiKey, model, messages, think = false, options = {}
         throw Object.assign(new Error(`Gemini blocked response (${blockReason || finishReason}).`), { statusCode: 422 });
       }
 
-      const metrics = buildMetrics(activeModel, usageMetadata, Math.round((performance.now() - started) * 1e6));
+      const metrics = buildMetrics(activeModel, usageMetadata, Math.round((performance.now() - started) * 1e6), finishReason);
       onUsage?.({
         model: activeModel,
         kind: usageKind,
         statusCode: 200,
         promptTokens: metrics.promptEvalCount || 0,
         outputTokens: (metrics.evalCount || 0) + (metrics.thoughtsTokenCount || 0),
+        thoughtsTokens: metrics.thoughtsTokenCount || 0,
         estimatedCostUsd: metrics.estimatedCostUsd || 0,
       });
       return {
@@ -619,6 +659,7 @@ module.exports = {
   GEMINI_API_BASE,
   CLOUD_MODEL_PRICING,
   FLASH_FALLBACK_ORDER,
+  PLANNER_FALLBACK_ORDER,
   PLANNER_FLASH_LITE_MODEL,
   clearModelCooldowns,
   pacificQuotaWindow,

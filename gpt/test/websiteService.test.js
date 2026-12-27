@@ -338,49 +338,65 @@ test('buildBalancedParagraphPool interleaves across sources and prioritizes matc
   assert.deepEqual(pool.map((p) => p.evidenceId), ['P1', 'P2', 'P3', 'P4', 'P5', 'P6']);
 });
 
-test('faithful minimal-paraphrasing mode, Swami personal voice, mantra guidance, 32K 12-source budget, and Free-Tier Flash pool are configured', () => {
+test('Straight Swami Knowledge mode, According to Shri Datta Swami opening, Pravritti vs Nivritti mantra, 40-candidate selector budget, and Flash fallback pools are configured', () => {
   const {
     buildConversationalMessages,
+    isPravrittiTopic,
     involvesWorldlyProblemOrAspiration,
     ensureSwamiAnswerConventions,
+    createStreamOpeningGuard,
     WORLDLY_MANTRA_GUIDANCE,
   } = require('../src/research');
   const { evidenceBudgetForContext } = require('../src/researchHelpers');
-  const { FLASH_FALLBACK_ORDER, PLANNER_FLASH_LITE_MODEL } = require('../src/gemini');
+  const { FLASH_FALLBACK_ORDER, PLANNER_FALLBACK_ORDER, PLANNER_FLASH_LITE_MODEL } = require('../src/gemini');
 
   const msgs = buildConversationalMessages({
     question: 'What is Karma Phala Tyaga?',
     context: { messages: [], memory: {} },
     evidence: [{ sourceId: 'qa:1', title: 'Karma Phala Tyaga', excerpt: 'Sacrifice of fruit of work is Karma Phala Tyaga.' }],
-    faithfulMode: true,
     includeWorldlyMantra: false,
   });
-  assert.match(msgs[0].content, /As per Shri Datta Swami/u);
-  assert.match(msgs[0].content, /ULTRA-MINIMAL PARAPHRASING/u);
-  assert.match(msgs[0].content, /WIDE MULTI-TOPIC BREADTH/u);
-  assert.match(msgs[msgs.length - 1].content, /As per Shri Datta Swami/u);
+  assert.match(msgs[0].content, /According to Shri Datta Swami,/u);
+  assert.match(msgs[0].content, /ZERO GENERALIZATIONS & ULTRA-MINIMAL PARAPHRASING/u);
+  assert.match(msgs[0].content, /ZERO SYMPATHY OR SCENARIO ACKNOWLEDGMENT/u);
+  assert.match(msgs[msgs.length - 1].content, /According to Shri Datta Swami,/u);
 
-  // Worldly problems / aspiration detection
-  assert.equal(involvesWorldlyProblemOrAspiration('I have broken 100 coconut for God but no good happened in life why is this?'), true);
-  assert.equal(involvesWorldlyProblemOrAspiration('I am facing severe financial problems and stress in my family'), true);
-  assert.equal(involvesWorldlyProblemOrAspiration('Explain the difference between Advaita and Dvaita philosophy'), false);
+  // Pravritti (worldly life / personal problems / peace of mind / suffering) vs Nivritti (pure study of God)
+  assert.equal(isPravrittiTopic('I have broken 100 coconut for God but no good happened in life why is this?'), true);
+  assert.equal(isPravrittiTopic('I am facing severe financial problems and stress in my family'), true);
+  assert.equal(isPravrittiTopic('How can I get peace of mind when suffering at work?'), true);
+  assert.equal(involvesWorldlyProblemOrAspiration('My wife and I fight daily over family duties'), true);
+  assert.equal(isPravrittiTopic('Explain the difference between Advaita and Dvaita philosophy'), false);
+  assert.equal(isPravrittiTopic('What is the real nature of Parabrahman and Human Incarnation?'), false);
 
-  // Deterministic caveat + jargon scrubbing + mantra guardrail
+  // Deterministic opening + legacy/empathy stripping + jargon scrubbing + Pravritti mantra guardrail
   const cleaned = ensureSwamiAnswerConventions(
-    'The provided passages state that devotion must be without expectation [1].',
+    'It is understandable to feel hurt. As per Shri Datta Swami, the provided passages state that devotion must be without expectation [1].',
     { includeMantra: true },
   );
-  assert.match(cleaned, /^As per Shri Datta Swami,/u);
+  assert.match(cleaned, /^According to Shri Datta Swami,/u);
+  assert.doesNotMatch(cleaned, /understandable to feel hurt/iu);
   assert.doesNotMatch(cleaned, /provided passages/iu);
   assert.ok(cleaned.includes(WORLDLY_MANTRA_GUIDANCE));
 
-  const budget = evidenceBudgetForContext(32768);
-  assert.equal(budget.conversationalSources, 14);
-  assert.equal(budget.maxExcerptChars, 3600);
+  // Stream-safe opening guard normalizes BEFORE emitting first delta (no UI reset flash)
+  const emitted = [];
+  const guard = createStreamOpeningGuard((_type, payload) => emitted.push(payload));
+  guard.onDelta('As per Shri Datta Swami, devotion means pure love ');
+  guard.onDelta('without expectation [1].');
+  const full = guard.finish();
+  assert.match(emitted[0].delta, /^According to Shri Datta Swami, devotion/u);
+  assert.equal(full, 'According to Shri Datta Swami, devotion means pure love without expectation [1].');
 
-  assert.ok(FLASH_FALLBACK_ORDER.includes('gemini-3-flash-preview'));
-  assert.ok(FLASH_FALLBACK_ORDER.includes('gemini-3.5-flash-lite'));
-  assert.ok(FLASH_FALLBACK_ORDER.includes('gemini-3.1-flash-lite'));
+  const budget = evidenceBudgetForContext(32768);
+  assert.equal(budget.selectorCandidates, 40);
+  assert.equal(budget.conversationalSources, 10);
+  assert.equal(budget.maxExcerptChars, 2800);
+
+  assert.equal(FLASH_FALLBACK_ORDER[0], 'gemini-3-flash-preview');
+  assert.ok(FLASH_FALLBACK_ORDER.indexOf('gemini-3.5-flash') < FLASH_FALLBACK_ORDER.indexOf('gemini-3.5-flash-lite'),
+    'Primary Flash failover should try full Flash models before downgrading to Lite');
+  assert.equal(PLANNER_FALLBACK_ORDER[0], 'gemini-3.1-flash-lite');
   assert.equal(PLANNER_FLASH_LITE_MODEL, 'gemini-3.1-flash-lite');
 
   const { balanceCandidatesAcrossProbes } = require('../src/research');
@@ -392,7 +408,50 @@ test('faithful minimal-paraphrasing mode, Swami personal voice, mantra guidance,
     { sourceId: 'g1', probes: [{ index: 1, rank: 1 }] },
     { sourceId: 'g2', probes: [{ index: 1, rank: 2 }] },
   ], 2, 4);
-  // Guarantees round-robin representation from BOTH probe 0 and probe 1 in the top 4!
   const top4 = balanced.slice(0, 4).map((x) => x.sourceId);
   assert.ok(top4.includes('s1') && top4.includes('g1') && top4.includes('s2') && top4.includes('g2'));
+});
+
+test('usp-ask locks website turns to single Straight Swami Knowledge mode regardless of client mode param', async () => {
+  const token = 'b'.repeat(40);
+  const receivedSettings = [];
+  const fakeEngine = {
+    async run({ settings, emit }) {
+      receivedSettings.push(settings);
+      emit('delta', { delta: 'According to Shri Datta Swami, truth is one [1].', content: 'According to Shri Datta Swami, truth is one [1].' });
+      return {
+        answer: 'According to Shri Datta Swami, truth is one [1].',
+        sources: [{ sourceId: 'qa:1', citationNumber: 1, cited: true, title: 'Truth' }],
+        memory: {},
+        stats: { answerMode: 'straight-swami-knowledge' },
+      };
+    },
+  };
+  const { app } = createAskServiceApp({
+    token,
+    geminiApiKey: 'test-key',
+    embedder: { name: 'mock', verifyInline: true, async embed() { return { embeddings: [] }; } },
+    corpus: { async inspect() { return { contract: {} }; }, async configure() {} },
+    engine: fakeEngine,
+  });
+  const srv = await startServer(app);
+  try {
+    for (const mode of ['explain', 'exact', 'creative', undefined]) {
+      const r = await fetch(`${srv.baseUrl}/turn`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ turnId: `t-${mode}`, question: 'What is truth?', ...(mode ? { mode } : {}) }),
+      });
+      assert.equal(r.status, 200);
+      await r.text();
+    }
+    assert.equal(receivedSettings.length, 4);
+    for (const s of receivedSettings) {
+      assert.equal(s.profile, 'website');
+      assert.equal(s.answerStyle, 'strict_swami');
+      assert.equal(s.responseTemperature, 0.1);
+    }
+  } finally {
+    await srv.close();
+  }
 });

@@ -15,7 +15,7 @@ Browser ──► USP-Next /api/ask/* (auth, limits, storage) ──► usp-ask 
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| POST | `/turn` | `{turnId, question (≤2000), mode: 'explain'|'exact', context}` → NDJSON events |
+| POST | `/turn` | `{turnId, question (≤2000), context}` → NDJSON events (strict Straight Swami Knowledge mode only; any legacy `mode` field is ignored) |
 | GET | `/source/:sourceId` | Full source text + exact highlighted span (live content only) |
 | GET | `/health` | Index contract, embedder, capacity |
 
@@ -28,7 +28,8 @@ Browser ──► USP-Next /api/ask/* (auth, limits, storage) ──► usp-ask 
 | `GEMINI_API_KEY` | yes | Server-side only. Never sent to the browser |
 | `USP_SEARCH_URL` | yes | Private URL of usp-search, e.g. `http://usp-search-model:8790` |
 | `USP_SEARCH_TOKEN` | yes | Same token usp-search already uses |
-| `USP_ASK_CLOUD_MODEL` | no | default `gemini-3-flash-preview` (falls back to the Flash chain on overload) |
+| `USP_ASK_CLOUD_MODEL` | no | default `gemini-3-flash-preview` (falls back across full Flash models before Lite on overload/429) |
+| `USP_ASK_PLANNER_MODEL` | no | default `gemini-3.1-flash-lite` (runs query decomposition, Pravritti/Nivritti classification, and 40-candidate passage selection on the separate high-RPD Flash-Lite pool) |
 | `USP_ASK_MAX_CONCURRENT` / `USP_ASK_MAX_QUEUE` | no | default `2` / `8` (excess gets HTTP 429 + `Retry-After`) |
 | `USP_ASK_MIN_SIMILARITY` | no | override the dense-similarity floor (default 0.49 for `generic-answer-v5`) |
 | `PORT` | no | default `8795` |

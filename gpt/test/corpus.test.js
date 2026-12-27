@@ -197,3 +197,73 @@ test('inspect rejects corpus accounts missing SELECT privilege on semantic_qa.co
   });
   await assert.rejects(() => reader.inspect({}), (err) => err?.statusCode === 403);
 });
+
+test('detectQueryLanguages filters English vs Indic scripts and expandEvidence strictly enforces answer_unit_id boundaries', async () => {
+  const { detectQueryLanguages, buildEnglishTsQuery } = require('../src/corpus');
+  assert.deepEqual(detectQueryLanguages('What is Karma Phala Tyaga?'), ['ENG', '']);
+  assert.deepEqual(detectQueryLanguages('భక్తి మార్గం అంటే ఏమిటి?'), ['TEL']);
+  assert.deepEqual(detectQueryLanguages('ഭക്തി മാർഗം'), ['MAM']);
+  assert.deepEqual(detectQueryLanguages('भक्ति क्या है?'), ['HIN', 'SAN']);
+
+  // Pure standalone numbers like "100" must not pollute lexical tsquery
+  const tsq = buildEnglishTsQuery('I broke 100 coconuts for God and suffered in life');
+  assert.doesNotMatch(tsq, /\b100\b/);
+  assert.match(tsq, /coconuts/);
+
+  const reader = new CorpusReader();
+  const fullDoc = 'Unit 1 Swami reply about karma. [Devotee Question 2: What about food?] Unit 2 Swami reply about food.';
+  const u1Start = 0;
+  const u1End = fullDoc.indexOf(' [Devotee');
+  const u2Start = fullDoc.indexOf('Unit 2');
+  const u2End = fullDoc.length;
+  let capturedParams = null;
+  reader.holder.pool = {
+    query: async (_sql, params) => {
+      capturedParams = params;
+      // Simulate DB returning both adjacent passages if filter wasn't applied; JS guard must also enforce unit boundary.
+      return {
+        rows: [
+          { sourceId: 'd1', passageIndex: 0, answerUnitId: 'd1:reply:1', excerpt: fullDoc.slice(u1Start, u1End), start: u1Start, end: u1End, title: 'Multi-QA', metadata: {}, sourceGroup: 'd1', sourceOrder: 1, sourceAnswer: fullDoc },
+          { sourceId: 'd1', passageIndex: 1, answerUnitId: 'd1:reply:2', excerpt: fullDoc.slice(u2Start, u2End), start: u2Start, end: u2End, title: 'Multi-QA', metadata: {}, sourceGroup: 'd1', sourceOrder: 1, sourceAnswer: fullDoc },
+        ],
+      };
+    },
+  };
+  const [expanded] = await reader.expandEvidence({ sourceId: 'd1', passageIndex: 0, answerUnitId: 'd1:reply:1' }, 1, 2800);
+  assert.equal(capturedParams[3], 'd1:reply:1');
+  assert.equal(expanded.excerpt, 'Unit 1 Swami reply about karma.');
+  assert.doesNotMatch(expanded.excerpt, /Devotee Question 2|Unit 2/);
+});
+
+test('searchProbe uses direct $1::vector HNSW ordering, dynamic ef_search, and two-stage ParadeDB BM25 CTEs', async () => {
+  const reader = new CorpusReader({ connectionString: 'postgresql://user:pass@localhost/db' });
+  reader.detectCapabilities = async () => ({
+    hasParadeBm25: true,
+    hasFullText: true,
+    hasPassEn: true,
+    hasRecordsEn: true,
+    hasDiscEn: true,
+    hasAnswerUnitEng: true,
+    hasRecordTitleEng: true,
+  });
+  const executed = [];
+  reader.pool = () => ({
+    async connect() {
+      return {
+        async query(sql) {
+          executed.push(String(sql));
+          return { rows: [] };
+        },
+        release() {},
+      };
+    },
+  });
+  await reader.searchProbe(new Array(4).fill(0.1), 'breaking coconuts offering karma', { channelLimit: 50, resultLimit: 40 });
+  assert.ok(executed.some((sql) => /SET LOCAL hnsw\.ef_search = 170/.test(sql)));
+  const mainSql = executed.find((sql) => sql.includes('dense_raw AS MATERIALIZED'));
+  assert.ok(mainSql);
+  assert.match(mainSql, /dense_raw AS MATERIALIZED \(\s*SELECT p\.source_id, p\.passage_index, p\.embedding <=> \$1::vector AS dist\s*FROM semantic_qa\.passages p\s*ORDER BY p\.embedding <=> \$1::vector LIMIT \(\$3 \* 3\)/);
+  assert.match(mainSql, /discovery_dense_raw AS MATERIALIZED \(\s*SELECT d\.source_id, d\.answer_unit_id, d\.discovery_index, d\.discovery_kind, d\.embedding <=> \$1::vector AS dist\s*FROM semantic_qa\.discovery_passages d\s*ORDER BY d\.embedding <=> \$1::vector LIMIT \(\$3 \* 3\)/);
+  assert.match(mainSql, /bm25_passages_raw AS MATERIALIZED/);
+  assert.match(mainSql, /bm25_records_raw AS MATERIALIZED/);
+});

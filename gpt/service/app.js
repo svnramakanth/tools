@@ -80,6 +80,7 @@ function createAskServiceApp({
   indexConnection,
   geminiApiKey,
   cloudModel = DEFAULT_SETTINGS.cloudModel,
+  plannerModel = '',
   contextTokens = 32768,
   minSimilarity = null,
   embedder = null,
@@ -109,9 +110,12 @@ function createAskServiceApp({
     ...DEFAULT_SETTINGS,
     provider: 'gemini',
     profile: 'website',
+    answerStyle: 'strict_swami',
     cloudModel,
+    ...(String(plannerModel || '').trim() ? { plannerModel: String(plannerModel).trim() } : {}),
     geminiApiKey: String(geminiApiKey || '').trim(),
-    contextTokens: Number(contextTokens) || 16384,
+    contextTokens: Number(contextTokens) || 32768,
+    responseTemperature: 0.1,
     indexConnection: typeof indexConnection === 'string'
       ? { ...DEFAULT_SETTINGS.indexConnection, connectionString: indexConnection }
       : (indexConnection || DEFAULT_SETTINGS.indexConnection),
@@ -173,7 +177,6 @@ function createAskServiceApp({
     const body = req.body || {};
     const turnId = String(body.turnId || '').trim();
     const question = String(body.question || '').trim();
-    const mode = body.mode === 'exact' ? 'exact' : 'explain';
     if (!turnId || turnId.length > 120) return res.status(400).json({ error: 'turnId is required' });
     if (!question || question.length > MAX_QUESTION_CHARS) {
       return res.status(400).json({ error: `Question must be 1–${MAX_QUESTION_CHARS} characters` });
@@ -231,9 +234,12 @@ function createAskServiceApp({
       }),
     });
 
+    // Live website (universal-spirituality.in) is locked to strict Straight Swami Knowledge only:
+    // no user creative-freedom or paraphrasing toggle (body.mode is intentionally ignored).
     const turnSettings = {
       ...baseSettings,
-      responseTemperature: mode === 'exact' ? 0.1 : 0.15,
+      answerStyle: 'strict_swami',
+      responseTemperature: 0.1,
     };
 
     try {

@@ -119,12 +119,15 @@ async function main() {
     return { ms: r.ms, note: `${r.answerMode}` };
   });
 
-  await record('2. Emotional check-in (social routing)', async () => {
+  await record('2. Emotional distress scenario (direct Swami guidance + Pravritti mantra, zero therapy filler)', async () => {
     const r = await streamTurn(`/conversations/${lifeChatId}/messages`, {
-      content: "I've had a really exhausting week and honestly just needed someone to talk to.",
+      content: "I've had a really exhausting week and have been suffering a lot with no peace of mind.",
     });
-    if (r.abstained || r.totalSources !== 0) throw new Error(`Expected warm social reply without sources, got sources=${r.totalSources}`);
-    return { ms: r.ms, note: `mode=${r.answerMode}` };
+    if (r.abstained || r.citedCount < 1) throw new Error(`Expected grounded Swami guidance, got cited=${r.citedCount}, abstained=${r.abstained}`);
+    const content = String(r.answer?.content || '');
+    if (!/^According to Shri Datta Swami,\s/u.test(content)) throw new Error('Missing mandatory "According to Shri Datta Swami, " opening');
+    if (!content.includes('Shri Aanjaneya Shri Subrahmanya')) throw new Error('Missing Pravritti mahaa mantra guidance');
+    return { ms: r.ms, note: `cited=${r.citedCount}, domain=${r.done?.stats?.knowledgeDomain}` };
   });
 
   await record('3. Real-life workplace dilemma (grounded + auto-title)', async () => {
@@ -149,9 +152,9 @@ async function main() {
     return { ms: r.ms, note: `cited=${r.citedCount}, probes=${r.probes.length}` };
   });
 
-  await record('5. Meta turn (short daily reminders, zero DB retrieval)', async () => {
+  await record('5. Meta turn (shorter summary of prior Swami answer, zero DB retrieval)', async () => {
     const r = await streamTurn(`/conversations/${lifeChatId}/messages`, {
-      content: 'Turn that into 3 brief daily reminders I can read before work.',
+      content: 'Make that shorter please.',
     });
     if (r.probes.length !== 0) throw new Error(`Expected 0 DB probes for meta turn, got ${r.probes.length}`);
     return { ms: r.ms, note: `probes=0, cited=${r.citedCount}` };

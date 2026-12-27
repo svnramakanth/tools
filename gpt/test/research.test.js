@@ -314,10 +314,10 @@ test('direct advice planning always searches the actual user question first', ()
   ]);
 });
 
-test('permission-seeking practical questions use the broader advice flow', () => {
+test('permission-seeking practical questions preserve clean unpolluted probes', () => {
   const objective = fallbackObjective('I want promotion in my job can I ask God for boon?');
   assert.equal(objective.intent, 'advice');
-  assert.equal(objective.probes.length, 4);
+  assert.equal(objective.probes.length, 1);
   assert.equal(objective.probes[0].text, 'I want promotion in my job can I ask God for boon?');
 });
 
@@ -448,7 +448,7 @@ test('top semantic question anchors remain available for exact-answer verificati
   assert.equal(merged[1].protectedSemanticAnchor, true);
 });
 
-test('standalone practical questions use four deterministic semantic probes without a Qwen planning call', async () => {
+test('standalone practical questions preserve clean unpolluted heuristic probe without a Qwen planning call', async () => {
   const originalChatJson = ollama.chatJson;
   let calls = 0;
   ollama.chatJson = async () => { calls += 1; return { value: {
@@ -462,8 +462,7 @@ test('standalone practical questions use four deterministic semantic probes with
     assert.equal(calls, 0);
     assert.equal(planned.objective.standalone_question, question);
     assert.equal(planned.objective.probes[0].text, question);
-    assert.equal(planned.objective.probes.length, 4);
-    assert.match(planned.objective.probes[1].text, /Governing spiritual principle/u);
+    assert.equal(planned.objective.probes.length, 1);
   } finally { ollama.chatJson = originalChatJson; }
 });
 
@@ -717,7 +716,7 @@ test('ResearchEngine streams grounded conversational turns against answer-unit-v
       },
       emit: (type, payload) => events.push({ type, payload }),
     });
-    assert.equal(out.answer, 'As per Shri Datta Swami, God enters a human body [1].');
+    assert.equal(out.answer, 'According to Shri Datta Swami, God enters a human body [1].');
     assert.equal(out.sources[0].sourceId, 'discourse:10');
     assert.equal(out.sources[0].cited, true);
     assert.ok(events.some((e) => e.type === 'delta'));
@@ -726,14 +725,16 @@ test('ResearchEngine streams grounded conversational turns against answer-unit-v
   }
 });
 
-test('filterRelevantCandidates drops low-similarity unrelated noise while keeping semantic or lexical matches', () => {
+test('filterRelevantCandidates drops low-similarity unrelated noise while keeping semantic or grounded lexical matches', () => {
   const filtered = filterRelevantCandidates([
     { sourceId: 'noise:1', similarity: 0.48, lexicalScore: 0.01, channels: ['dense'] },
     { sourceId: 'semantic:2', scores: { denseSimilarity: 0.54, lexical: 0 }, channels: ['dense'] },
-    { sourceId: 'lex:3', similarity: 0.22, lexicalScore: 0.09, channels: ['passage_lexical'] },
-    { sourceId: 'title:4', similarity: 0.15, lexicalScore: 0, channels: ['title_discovery'] },
+    { sourceId: 'lex-low:3', similarity: 0.22, lexicalScore: 0.09, channels: ['passage_lexical'] },
+    { sourceId: 'lex-ok:4', similarity: 0.44, lexicalScore: 0.09, channels: ['passage_lexical'] },
+    { sourceId: 'title-low:5', similarity: 0.15, lexicalScore: 0, channels: ['title_discovery'] },
+    { sourceId: 'exact:6', similarity: 0.30, lexicalScore: 0, channels: ['exact_phrase'] },
   ]);
-  assert.deepEqual(filtered.map((item) => item.sourceId), ['semantic:2', 'lex:3', 'title:4']);
+  assert.deepEqual(filtered.map((item) => item.sourceId), ['semantic:2', 'lex-ok:4', 'exact:6']);
 });
 
 test('simple standalone greetings stream instantly without waiting for cold LLM disk load', async () => {
@@ -764,16 +765,16 @@ test('finalizeStreamedCitations splits comma-separated multi-citations like [1, 
   assert.equal(out.sources[1].sourceId, 's3');
 });
 
-test('pruneDistractorCandidates drops weak dense-only distractors when >= 3 lexical anchors exist', () => {
+test('pruneDistractorCandidates preserves strong dense semantic matches (0.50-0.64) while dropping weak < 0.46 noise', () => {
   const pruned = pruneDistractorCandidates([
     { sourceId: 'a', similarity: 0.61, lexicalScore: 0.4, channels: ['dense', 'passage_lexical'] },
     { sourceId: 'b', similarity: 0.57, lexicalScore: 0.03, channels: ['dense', 'question_discovery_lexical'] },
     { sourceId: 'c', similarity: 0.52, lexicalScore: 0.1, channels: ['dense', 'passage_lexical'] },
     { sourceId: 'weakLexNoise', similarity: 0.43, lexicalScore: 0.08, channels: ['passage_lexical'] },
-    { sourceId: 'distractor', similarity: 0.54, lexicalScore: 0, channels: ['dense'] },
+    { sourceId: 'semanticMatch', similarity: 0.54, lexicalScore: 0, channels: ['dense'] },
     { sourceId: 'strongDense', similarity: 0.68, lexicalScore: 0, channels: ['dense'] },
   ]);
-  assert.deepEqual(pruned.map((x) => x.sourceId), ['a', 'b', 'c', 'strongDense']);
+  assert.deepEqual(pruned.map((x) => x.sourceId), ['a', 'b', 'c', 'semanticMatch', 'strongDense']);
 });
 
 test('buildConversationalMessages system prompt stays domain-general without hardcoded topic examples', () => {
@@ -865,7 +866,7 @@ test('ResearchEngine streams grounded conversational answers via Gemini Cloud wh
       },
       emit: (type, payload) => events.push({ type, payload }),
     });
-    assert.equal(out.answer, 'As per Shri Datta Swami, God incarnates in human form [1].');
+    assert.equal(out.answer, 'According to Shri Datta Swami, God incarnates in human form [1].');
     assert.equal(out.stats.provider, 'gemini');
     assert.equal(out.stats.modelTag, 'gemini-2.5-flash');
     assert.ok(hitUrls.some((u) => u.endsWith('/api/embed')));
@@ -1050,14 +1051,14 @@ test('verbatim mode filters irrelevant candidates and runs verifyExactAnswers on
   }
 });
 
-test('real-life personal situation distills corpus-native spiritual probes, preserves memory, and grounds guidance strictly in Swami corpus', async () => {
-  const { buildConversationalMessages, isMetaConversationTurn } = require('../src/research');
+test('real-life personal situation distills corpus-native spiritual probes, omits therapy framing, starts with According to Shri Datta Swami, and appends Pravritti mantra', async () => {
+  const { buildConversationalMessages, isMetaConversationTurn, WORLDLY_MANTRA_GUIDANCE } = require('../src/research');
   const { isPlaceholderTitle } = require('../src/store');
   assert.equal(isPlaceholderTitle('Hi'), true);
   assert.equal(isPlaceholderTitle('New conversation'), true);
   assert.equal(isPlaceholderTitle('Workplace unfairness and devotion'), false);
   assert.equal(isMetaConversationTurn("Explain that like I'm 10", { messages: [{ role: 'assistant', content: 'x' }], priorEvidence: [{ sourceId: 's1' }] }), true);
-  assert.equal(isMetaConversationTurn('Turn that into daily reminders', { messages: [{ role: 'assistant', content: 'x' }], priorEvidence: [{ sourceId: 's1' }] }), true);
+  assert.equal(isMetaConversationTurn('Turn that into daily reminders', { messages: [{ role: 'assistant', content: 'x' }], priorEvidence: [{ sourceId: 's1' }] }), false);
   assert.equal(isMetaConversationTurn('Briefly compare Pravritti and Nivritti.', { messages: [{ role: 'assistant', content: "Namaste! I'm **Datta Swami GPT**." }], priorEvidence: [] }), false);
   assert.equal(isMetaConversationTurn('Briefly compare Pravritti and Nivritti.', { messages: [{ role: 'assistant', content: 'Long prior answer...' }], priorEvidence: [{ sourceId: 's1' }] }), false);
   assert.equal(isMetaConversationTurn('Make that shorter please', { messages: [{ role: 'assistant', content: 'Long prior answer...' }], priorEvidence: [{ sourceId: 's1' }] }), true);
@@ -1087,21 +1088,22 @@ test('real-life personal situation distills corpus-native spiritual probes, pres
           message: {
             content: JSON.stringify({
               turn_kind: 'corpus_guidance',
+              knowledge_domain: 'pravritti',
               needs_retrieval: true,
               standalone_question: 'How should I handle workplace unfairness and bitterness spiritually?',
               chat_title: 'Workplace unfairness and devotion',
               probes: ['Nishkama Karma devotion without aspiration for fruit', 'controlling anger jealousy patience workplace'],
-              response_depth: 'balanced',
               user_situation: 'Passed over for a promotion at work and feeling bitter',
               preferences: ['practical guidance'],
             }),
           },
         }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
-      assert.match(body.messages[0].content, /Passed over for a promotion at work/);
+      assert.doesNotMatch(body.messages[0].content, /User's life situation:/);
       assert.match(body.messages[0].content, /STRICT SWAMI-ONLY GROUNDING/);
+      assert.match(body.messages[0].content, /According to Shri Datta Swami,/);
       return new Response(
-        `${JSON.stringify({ message: { content: 'It is understandable to feel hurt. Shri Datta Swami teaches that pure devotion has no aspiration for worldly fruit [1].' }, done: true, prompt_eval_count: 420, eval_count: 35 })}\n`,
+        `${JSON.stringify({ message: { content: 'According to Shri Datta Swami, pure devotion has no aspiration for worldly fruit [1].' }, done: true, prompt_eval_count: 420, eval_count: 35 })}\n`,
         { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } },
       );
     }
@@ -1139,9 +1141,10 @@ test('real-life personal situation distills corpus-native spiritual probes, pres
     });
     assert.ok(searchedQueries.some((q) => /Nishkama Karma/i.test(q)), 'Must search distilled spiritual principles');
     assert.equal(out.suggestedTitle, 'Workplace unfairness and devotion');
-    assert.equal(out.memory.userSituation, 'Passed over for a promotion at work and feeling bitter');
-    assert.deepEqual(out.memory.preferences, ['practical guidance']);
+    assert.equal(out.stats.knowledgeDomain, 'pravritti');
+    assert.match(out.answer, /^According to Shri Datta Swami,/);
     assert.match(out.answer, /\[1\]/);
+    assert.ok(out.answer.includes(WORLDLY_MANTRA_GUIDANCE));
 
     const followPrompt = buildConversationalMessages({
       question: 'Give me a short summary',
@@ -1150,18 +1153,18 @@ test('real-life personal situation distills corpus-native spiritual probes, pres
       needsRetrieval: false,
       responseDepth: 'brief',
     });
-    assert.match(followPrompt[0].content, /Passed over for a promotion/);
-    assert.match(followPrompt[0].content, /concise, focused/);
+    assert.match(followPrompt[0].content, /concise and faithful/);
   } finally {
     global.fetch = originalFetch;
   }
 });
 
-test('social emotional check-in replies warmly without abstaining or inventing Swami quotes', async () => {
+test('personal emotional distress scenario routes straight to Swami corpus retrieval with zero therapy filler and appends Pravritti mantra', async () => {
+  const { WORLDLY_MANTRA_GUIDANCE } = require('../src/research');
   const originalFetch = global.fetch;
   let chatCallIndex = 0;
   let searchCalled = false;
-  global.fetch = async (url) => {
+  global.fetch = async (url, init) => {
     const u = String(url);
     if (u.endsWith('/api/tags')) {
       return new Response(JSON.stringify({ models: [
@@ -1169,18 +1172,24 @@ test('social emotional check-in replies warmly without abstaining or inventing S
         { name: 'qwen2.5:7b', digest: 'qwen-digest', size: 4700 },
       ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
+    if (u.endsWith('/api/embed')) {
+      const body = JSON.parse(init.body);
+      return new Response(JSON.stringify({ embeddings: body.input.map(() => [0.2, 0.3, 0.4]) }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      });
+    }
     if (u.endsWith('/api/chat')) {
       chatCallIndex += 1;
       if (chatCallIndex === 1) {
         return new Response(JSON.stringify({
           message: {
             content: JSON.stringify({
-              turn_kind: 'social',
-              needs_retrieval: false,
-              standalone_question: 'Feeling exhausted this week',
-              chat_title: 'Exhausting week check-in',
-              probes: ['peace of mind'],
-              response_depth: 'brief',
+              turn_kind: 'corpus_guidance',
+              knowledge_domain: 'pravritti',
+              needs_retrieval: true,
+              standalone_question: 'How to attain peace of mind during exhaustion and worldly stress?',
+              chat_title: 'Peace of mind during stress',
+              probes: ['peace of mind stress worldly exhaustion', 'detachment suffering mind control'],
               user_situation: 'Having an exhausting week',
               preferences: [],
             }),
@@ -1188,7 +1197,7 @@ test('social emotional check-in replies warmly without abstaining or inventing S
         }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
       return new Response(
-        `${JSON.stringify({ message: { content: "I'm sorry it's been such an exhausting week. Whenever you're ready, feel free to share what's on your mind." }, done: true })}\n`,
+        `${JSON.stringify({ message: { content: 'According to Shri Datta Swami, peace of mind comes by surrendering the fruit of work to God [1].' }, done: true })}\n`,
         { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } },
       );
     }
@@ -1199,21 +1208,37 @@ test('social emotional check-in replies warmly without abstaining or inventing S
       retrievalSchemaVersion: 'answer-unit-v7', embeddingFormatVersion: 'generic-contextual-v4',
       embeddingModel: 'bge-m3', embeddingModelDigest: 'bge-digest', embeddingDimension: 3, recordCount: 100,
     } }),
-    searchProbe: async () => { searchCalled = true; return []; },
+    currentContract: async () => ({
+      retrievalSchemaVersion: 'answer-unit-v7', embeddingFormatVersion: 'generic-contextual-v4',
+      embeddingModel: 'bge-m3', embeddingModelDigest: 'bge-digest', embeddingDimension: 3, recordCount: 100,
+    }),
+    searchProbe: async () => {
+      searchCalled = true;
+      return [{
+        sourceId: 'qa:peace1', sourceGroup: 'qa:peace1', passageIndex: 0,
+        start: 0, end: 60, excerpt: 'Peace of mind comes by surrendering the fruit of work to God.',
+        title: 'Peace of mind', metadata: { source_type: 'qa' },
+        similarity: 0.85, lexicalScore: 0.4, channels: ['dense'],
+      }];
+    },
+    fuseProbeResults: (rowsList) => rowsList.flatMap((r) => r.rows).map((item, i) => ({ ...item, key: `${item.sourceId}:${item.passageIndex}`, retrievalRank: i + 1 })),
+    expandDistinctSources: async (items) => items,
+    validateEvidence: async () => true,
   };
   const engine = new ResearchEngine({ corpus, onCheckpoint: async () => {} });
   try {
     const out = await engine.run({
-      turnId: 'turn-social',
-      question: "I've had a really exhausting week and just wanted to talk",
+      turnId: 'turn-distress',
+      question: "I've had a really exhausting week and need peace of mind",
       context: { messages: [], priorEvidence: [], memory: {} },
       settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', chatModel: 'qwen2.5:7b', embeddingModel: 'bge-m3', contextTokens: 16384, responseTemperature: 0.5 },
     });
-    assert.equal(searchCalled, false);
-    assert.equal(out.stats.answerMode, 'social');
+    assert.equal(searchCalled, true);
+    assert.equal(out.stats.answerMode, 'straight-swami-knowledge');
+    assert.equal(out.stats.knowledgeDomain, 'pravritti');
     assert.equal(out.stats.abstained, false);
-    assert.equal(out.memory.userSituation, 'Having an exhausting week');
-    assert.match(out.answer, /exhausting week/i);
+    assert.match(out.answer, /^According to Shri Datta Swami,/);
+    assert.ok(out.answer.includes(WORLDLY_MANTRA_GUIDANCE));
   } finally {
     global.fetch = originalFetch;
   }

@@ -1,6 +1,6 @@
 const { foldDiacritics } = require('./corpus');
 
-const ABSTENTION = 'I could not find enough directly supporting evidence in the local corpus to answer this accurately.';
+const ABSTENTION = 'I could not find a directly supporting answer in Shri Datta Swami\'s recorded teachings for this question.';
 
 function topicLabelSchema(count) {
   return {
@@ -207,6 +207,30 @@ const extractiveVerificationSchema = {
   required: ['judgments'],
 };
 
+const candidateSelectionSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    answerable: { type: 'boolean' },
+    selections: {
+      type: 'array',
+      minItems: 0,
+      maxItems: 10,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          candidate_id: { type: 'string' },
+          role: { type: 'string', enum: ['direct_answer', 'governing_principle', 'qualification', 'analogy_proof', 'counterevidence'] },
+          covers: { type: 'string', maxLength: 100 },
+        },
+        required: ['candidate_id', 'role', 'covers'],
+      },
+    },
+  },
+  required: ['answerable', 'selections'],
+};
+
 function verificationSchemaFor(draft, simple = false) {
   const base = simple ? simpleVerificationSchema : verificationSchema;
   const claimCount = (draft.claims || []).length;
@@ -276,28 +300,28 @@ function evidenceBudgetForContext(value) {
     followupReviewed: 24,
     accepted: 56, selections: 24, verificationCandidates: 32,
     channelLimit: 120, resultLimit: 260, fuseLimit: 320, completeAnswerBatches: 4,
-    conversationalSources: 14, historyCharBudget: 16000, maxExcerptChars: 3600,
+    selectorCandidates: 40, conversationalSources: 10, historyCharBudget: 12000, maxExcerptChars: 2800,
   };
   if (context >= 16384) return {
     candidates: 240, reviewed: 128, reviewBatchSize: 64, questionExpansions: 56,
     followupReviewed: 24,
     accepted: 56, selections: 24, verificationCandidates: 32,
     channelLimit: 120, resultLimit: 260, fuseLimit: 320, completeAnswerBatches: 4,
-    conversationalSources: 8, historyCharBudget: 10000, maxExcerptChars: 2800,
+    selectorCandidates: 34, conversationalSources: 8, historyCharBudget: 8000, maxExcerptChars: 2400,
   };
   if (context >= 12288) return {
     candidates: 180, reviewed: 96, reviewBatchSize: 48, questionExpansions: 40,
     followupReviewed: 24,
     accepted: 40, selections: 20, verificationCandidates: 24,
     channelLimit: 80, resultLimit: 140, fuseLimit: 260, completeAnswerBatches: 3,
-    conversationalSources: 7, historyCharBudget: 8000, maxExcerptChars: 1900,
+    selectorCandidates: 26, conversationalSources: 7, historyCharBudget: 6000, maxExcerptChars: 1900,
   };
   return {
     candidates: 120, reviewed: 48, reviewBatchSize: 48, questionExpansions: 24,
     followupReviewed: 16,
     accepted: 24, selections: 12, verificationCandidates: 16,
     channelLimit: 60, resultLimit: 100, fuseLimit: 180, completeAnswerBatches: 2,
-    conversationalSources: 5, historyCharBudget: 5000, maxExcerptChars: 1600,
+    selectorCandidates: 18, conversationalSources: 5, historyCharBudget: 4000, maxExcerptChars: 1600,
   };
 }
 
@@ -697,12 +721,17 @@ function rerankBySourceQuestion(candidates, queryVector, titleVectors) {
     const questionSimilarity = bestSimilarity(titleVectors[index]);
     const passageRank = index + 1;
     const questionRank = rankByIndex.get(index) || candidates.length;
+    // Apply only a positive similarity-scaled boost for genuinely matching questions/titles so
+    // deep answers inside generic-titled multi-topic discourses are never penalized.
+    const qBoost = questionSimilarity >= 0.5
+      ? (1 / (60 + questionRank)) * Math.min(1, (questionSimilarity - 0.45) / 0.35)
+      : 0;
     return {
       ...candidate,
       scores: {
         ...(candidate.scores || {}),
         questionSimilarity,
-        questionRrf: (1 / (60 + passageRank)) + (1 / (60 + questionRank)),
+        questionRrf: (1 / (60 + passageRank)) + qBoost,
       },
     };
   }).sort((left, right) => Number(right.scores.questionRrf) - Number(left.scores.questionRrf) ||
@@ -953,6 +982,7 @@ module.exports = {
   simpleVerificationSchema,
   paragraphSelectionSchema,
   extractiveVerificationSchema,
+  candidateSelectionSchema,
   verificationSchemaFor,
   compact,
   answerStartIndex,
