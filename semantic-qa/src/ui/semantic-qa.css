@@ -2454,3 +2454,209 @@
   border-color: #cbd5e1 !important;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.06) !important;
 }
+
+/* ==========================================================================
+   Live Index Nuances & Telemetry Monitor
+   ========================================================================== */
+.semantic-qa .qa-monitor-bar {
+  border-color: rgba(124, 58, 237, 0.32);
+}
+
+.semantic-qa .qa-gpu-card {
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.semantic-qa .qa-toggle-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted, #cbd5e1);
+  cursor: pointer;
+}
+
+.semantic-qa .qa-nuance-section-label {
+  margin-top: 16px;
+  margin-bottom: 8px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #a78bfa;
+}
+
+.semantic-qa .qa-nuance-grid {
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+}
+
+.semantic-qa .qa-nuance-two-col {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+  margin-top: 4px;
+}
+
+.semantic-qa .qa-chip-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.semantic-qa .qa-metric-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  font-size: 12px;
+}
+
+.semantic-qa .qa-metric-chip small {
+  color: var(--muted, #94a3b8);
+}
+
+.semantic-qa .qa-pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.semantic-qa .qa-filter-pill {
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--muted, #cbd5e1);
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.semantic-qa .qa-filter-pill:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: #fff;
+}
+
+.semantic-qa .qa-filter-pill.active {
+  background: rgba(124, 58, 237, 0.28);
+  border-color: rgba(167, 139, 250, 0.6);
+  color: #f5f3ff;
+}
+
+.semantic-qa .qa-engine-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+}
+
+.semantic-qa .qa-engine-pill.bm25 {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #6ee7b7;
+}
+
+.semantic-qa .qa-engine-pill.hnsw {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(96, 165, 250, 0.45);
+  color: #93c5fd;
+}
+
+.semantic-qa .qa-engine-pill.gin,
+.semantic-qa .qa-engine-pill.trgm {
+  background: rgba(168, 85, 247, 0.16);
+  border-color: rgba(192, 132, 252, 0.45);
+  color: #d8b4fe;
+}
+
+.semantic-qa .qa-engine-pill.warn {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(251, 191, 36, 0.45);
+  color: #fcd34d;
+}
+
+.semantic-qa .qa-nuance-header-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 18px;
+  margin-bottom: 8px;
+}
+
+.semantic-qa .qa-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+}
+
+.semantic-qa .qa-nuance-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.semantic-qa .qa-nuance-table th,
+.semantic-qa .qa-nuance-table td {
+  padding: 8px 10px;
+  text-align: left;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  white-space: nowrap;
+}
+
+.semantic-qa .qa-nuance-table th {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted, #94a3b8);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.semantic-qa .qa-nuance-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.semantic-qa .qa-index-def-row td {
+  background: rgba(0, 0, 0, 0.25);
+  white-space: normal;
+}
+
+.semantic-qa .qa-index-def-code {
+  display: block;
+  font-size: 11px;
+  color: #cbd5e1;
+  word-break: break-all;
+}
+
+.semantic-qa .qa-progress-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.semantic-qa .qa-inline-ok,
+.semantic-qa .qa-text-ok {
+  color: #6ee7b7;
+  font-style: normal;
+  font-weight: 700;
+}
+
+.semantic-qa .qa-inline-warn,
+.semantic-qa .qa-text-warn {
+  color: #fcd34d;
+  font-style: normal;
+  font-weight: 700;
+}

@@ -1574,6 +1574,502 @@ function ManagedIndexScreen({ runtime }) {
   );
 }
 
+function formatCompactNumber(value) {
+  if (value == null || Number.isNaN(Number(value))) return '—';
+  return Number(value).toLocaleString();
+}
+
+function engineBadgeMeta(engine) {
+  switch (engine) {
+    case 'paradedb_bm25': return { label: 'ParadeDB BM25', cls: 'bm25' };
+    case 'pgvector_hnsw': return { label: 'pgvector HNSW', cls: 'hnsw' };
+    case 'gin_fts': return { label: 'GIN FTS', cls: 'gin' };
+    case 'gin_trgm': return { label: 'GIN Trigram', cls: 'trgm' };
+    case 'btree': return { label: 'B-Tree', cls: 'btree' };
+    default: return { label: engine || 'Index', cls: 'other' };
+  }
+}
+
+function DbNuancesPanel({ report, title, subtitle, localOllamaDigest }) {
+  const [engineFilter, setEngineFilter] = useState('all');
+  const [showDefs, setShowDefs] = useState(false);
+
+  if (!report) return null;
+  const counts = report.counts || {};
+  const corpus = report.corpus || {};
+  const sourceDelta = counts.sourceDocuments != null && counts.records != null
+    ? Number(counts.sourceDocuments) - Number(counts.records)
+    : null;
+  const digestMatch = localOllamaDigest && corpus.embeddingModelDigest
+    ? localOllamaDigest === corpus.embeddingModelDigest
+    : null;
+  const indexes = Array.isArray(report.indexes) ? report.indexes : [];
+  const filteredIndexes = engineFilter === 'all'
+    ? indexes
+    : indexes.filter((ix) => ix.engine === engineFilter);
+  const totalLangRecords = (report.languages || []).reduce((sum, item) => sum + Number(item.count || 0), 0);
+
+  return (
+    <div className="card qa-nuances-card">
+      <div className="qa-card-title">
+        <div>
+          <h3>{title}</h3>
+          <div className="hint">{subtitle || `PostgreSQL ${report.postgresVersion || '—'} · DB ${report.databaseName || '—'} (${report.databaseSize || '—'}) · semantic_qa schema ${report.semanticQaSize || '—'}`}</div>
+        </div>
+        <div className="qa-pill-row">
+          {(report.extensions || []).map((ext) => (
+            <span key={ext.name} className={`qa-engine-pill ${ext.name === 'pg_search' ? 'bm25' : ext.name === 'vector' ? 'hnsw' : 'gin'}`}>
+              {ext.name} {ext.version}
+            </span>
+          ))}
+          {!report.capabilities?.hasParadeBm25 ? (
+            <span className="qa-engine-pill warn">No ParadeDB BM25</span>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Contract & Integrity Strip */}
+      <div className="qa-nuance-section-label">Schema Contract &amp; Embedding Space</div>
+      <div className="qa-stat-grid qa-nuance-grid">
+        <div><span>Retrieval Schema</span><strong className="mono">{corpus.retrievalSchemaVersion || '—'}</strong></div>
+        <div><span>Embedding Format</span><strong className="mono">{corpus.embeddingFormatVersion || '—'}</strong></div>
+        <div><span>Embedding Model</span><strong>{corpus.embeddingModel || '—'} ({corpus.embeddingDimension || '—'}d)</strong></div>
+        <div>
+          <span>Model Digest</span>
+          <strong className="mono" title={corpus.embeddingModelDigest || ''}>
+            {corpus.embeddingModelDigest ? `${corpus.embeddingModelDigest.slice(0, 12)}…` : '—'}
+            {digestMatch === true ? <em className="qa-inline-ok"> ✓ matches local GPU</em> : null}
+            {digestMatch === false ? <em className="qa-inline-warn"> ! mismatch</em> : null}
+          </strong>
+        </div>
+        <div><span>Last Synced</span><strong>{corpus.lastSyncedAt ? new Date(corpus.lastSyncedAt).toLocaleString() : '—'}</strong></div>
+        <div>
+          <span>Checkpoint Cache</span>
+          <strong>{formatCompactNumber(counts.checkpointEmbeddings)} vectors</strong>
+        </div>
+      </div>
+
+      {/* Corpus & Chunking Nuances */}
+      <div className="qa-nuance-section-label">Corpus Coverage &amp; Chunking Granularity</div>
+      <div className="qa-stat-grid qa-nuance-grid">
+        <div>
+          <span>Source Projection</span>
+          <strong>
+            {counts.sourceDocuments != null ? formatCompactNumber(counts.sourceDocuments) : '—'}
+            {sourceDelta != null && sourceDelta !== 0 ? (
+              <em className={sourceDelta > 0 ? 'qa-inline-warn' : 'qa-inline-ok'}>
+                {' '}({sourceDelta > 0 ? `+${sourceDelta} unindexed` : `${sourceDelta}`})
+              </em>
+            ) : sourceDelta === 0 ? <em className="qa-inline-ok"> (100% synced)</em> : null}
+          </strong>
+        </div>
+        <div><span>Indexed Records</span><strong>{formatCompactNumber(counts.records)} ({formatCompactNumber(counts.publishedRecords)} live)</strong></div>
+        <div><span>Answer Passages</span><strong>{formatCompactNumber(counts.passages)} ({formatCompactNumber(counts.distinctPassageSources)} docs)</strong></div>
+        <div><span>Avg Passage Size</span><strong>{counts.avgPassageChars ? `${counts.avgPassageChars} chars` : '—'}</strong></div>
+        <div><span>Answer Units</span><strong>{formatCompactNumber(counts.answerUnits)}</strong></div>
+        <div><span>Discovery Vectors</span><strong>{formatCompactNumber(counts.discoveryPassages)}</strong></div>
+        <div><span>Source Aliases</span><strong>{formatCompactNumber(counts.sourceAliases)}</strong></div>
+        <div>
+          <span>Null Embeddings</span>
+          <strong className={Number(counts.nullPassageEmbeddings) > 0 ? 'qa-text-warn' : 'qa-text-ok'}>
+            {formatCompactNumber(counts.nullPassageEmbeddings)}
+          </strong>
+        </div>
+      </div>
+
+      {/* Language & Discovery Breakdown */}
+      <div className="qa-nuance-two-col">
+        <div>
+          <div className="qa-nuance-section-label">Language Distribution</div>
+          <div className="qa-chip-metrics">
+            {(report.languages || []).map((item) => {
+              const pct = totalLangRecords > 0 ? ((Number(item.count) / totalLangRecords) * 100).toFixed(1) : '0';
+              return (
+                <div key={item.language} className="qa-metric-chip">
+                  <span className="mono">{item.language}</span>
+                  <strong>{formatCompactNumber(item.count)}</strong>
+                  <small>{pct}%</small>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+        <div>
+          <div className="qa-nuance-section-label">Discovery Passage Kinds</div>
+          <div className="qa-chip-metrics">
+            {(report.discoveryKinds || []).map((item) => (
+              <div key={item.kind} className="qa-metric-chip">
+                <span className="mono">{item.kind}</span>
+                <strong>{formatCompactNumber(item.count)}</strong>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Alerts: Orphan Stage Tables / Long-Running Transactions */}
+      {(report.stageTables || []).length > 0 ? (
+        <div className="alert warn" style={{ marginTop: 14 }}>
+          <strong>Staging tables present ({report.stageTables.length}):</strong>{' '}
+          {report.stageTables.map((t) => `${t.tableName} (${t.totalSize})`).join(', ')}
+        </div>
+      ) : null}
+      {(report.activeTransactions || []).some((t) => t.state === 'idle in transaction' && Number(t.xactAgeSec) > 30) ? (
+        <div className="alert warn" style={{ marginTop: 10 }}>
+          <strong>Long-running idle-in-transaction detected:</strong>{' '}
+          {report.activeTransactions
+            .filter((t) => t.state === 'idle in transaction' && Number(t.xactAgeSec) > 30)
+            .map((t) => `PID ${t.pid} (${t.user}, ${Math.round(t.xactAgeSec)}s)`)
+            .join('; ')}
+        </div>
+      ) : null}
+
+      {/* Table Footprint & Vacuum/Analyze Health */}
+      <div className="qa-nuance-section-label">Table Footprint, Scan Ratios &amp; Analyze Health</div>
+      <div className="qa-table-wrap">
+        <table className="qa-nuance-table">
+          <thead>
+            <tr>
+              <th>Table</th>
+              <th>Live Tuples</th>
+              <th>Dead Tuples</th>
+              <th>Table Size</th>
+              <th>Indexes Size</th>
+              <th>Total</th>
+              <th>Seq / Idx Scans</th>
+              <th>Last Analyzed</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(report.tables || []).map((tbl) => (
+              <tr key={tbl.tableName}>
+                <td className="mono">{tbl.tableName}</td>
+                <td>{formatCompactNumber(tbl.liveTuples)}</td>
+                <td className={Number(tbl.deadTuples) > 5000 ? 'qa-text-warn' : ''}>{formatCompactNumber(tbl.deadTuples)}</td>
+                <td>{tbl.tableSize}</td>
+                <td>{tbl.indexesSize}</td>
+                <td><strong>{tbl.totalSize}</strong></td>
+                <td className="mono">{formatCompactNumber(tbl.seqScans)} / {formatCompactNumber(tbl.idxScans)}</td>
+                <td>{tbl.lastAnalyzedAt ? new Date(tbl.lastAnalyzedAt).toLocaleString() : '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Index Inventory (BM25 / HNSW / GIN / B-Tree) */}
+      <div className="qa-nuance-header-row">
+        <div className="qa-nuance-section-label" style={{ margin: 0 }}>
+          Physical Index Inventory ({filteredIndexes.length} / {indexes.length})
+        </div>
+        <div className="qa-pill-row">
+          {[
+            ['all', `All (${indexes.length})`],
+            ['paradedb_bm25', `BM25 (${report.capabilities?.paradeIndexCount || 0})`],
+            ['pgvector_hnsw', `HNSW (${report.capabilities?.hnswIndexCount || 0})`],
+            ['gin_fts', 'GIN FTS'],
+            ['gin_trgm', 'GIN Trigram'],
+            ['btree', 'B-Tree'],
+          ].map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className={`qa-filter-pill ${engineFilter === key ? 'active' : ''}`}
+              onClick={() => setEngineFilter(key)}
+            >
+              {label}
+            </button>
+          ))}
+          <button
+            type="button"
+            className={`qa-filter-pill ${showDefs ? 'active' : ''}`}
+            onClick={() => setShowDefs((v) => !v)}
+          >
+            {showDefs ? 'Hide SQL' : 'Show SQL'}
+          </button>
+        </div>
+      </div>
+      <div className="qa-table-wrap">
+        <table className="qa-nuance-table">
+          <thead>
+            <tr>
+              <th>Engine</th>
+              <th>Table</th>
+              <th>Index Name</th>
+              <th>Disk Size</th>
+              <th>Index Scans</th>
+              <th>Tuples Read</th>
+            </tr>
+          </thead>
+          <tbody>
+            {filteredIndexes.map((ix) => {
+              const badge = engineBadgeMeta(ix.engine);
+              return (
+                <React.Fragment key={`${ix.tableName}.${ix.indexName}`}>
+                  <tr>
+                    <td><span className={`qa-engine-pill ${badge.cls}`}>{badge.label}</span></td>
+                    <td className="mono">{ix.tableName}</td>
+                    <td className="mono">{ix.indexName}</td>
+                    <td><strong>{ix.size}</strong></td>
+                    <td className="mono">{formatCompactNumber(ix.scans)}</td>
+                    <td className="mono">{formatCompactNumber(ix.tuplesRead)}</td>
+                  </tr>
+                  {showDefs ? (
+                    <tr className="qa-index-def-row">
+                      <td colSpan={6}><code className="qa-index-def-code">{ix.indexDef}</code></td>
+                    </tr>
+                  ) : null}
+                </React.Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function LiveIndexMonitorSection({ runtime, settings }) {
+  const [monitor, setMonitor] = useState(null);
+  const [localNuances, setLocalNuances] = useState(null);
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [loading, setLoading] = useState(false);
+  const [monitorError, setMonitorError] = useState('');
+  const [activeView, setActiveView] = useState('all');
+  const indexConfigured = runtime.localIndex || connectionConfigured(settings.indexConnection);
+
+  const fetchAll = async ({ forceRemote = false } = {}) => {
+    setLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        ...(forceRemote ? { force: '1' } : {}),
+        ...(settings.ollamaBaseUrl ? { ollamaBaseUrl: settings.ollamaBaseUrl } : {}),
+      }).toString();
+      const [monRes, locRes] = await Promise.all([
+        api(runtime, `/index/live-monitor?${qs}`, { method: 'GET', timeoutMs: 20000 }),
+        indexConfigured
+          ? api(runtime, '/index/nuances', { body: { indexConnection: settings.indexConnection }, timeoutMs: 15000 }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      setMonitor(monRes);
+      if (locRes?.report) setLocalNuances(locRes.report);
+      setMonitorError('');
+    } catch (err) {
+      setMonitorError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void fetchAll({ forceRemote: false });
+  }, [runtime.apiBasePath, indexConfigured]);
+
+  useEffect(() => {
+    if (!autoRefresh) return undefined;
+    const timer = setInterval(() => {
+      void fetchAll({ forceRemote: false });
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [autoRefresh, runtime.apiBasePath, indexConfigured]);
+
+  const gpu = monitor?.localTelemetry?.gpu;
+  const ollamaLoaded = monitor?.localTelemetry?.ollamaLoaded || [];
+  const localBge = (monitor?.localTelemetry?.ollamaModels || []).find((m) => /^bge-m3(:|$)/.test(m.name));
+  const gpuJob = monitor?.gpuJob;
+  const prod = monitor?.production;
+  const prodSearch = prod?.searchService;
+  const prodAsk = prod?.askService;
+  const scheduler = prodSearch?.scheduler;
+  const embedLane = prodSearch?.embedLane;
+
+  return (
+    <div className="qa-stack" style={{ padding: 0 }}>
+      {/* Live Monitor Control Bar */}
+      <div className="card qa-monitor-bar">
+        <div className="qa-card-title" style={{ marginBottom: 0 }}>
+          <div>
+            <h3>Live Index Nuances &amp; Telemetry</h3>
+            <div className="hint">
+              Real-time monitoring for local GTX GPU embedding, ParadeDB BM25, pgvector HNSW, container load, and nightly sync
+              {monitor?.timestamp ? ` · updated ${new Date(monitor.timestamp).toLocaleTimeString()}` : ''}
+            </div>
+          </div>
+          <div className="toolbar">
+            <label className="qa-toggle-inline">
+              <input type="checkbox" checked={autoRefresh} onChange={(e) => setAutoRefresh(e.target.checked)} />
+              <span>Auto-refresh (5s)</span>
+            </label>
+            <button className="btn primary" type="button" disabled={loading} onClick={() => void fetchAll({ forceRemote: true })}>
+              {loading ? 'Refreshing…' : 'Refresh Now'}
+            </button>
+          </div>
+        </div>
+        <div className="qa-pill-row" style={{ marginTop: 12 }}>
+          {[
+            ['all', 'All Nuances'],
+            ['gpu', 'Local GPU Build'],
+            ['prod', 'Production VPS'],
+            ['local', 'Local DB'],
+          ].map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className={`qa-filter-pill ${activeView === key ? 'active' : ''}`}
+              onClick={() => setActiveView(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {monitorError ? <div className="alert warn" style={{ marginTop: 12 }}>{monitorError}</div> : null}
+      </div>
+
+      {/* 1. Local GPU Option-A Checkpoint Build & Hardware */}
+      {(activeView === 'all' || activeView === 'gpu') && (gpuJob || gpu) ? (
+        <div className="card qa-gpu-card">
+          <div className="qa-card-title">
+            <div>
+              <h3>
+                Local GPU Embedding Pipeline (Option-A)
+                {gpuJob?.active ? <span className="qa-status-pill" style={{ marginLeft: 10 }}><span className="qa-status-pill-dot" />Running on GPU</span> : null}
+                {gpuJob?.completed ? <span className="qa-status-pill" style={{ marginLeft: 10 }}>✓ Completed</span> : null}
+              </h3>
+              <div className="hint">
+                {gpu ? `${gpu.name} · ${gpu.utilizationPct}% util · ${gpu.memoryUsedMiB}/${gpu.memoryTotalMiB} MiB VRAM · ${gpu.temperatureC}°C · ${gpu.powerW}W` : 'GPU telemetry unavailable'}
+                {ollamaLoaded.length ? ` · Ollama: ${ollamaLoaded.map((m) => `${m.name} (${m.processor})`).join(', ')}` : ''}
+              </div>
+            </div>
+            {gpuJob?.etaMin != null && !gpuJob.completed ? (
+              <span className="badge" style={{ background: '#0369a1', color: '#fff' }}>
+                ETA ~{formatDuration(gpuJob.etaMin * 60)}
+              </span>
+            ) : null}
+          </div>
+
+          {gpuJob ? (
+            <>
+              <div className="qa-progress-block">
+                <div className="qa-phase-title">
+                  <strong>Overall Corpus Coverage (VPS + Local Reuse + GPU)</strong>
+                  <span>{formatCompactNumber(gpuJob.overallDone)} / {formatCompactNumber(gpuJob.overallTotal)} ({gpuJob.overallPercent}%)</span>
+                </div>
+                <div className="qa-progress"><span style={{ width: `${Math.min(100, gpuJob.overallPercent)}%` }} /></div>
+              </div>
+
+              <div className="qa-progress-block" style={{ marginTop: 12 }}>
+                <div className="qa-phase-title">
+                  <strong>Active GPU Queue</strong>
+                  <span>
+                    {formatCompactNumber(Math.max(gpuJob.gpuDone, gpuJob.gpuDoneEstimate || 0))} / {formatCompactNumber(gpuJob.gpuTarget)} ({gpuJob.gpuPercent}%)
+                    {gpuJob.gpuDoneEstimate && gpuJob.gpuDoneEstimate > gpuJob.gpuDone ? ' (live file estimate)' : ''}
+                  </span>
+                </div>
+                <div className="qa-progress"><span style={{ width: `${Math.min(100, gpuJob.gpuPercent)}%`, background: 'linear-gradient(90deg, #10b981, #34d399)' }} /></div>
+              </div>
+
+              <div className="qa-stat-grid qa-nuance-grid" style={{ marginTop: 14 }}>
+                <div><span>GPU Speed</span><strong>{gpuJob.ratePerSec ? `${gpuJob.ratePerSec} emb/s` : 'measuring…'}</strong></div>
+                <div><span>Elapsed</span><strong>{gpuJob.elapsedMin ? formatDuration(gpuJob.elapsedMin * 60) : '—'}</strong></div>
+                <div><span>VPS Pre-Existing</span><strong>{formatCompactNumber(gpuJob.vpsExisting)}</strong></div>
+                <div><span>Local DB Reused</span><strong>{formatCompactNumber(gpuJob.localReused)}</strong></div>
+                <div><span>Checkpoint TSV Size</span><strong>{gpuJob.tsvSizeMB} MB</strong></div>
+                <div><span>GPU Temp / Load</span><strong>{gpu ? `${gpu.temperatureC}°C · ${gpu.utilizationPct}%` : '—'}</strong></div>
+              </div>
+
+              {gpuJob.recentLogs?.length ? (
+                <details open style={{ marginTop: 14 }}>
+                  <summary className="qa-nuance-section-label" style={{ cursor: 'pointer', margin: 0 }}>Live GPU Worker Log</summary>
+                  <pre className="qa-log" style={{ marginTop: 8 }}>{gpuJob.recentLogs.join('\n')}</pre>
+                </details>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* 2. Production VPS Containers, Nightly Sync Scheduler & /embed Lane */}
+      {(activeView === 'all' || activeView === 'prod') && prod ? (
+        <>
+          <div className="card">
+            <div className="qa-card-title">
+              <div>
+                <h3>Production VPS Runtime &amp; Scheduler ({prod.host})</h3>
+                <div className="hint">
+                  {prod.ok
+                    ? `Live container health, Ollama CPU load, /embed lane, and nightly sync status · fetched ${new Date(prod.fetchedAt).toLocaleTimeString()}`
+                    : `Unable to reach production VPS: ${prod.error}`}
+                </div>
+              </div>
+              {scheduler ? (
+                <span className={`qa-status-pill ${scheduler.nightlyEnabled ? '' : 'warn'}`}>
+                  <span className="qa-status-pill-dot" />
+                  Nightly Sync: {scheduler.nightlyEnabled ? `Enabled (${String(scheduler.nightlyHourUtc).padStart(2, '0')}:${String(scheduler.nightlyMinuteUtc).padStart(2, '0')} UTC)` : 'Paused (waiting for Option-A)'}
+                </span>
+              ) : null}
+            </div>
+
+            {prod.ok ? (
+              <>
+                <div className="qa-table-wrap">
+                  <table className="qa-nuance-table">
+                    <thead>
+                      <tr>
+                        <th>Container</th>
+                        <th>Image</th>
+                        <th>Status</th>
+                        <th>CPU %</th>
+                        <th>Memory</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(prod.containers || []).map((c) => (
+                        <tr key={c.name}>
+                          <td className="mono"><strong>{c.name}</strong></td>
+                          <td className="mono">{c.image}</td>
+                          <td>{c.status}</td>
+                          <td className={parseFloat(c.cpu) > 100 ? 'qa-text-warn' : 'qa-text-ok'}><strong>{c.cpu}</strong></td>
+                          <td className="mono">{c.mem}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="qa-stat-grid qa-nuance-grid" style={{ marginTop: 14 }}>
+                  <div><span>GPT Service (usp-ask)</span><strong>{prodAsk?.ok ? `Ready · ${prodAsk.model}` : '—'}</strong></div>
+                  <div><span>GPT Active / Queued</span><strong>{prodAsk?.capacity ? `${prodAsk.capacity.active}/${prodAsk.capacity.maxConcurrent} active · ${prodAsk.capacity.queued} queued` : '—'}</strong></div>
+                  <div><span>Embed Lane Served</span><strong>{embedLane ? `${formatCompactNumber(embedLane.served)} reqs (${embedLane.active}/${embedLane.maxActive} active)` : '—'}</strong></div>
+                  <div><span>Embed Cache Hits / Misses</span><strong>{embedLane ? `${formatCompactNumber(embedLane.cacheHits)} / ${formatCompactNumber(embedLane.cacheMisses)}` : '—'}</strong></div>
+                  <div><span>Pending Auto-Sync</span><strong>{scheduler?.pendingAutoSync ? 'Yes (queued)' : 'None'}</strong></div>
+                  <div><span>VPS Active Sync Job</span><strong>{prodSearch?.job?.state === 'running' ? `Running (${prodSearch.job.progress?.processed || 0}/${prodSearch.job.progress?.total || '?'})` : (prodSearch?.job?.state || 'Idle')}</strong></div>
+                </div>
+              </>
+            ) : null}
+          </div>
+
+          {prod.ok && prod.db ? (
+            <DbNuancesPanel
+              report={prod.db}
+              title="Production ParadeDB & Vector Index Nuances (Live VPS)"
+              localOllamaDigest={localBge?.digest}
+            />
+          ) : null}
+        </>
+      ) : null}
+
+      {/* 3. Local Configured DB Nuances */}
+      {(activeView === 'all' || activeView === 'local') && localNuances ? (
+        <DbNuancesPanel
+          report={localNuances}
+          title="Local Configured Index Nuances"
+          localOllamaDigest={localBge?.digest}
+        />
+      ) : null}
+    </div>
+  );
+}
+
 function IndexScreen({ runtime, settings, runId }) {
   const [status, setStatus] = useState(null);
   const [job, setJob] = useState(null);
@@ -1747,6 +2243,7 @@ function IndexScreen({ runtime, settings, runId }) {
 
   return (
     <div className="qa-stack">
+      <LiveIndexMonitorSection runtime={runtime} settings={settings} />
       <div className="card">
         <div className="qa-card-title"><div><h3>Vector index</h3><div className="hint">{hasLiveIndex ? 'The current index stays active until the build completes.' : isSyncRunning ? 'The first index will become searchable when the build completes.' : 'Run a full rebuild to make the source documents searchable.'}</div></div><button className="btn" disabled={busy} onClick={refresh}>Refresh status</button></div>
         <StatusMessage status={message} />

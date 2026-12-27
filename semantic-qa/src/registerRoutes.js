@@ -19,6 +19,12 @@ const { LRUCache } = require('./distanceSearch');
 const { mixWebsiteResults, mixDistanceWebsiteResults, mixSemanticWebsiteResults } = require('./websiteResultMixing');
 const { DISCOURSE_ARCHIVE, matchesSourceType } = require('./sourceScope');
 const sourceTypes = require('./sourceTypes.json');
+const {
+  collectDbNuances,
+  collectLocalGpuTelemetry,
+  collectLocalGpuJob,
+  fetchRemoteProductionSnapshot,
+} = require('./indexMonitor');
 const { isLoopbackHost } = require('../../src/localAuth');
 const {
   buildLexicalQuery,
@@ -391,6 +397,40 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
         }
       }
       res.json({ ok: true, ...status, ...indexCompatibility(status) });
+    } catch (error) { routeError(res, error); }
+  });
+
+  router.post('/index/nuances', async (req, res) => {
+    const data = parseOrReply(z.object({ indexConnection: ConnectionSchema }), req.body, res);
+    if (!data) return;
+    try {
+      const report = await db.withPool(data.indexConnection, (pool) => collectDbNuances(pool));
+      res.json({ ok: true, report });
+    } catch (error) { routeError(res, error); }
+  });
+
+  router.get('/index/live-monitor', async (req, res) => {
+    const remoteIp = String(req.socket?.remoteAddress || '').replace(/^::ffff:/u, '');
+    if (remoteIp && !isLoopbackHost(remoteIp)) {
+      return res.status(403).json({ ok: false, error: 'Live index telemetry is available on loopback only.' });
+    }
+    const force = req.query?.force === '1' || req.query?.force === 'true';
+    const includeRemote = req.query?.remote !== '0';
+    const ollamaUrl = String(req.query?.ollamaBaseUrl || 'http://127.0.0.1:11434').trim();
+    try {
+      const [localTelemetry, gpuJob, production] = await Promise.all([
+        collectLocalGpuTelemetry(ollamaUrl),
+        collectLocalGpuJob(),
+        includeRemote ? fetchRemoteProductionSnapshot({ force }) : Promise.resolve(null),
+      ]);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        timestamp: new Date().toISOString(),
+        localTelemetry,
+        gpuJob,
+        production,
+      });
     } catch (error) { routeError(res, error); }
   });
 
