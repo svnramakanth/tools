@@ -766,17 +766,22 @@ async function loadSupportData(pool) {
   }
 
   const synonyms = new Map();
+  // Corpus-wide honorifics & highly polysemous words that cause noisy synonym floods if expanded
+  const SYNONYM_BLOCKLIST = new Set(['swami', 'being', 'mana']);
   const addSynEntry = (key, target) => {
     if (!key) return;
     if (!synonyms.has(key)) synonyms.set(key, []);
     const arr = synonyms.get(key);
     if (!arr.includes(target)) arr.push(target);
   };
-  const addSyn = (a, b) => {
+  const addSyn = (a, b, { maxTargetDfRatio = 1.0 } = {}) => {
     const ka = foldText(a).trim();
     const kb = foldText(b).trim();
     if (!ka || !kb || ka === kb || ka.includes(' ') || kb.includes(' ')) return;
-    if (exactDfMap.size > 0 && (exactDfMap.get(kb) || 0) < 2) return;
+    if (SYNONYM_BLOCKLIST.has(ka) || SYNONYM_BLOCKLIST.has(kb)) return;
+    const kbDf = exactDfMap.get(kb) || 0;
+    if (exactDfMap.size > 0 && kbDf < 2) return;
+    if (exactDfMap.size > 50 && maxTargetDfRatio < 1.0 && kbDf > totalDocs * maxTargetDfRatio) return;
     const skA = indicSkeleton(ka);
     const skB = indicSkeleton(kb);
     if (skA && skA.length >= 4 && skA === skB) return;
@@ -785,23 +790,8 @@ async function loadSupportData(pool) {
     if (stA && stA.length >= 3) addSynEntry(`~${stA}`, kb);
   };
 
-  try {
-    const { rows } = await pool.query(`
-      SELECT term, synonym FROM public.search_synonyms WHERE weight >= 0.8 AND category <> 'general' ORDER BY weight DESC
-    `);
-    for (const row of rows) addSyn(row.term, row.synonym);
-  } catch { /* public.search_synonyms optional */ }
-
-  try {
-    const { rows } = await pool.query(`
-      SELECT source_term, expanded_term, bidirectional FROM public.search_concept_graph WHERE enabled = true
-    `);
-    for (const row of rows) {
-      addSyn(row.source_term, row.expanded_term);
-      if (row.bidirectional) addSyn(row.expanded_term, row.source_term);
-    }
-  } catch { /* public.search_concept_graph optional */ }
-
+  // Seed curated domain clusters FIRST so exact spiritual equivalents (statue↔idol, pride↔ego,
+  // monk↔samnyasi/sanyasi, agni↔fire) always outrank lower-weight table entries.
   if (Array.isArray(EQUIVALENT_GROUPS)) {
     for (const group of EQUIVALENT_GROUPS) {
       for (const a of group) {
@@ -811,6 +801,26 @@ async function loadSupportData(pool) {
       }
     }
   }
+
+  try {
+    const { rows } = await pool.query(`
+      SELECT term, synonym, weight FROM public.search_synonyms WHERE weight >= 0.8 AND category <> 'general' ORDER BY weight DESC
+    `);
+    for (const row of rows) {
+      const w = Number(row.weight ?? 1.0);
+      addSyn(row.term, row.synonym, { maxTargetDfRatio: w < 0.9 ? 0.14 : 1.0 });
+    }
+  } catch { /* public.search_synonyms optional */ }
+
+  try {
+    const { rows } = await pool.query(`
+      SELECT source_term, expanded_term, bidirectional FROM public.search_concept_graph WHERE enabled = true
+    `);
+    for (const row of rows) {
+      addSyn(row.source_term, row.expanded_term, { maxTargetDfRatio: 0.25 });
+      if (row.bidirectional) addSyn(row.expanded_term, row.source_term, { maxTargetDfRatio: 0.25 });
+    }
+  } catch { /* public.search_concept_graph optional */ }
 
   const getIdf = (w) => {
     const df = Math.max(exactDfMap.get(w) || 0, Math.round((stemDfMap.get(lightStem(w)) || 0) * 0.7));
@@ -1037,13 +1047,23 @@ function fuseParadeChannels(channels, {
     // so superficially similar questions with unrelated answers (e.g. "Where can I meet X?" -> phone number)
     // cannot outrank documents whose actual answer directly addresses the query.
     const pvRaw = pv?.raw || 0;
+    const dvRaw = dv?.raw || 0;
     const pvCal = pv && pvRaw > 0.48 ? (((pvRaw - 0.48) / 0.35) * 1.95) + (pv.z * 0.68) : 0;
     const isRefOnly = Boolean(referenceOnlyIds && referenceOnlyIds.has(id));
-    const answerSupportFactor = isRefOnly ? 1.0 : ((!pv || pvRaw < 0.60) ? 0.68 : 1.0);
+    const hasLexSupport = Boolean(t || b || f || p);
+    // Dampen discovery/title similarity ONLY when it lacks both answer-passage support and lexical grounding
+    // (catches superficial off-topic Q&As without crushing direct Q&As whose answer passage fell below HNSW top-K).
+    const answerSupportFactor = isRefOnly
+      ? 1.0
+      : (pvRaw >= 0.55 || (dvRaw >= 0.66 && (hasLexSupport || pvRaw >= 0.50)) || dvRaw >= 0.71)
+        ? 1.0
+        : (hasLexSupport || pvRaw >= 0.50 || dvRaw >= 0.64)
+          ? 0.88
+          : 0.68;
     // Reference-only documents (books, miracles, events, songs) live in discovery_passages without
-    // passages rows; give them fair discovery weight without boosting off-topic Q&As whose answers missed HNSW.
-    const dvScale = isRefOnly ? 1.85 : 1.55;
-    const dvCal = dv && dv.raw > 0.48 ? ((((dv.raw - 0.48) / 0.35) * dvScale) + (dv.z * 0.50)) * (isRefOnly ? 1.0 : discVecMult) * answerSupportFactor : 0;
+    // passages rows; give direct Q&A discovery matches balanced weight while keeping answer passages primary.
+    const dvScale = isRefOnly ? 1.85 : 1.72;
+    const dvCal = dv && dvRaw > 0.48 ? ((((dvRaw - 0.48) / 0.35) * dvScale) + (dv.z * 0.50)) * (isRefOnly ? 1.0 : discVecMult) * answerSupportFactor : 0;
     const semDisMax = Math.max(pvCal, dvCal) + (0.36 * Math.min(pvCal, dvCal));
 
     // In semantic mode, penalize weakly-grounded lexical hits (<0.55) when strong vectors exist and BM25 is not a razor-sharp rare-phrase outlier
@@ -1853,12 +1873,16 @@ async function searchParadeDistanceV2(pool, support, {
   const topItem = topRescored[0];
   const topMatch = matches[0] || null;
   const topQuotesSatisfied = !quoted.length || (topMatch && quoted.every((q) => {
-    const qFold = foldText(q);
-    return foldText(`${topMatch.title || ''} ${topMatch.answer || ''}`).includes(qFold);
+    const qNorm = tokenizeAll(q).join(' ');
+    if (!qNorm) return true;
+    return tokenizeAll(`${topMatch.title || ''} ${topMatch.answer || ''}`).join(' ').includes(qNorm);
   }));
   const strongSingleTerm = termInfos.length === 1 && (topItem?.idfCov || 0) >= 0.85
     && Math.max(topMatch?.bm25DocScore || 0, topMatch?.bm25PassageScore || 0) >= 2.2;
-  const acceptedMatch = topMatch && topQuotesSatisfied
+  const multiTermCoverageOk = termInfos.length < 2 || quoted.length > 0
+    || (topItem?.exactTitle || 0) > 0
+    || (topItem?.idfCov || 0) >= 0.45;
+  const acceptedMatch = topMatch && topQuotesSatisfied && multiTermCoverageOk
     && (topMatch.bm25DocScore > 6 || topMatch.bm25PassageScore > 6 || (topItem?.exactTitle || 0) > 0 || strongSingleTerm)
     ? topMatch
     : null;
@@ -1975,11 +1999,12 @@ async function searchParadeHybrid(pool, {
   const semPhoneticBigrams = buildPhoneticBigrams(rawToks, exactDfMap, skelToWords, SEM_COMPOUND_MAX_DF, SEM_RARE_MAX_DF);
   const synBigrams = [];
   const seenSynBg = new Set();
+  const isSpecificForSynBigram = (tok) => exactDfMap.size <= 50 || (exactDfMap.get(tok) || 0) <= support.totalDocs * 0.15;
   for (let i = 0; i < qToks.length - 1; i += 1) {
     const a = qToks[i];
     const b = qToks[i + 1];
-    const aSyns = lookupSynonyms(synonyms, a, 1);
-    const bSyns = lookupSynonyms(synonyms, b, 1);
+    const aSyns = isSpecificForSynBigram(a) ? lookupSynonyms(synonyms, a, 1).filter(isSpecificForSynBigram) : [];
+    const bSyns = isSpecificForSynBigram(b) ? lookupSynonyms(synonyms, b, 1).filter(isSpecificForSynBigram) : [];
     for (const sa of aSyns) {
       const fwd = `${sa} ${b}`;
       const rev = `${b} ${sa}`;
@@ -2448,7 +2473,16 @@ async function searchParadeHybrid(pool, {
   // AND build rich ParadeDB-ordered matches!
   const rawSemSnippetTerms = normalizeSpiritual(question).split(/\s+/u).filter((w) => w.length > 2 || /^\d+$/.test(w) || w === 'om');
   const filteredSemSnippetTerms = rawSemSnippetTerms.filter((w) => !PARADE_STOPWORDS.has(w));
-  const snippetTerms = [...new Set(filteredSemSnippetTerms.length ? filteredSemSnippetTerms : rawSemSnippetTerms)];
+  const baseSnippetTerms = [...new Set(filteredSemSnippetTerms.length ? filteredSemSnippetTerms : rawSemSnippetTerms)];
+  const snippetSynExtras = [];
+  for (const t of qToks) {
+    if (isSpecificForSynBigram(t)) {
+      for (const s of lookupSynonyms(synonyms, t, 2)) {
+        if (!baseSnippetTerms.includes(s) && isSpecificForSynBigram(s)) snippetSynExtras.push(s);
+      }
+    }
+  }
+  const snippetTerms = [...baseSnippetTerms, ...new Set(snippetSynExtras)].slice(0, 14);
   const hybridRawToks = tokenizeAll(question);
   const hybridBigrams = new Set(buildSmartShingles(hybridRawToks).bigrams);
   const hybridTermInfos = qToks.map((t) => {
@@ -2460,8 +2494,13 @@ async function searchParadeHybrid(pool, {
         if (c.w && c.w !== t) variants.push(c.w);
       }
     }
+    const syns = new Set();
+    for (const s of lookupSynonyms(synonyms, t, 3)) {
+      syns.add(s);
+      syns.add(lightStem(s));
+    }
     const idf = support.getIdf ? support.getIdf(t) : 1;
-    return { tok: t, stem, skel, idf, variants, syns: [], isOov: false };
+    return { tok: t, stem, skel, idf, variants, syns, isOov: false };
   });
   const hybridMatcher = buildQueryMatcher(hybridTermInfos);
   const hybridTotalIdf = hybridTermInfos.reduce((sum, ti) => sum + ti.idf, 0) || 1;
@@ -2752,8 +2791,9 @@ async function searchParadeHybrid(pool, {
   //   top0 using a lower-ranked doc's logit!), plus tight multi-term lexical/phonetic grounding for Sanskrit.
   // - Otherwise (Indic scripts or fallback without reranker): proven core.js grounded abstention gate.
   const verifyQuotesOn = (m) => !hasQuoted || (m && quoted.every((q) => {
-    const qFold = foldText(q);
-    return foldText(`${m.title || ''} ${m.answer || ''}`).includes(qFold);
+    const qNorm = tokenizeAll(q).join(' ');
+    if (!qNorm) return true;
+    return tokenizeAll(`${m.title || ''} ${m.answer || ''}`).join(' ').includes(qNorm);
   }));
   let acceptedMatch = null;
   if (crossEncoderApplied && finalMatches.length) {

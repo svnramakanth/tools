@@ -415,10 +415,11 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
   }
   const isStrongParadeFallback = (item) => {
     if (!item) return false;
+    const maxVec = Math.max(item.passageSimilarity || 0, item.discoverySimilarity || 0);
     if (mode === 'semantic' && item.ceLogit != null) {
-      const maxVec = Math.max(item.passageSimilarity || 0, item.discoverySimilarity || 0);
       return item.ceLogit >= 2.15 || (item.ceLogit >= 0.50 && maxVec >= 0.63) || (item.ceLogit >= -0.05 && maxVec >= 0.75);
     }
+    if (mode === 'semantic' && maxVec >= 0.62) return true;
     return (item.bm25DocScore || 0) > 6 || (item.bm25PassageScore || 0) > 6;
   };
   const eligiblePrimaryAccepted = response.acceptedMatch && eligible(response.acceptedMatch)

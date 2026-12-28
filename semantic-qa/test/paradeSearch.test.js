@@ -714,4 +714,136 @@ test('stem-aware synonym lookup and synonym-bridged cross-encoder max-pooling br
   assert.ok(idolHit && statueHit);
   // Option 1: MiniLM cross-encoder is disabled by default (pure bge-m3 + ParadeDB + spiritual synonyms).
   assert.equal(res.crossEncoderApplied, false);
+  // Synonym terms must flow into highlightTerms so idol snippets center properly for statue queries.
+  assert.ok(idolHit.highlightTerms.includes('idol'), 'expected idol in highlightTerms for statue worship');
+});
+
+test('loadSupportData blocks noisy high-DF honorific synonyms and prioritizes curated pride/monk clusters', async () => {
+  const fillerDocs = Array.from({ length: 60 }, (_, idx) => ({
+    question: `Swami teaching ${idx}`,
+    parent_title: '',
+    ans: `Swami spoke about God, ego, pride, arrogance, samnyasi, sanyasi, monk, statue, idol, fire, agni in lesson ${idx}.`,
+  }));
+  const mockPool = {
+    async query(sql) {
+      if (sql.includes('SELECT question, parent_title, answer AS ans')) return { rows: fillerDocs };
+      if (sql.includes('search_synonyms')) {
+        return {
+          rows: [
+            { term: 'monk', synonym: 'swami', weight: 0.8 },
+            { term: 'pride', synonym: 'mana', weight: 0.8 },
+            { term: 'statue', synonym: 'idol', weight: 1.0 },
+          ],
+        };
+      }
+      if (sql.includes('search_concept_graph')) return { rows: [] };
+      return { rows: [] };
+    },
+  };
+  const support = await loadSupportData(mockPool);
+  const monkSyns = lookupSynonyms(support.synonyms, 'monk', 5);
+  assert.ok(!monkSyns.includes('swami'), `monk must never expand to corpus honorific swami: ${JSON.stringify(monkSyns)}`);
+  assert.ok(monkSyns.some((s) => s === 'samnyasi' || s === 'sanyasi'), `monk should expand to samnyasi/sanyasi: ${JSON.stringify(monkSyns)}`);
+  assert.deepEqual(lookupSynonyms(support.synonyms, 'swami', 5), [], 'swami must not expand via noisy synonyms');
+
+  const prideSyns = lookupSynonyms(support.synonyms, 'pride', 4);
+  assert.equal(prideSyns[0], 'ego', `pride must prioritize ego over noisy DB rows, got ${JSON.stringify(prideSyns)}`);
+  assert.ok(!prideSyns.includes('mana'), 'polysemous mana must be blocked');
+});
+
+test('fuseParadeChannels preserves direct high-dSim Q&As over zero-lexical tangential passages', () => {
+  const channels = {
+    title: [{ source_id: 'qa-ego', sc: 24 }, { source_id: 'other-1', sc: 12 }, { source_id: 'other-2', sc: 10 }],
+    body: [{ source_id: 'qa-ego', sc: 18 }, { source_id: 'other-1', sc: 10 }],
+    passBm25: [{ source_id: 'qa-ego', passage_index: 0, sc: 20 }],
+    pVec: [
+      { source_id: 'tangential-pain', passage_index: 0, sim: 0.665 },
+      { source_id: 'other-1', passage_index: 0, sim: 0.59 },
+      { source_id: 'other-2', passage_index: 0, sim: 0.57 },
+    ],
+    dVec: [
+      { source_id: 'qa-ego', sim: 0.73 },
+      { source_id: 'other-1', sim: 0.59 },
+      { source_id: 'other-2', sim: 0.56 },
+    ],
+  };
+  const { fused } = fuseParadeChannels(channels, { mode: 'semantic', useVector: true, queryTermCount: 4 });
+  assert.equal(fused[0].sourceId, 'qa-ego', 'Direct Q&A with dSim=0.73 and BM25 support must beat 0-lexical tangential passage');
+});
+
+test('distance mode matches quoted phrases across punctuation and abstains on partial OOV collisions', async () => {
+  const gitaRecord = {
+    source_id: 'qa:patram',
+    source_group: 'qa:patram',
+    source_order: null,
+    question: 'Should our sacrifice to God be big or small?',
+    parent_title: '',
+    question_context: '',
+    answer: 'The Gita verse says Patram, Pushpam, Phalam, Toyam — even a leaf or flower offered with devotion is accepted.',
+    metadata: { source_type: 'qa', language: 'ENG', published_on_website: true },
+  };
+  const quantumRecord = {
+    source_id: 'qa:quantum',
+    source_group: 'qa:quantum',
+    source_order: null,
+    question: 'Was the universe created by quantum fluctuations?',
+    parent_title: '',
+    question_context: '',
+    answer: 'Quantum fluctuations and energy cannot create awareness without unimaginable God.',
+    metadata: { source_type: 'qa', language: 'ENG', published_on_website: true },
+  };
+  const filler = Array.from({ length: 12 }, (_, i) => ({
+    question: `Spiritual Q ${i}`,
+    parent_title: '',
+    ans: `God and devotion and quantum energy are explained in teaching ${i}.`,
+  }));
+  const mockPool = {
+    async query(sql, params) {
+      if (sql.includes('has_full_text')) return { rows: [{ has_ext: true, has_rec_idx: true, has_pass_idx: true, has_full_text: true }] };
+      if (sql.includes('SELECT question, parent_title, answer AS ans')) {
+        return { rows: [...filler, { question: gitaRecord.question, parent_title: '', ans: gitaRecord.answer }, { question: quantumRecord.question, parent_title: '', ans: quantumRecord.answer }] };
+      }
+      if (sql.includes('search_synonyms') || sql.includes('search_concept_graph')) return { rows: [] };
+      const qStr = String(params?.[0] || '');
+      const hit = qStr.includes('patram') ? gitaRecord : quantumRecord;
+      if (sql.includes('pdb.score(r)')) return { rows: [{ source_id: hit.source_id, sc: 45 }] };
+      if (sql.includes('pdb.score(p)')) return { rows: [{ source_id: hit.source_id, best_passage_index: 0, sc: 40 }] };
+      if (sql.includes('FROM semantic_qa.records r')) return { rows: [hit] };
+      if (sql.includes('FROM semantic_qa.passages')) {
+        return {
+          rows: [{
+            source_id: hit.source_id,
+            passage_index: 0,
+            answer_unit_id: `${hit.source_id}:u1`,
+            passage_text: hit.answer,
+            start_offset: 0,
+            end_offset: hit.answer.length,
+            citation_start_offset: 0,
+            citation_end_offset: hit.answer.length,
+            citation_text: hit.answer,
+            author: 'Swami',
+            unit_kind: 'swami_reply',
+            associated_question: hit.question,
+            context_complete: true,
+            story_complete: true,
+          }],
+        };
+      }
+      return { rows: [] };
+    },
+  };
+
+  const quotedRes = await searchParadeHybrid(mockPool, {
+    question: '"Patram Pushpam"',
+    mode: 'distance',
+    limit: 5,
+  });
+  assert.equal(quotedRes.strongMatch, true, 'Quoted phrase "Patram Pushpam" must match "Patram, Pushpam" across comma');
+
+  const oovRes = await searchParadeHybrid(mockPool, {
+    question: 'quantum blockchain',
+    mode: 'distance',
+    limit: 5,
+  });
+  assert.equal(oovRes.strongMatch, false, 'Partial OOV query with missing high-IDF term must abstain (strongMatch=false)');
 });

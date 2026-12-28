@@ -86,10 +86,11 @@ const CORE_CANONICAL_CLUSTERS = [
   { canonical: 'vishishtadvaita', variants: ['vishishtadvaita', 'visistadvaita', 'vishistadvaita', 'viśiṣṭādvaita'] },
   { canonical: 'dvaita', variants: ['dvaita', 'dwaita', 'dvaitam'] },
   { canonical: 'idol', variants: ['idol', 'statue', 'pratima', 'vigraha', 'murti', 'idols', 'statues', 'murthi', 'murtis', 'vigraham', 'prathima', 'prathimaa', 'pratimā'] },
-  { canonical: 'ego', variants: ['ego', 'arrogance', 'ahankara', 'ahamkara', 'ahaṅkāra'] },
+  { canonical: 'ego', variants: ['ego', 'pride', 'arrogance', 'proud', 'arrogant', 'ahankara', 'ahamkara', 'ahaṅkāra'] },
   { canonical: 'jealousy', variants: ['jealousy', 'envy', 'jealous', 'envious', 'asuya', 'asūyā'] },
-  { canonical: 'sannyasa', variants: ['sannyasa', 'samnyasa', 'sanyasa', 'sannyasi', 'samnyasi', 'sanyasi', 'monk', 'renunciate'] },
+  { canonical: 'sannyasa', variants: ['sannyasa', 'samnyasa', 'sanyasa', 'samnyasi', 'sanyasi', 'sannyasi', 'monk', 'renunciate', 'ascetic'] },
   { canonical: 'formless', variants: ['formless', 'nirakara', 'nirākāra', 'nirguna', 'nirguṇa'] },
+  { canonical: 'agni', variants: ['agni', 'fire'] },
 ];
 
 function cleanToken(token) {
