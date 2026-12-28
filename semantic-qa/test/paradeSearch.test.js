@@ -19,6 +19,8 @@ const {
   fuseParadeChannels,
   resolveEffectiveLanguages,
   resolveQueryEmbeddingCached,
+  lookupSynonyms,
+  loadSupportData,
   searchParadeHybrid,
 } = require('../src/paradeSearch');
 const {
@@ -576,4 +578,144 @@ test('spiritual equivalents export EQUIVALENT_GROUPS and tokenizeQuery retains d
   assert.equal(canonicalizeSpiritualTerm('dattaswami'), 'dattaswami');
   assert.equal(canonicalizeSpiritualTerm('swami'), 'swami');
   assert.equal(canonicalizeSpiritualTerm('svami'), 'swami');
+});
+
+test('stem-aware synonym lookup and synonym-bridged cross-encoder max-pooling bridge statue and idol worship without demoting exact matches', async () => {
+  const { getSpiritualVariants } = require('../src/spiritualEquivalents');
+  const idolVariants = getSpiritualVariants('statue');
+  assert.ok(idolVariants.includes('idol'), 'statue must map to idol');
+  assert.ok(idolVariants.includes('pratima'), 'statue must map to pratima');
+
+  const synMap = new Map([
+    ['statue', ['statues', 'idol', 'idols', 'pratima', 'vigraha']],
+    ['~statu', ['statues', 'idol', 'idols', 'pratima', 'vigraha']],
+    ['idol', ['idols', 'statue', 'statues', 'pratima']],
+    ['~idol', ['idols', 'statue', 'statues', 'pratima']],
+  ]);
+  const fromPlural = lookupSynonyms(synMap, 'statues', 3);
+  assert.deepEqual(fromPlural, ['idol', 'pratima', 'vigraha']);
+  const fromIdols = lookupSynonyms(synMap, 'idols', 3);
+  assert.deepEqual(fromIdols, ['statue', 'pratima']);
+
+  // End-to-end Semantic search with real local Cross-Encoder:
+  // "statue worship" must surface "idol worship" with strong CE logit while keeping exact statue matches strong.
+  const statueAns = 'This is indirect worship of God since you worship an inert statue as a representative model of the original God.';
+  const idolAns = 'Idol worship is the preliminary step for beginners to develop concentration and devotion towards God by keeping a representative model.';
+  const records = [
+    {
+      source_id: 'qa:statue',
+      source_group: 'qa:statue',
+      source_order: null,
+      question: 'Is Formless Worship Superior to Statue Worship in Spirituality?',
+      answer: statueAns,
+      metadata: { source_type: 'qa', language: 'ENG', published_on_website: true },
+      parent_title: '',
+    },
+    {
+      source_id: 'qa:idol',
+      source_group: 'qa:idol',
+      source_order: null,
+      question: 'How does idol worship help us and how can we do it properly?',
+      answer: idolAns,
+      metadata: { source_type: 'qa', language: 'ENG', published_on_website: true },
+      parent_title: '',
+    },
+  ];
+  const mockPool = {
+    async connect() {
+      return {
+        async query(sql) {
+          if (sql.includes('SET LOCAL') || sql.includes('BEGIN') || sql.includes('COMMIT') || sql.includes('SAVEPOINT') || sql.includes('RELEASE')) return { rows: [] };
+          if (sql.includes('semantic_qa.passages p')) {
+            return {
+              rows: [
+                { source_id: 'qa:statue', passage_index: 0, sim: 0.78 },
+                { source_id: 'qa:idol', passage_index: 0, sim: 0.77 },
+              ],
+            };
+          }
+          if (sql.includes('semantic_qa.discovery_passages')) {
+            return {
+              rows: [
+                { source_id: 'qa:statue', sim: 0.80 },
+                { source_id: 'qa:idol', sim: 0.79 },
+              ],
+            };
+          }
+          return { rows: [] };
+        },
+        release() {},
+      };
+    },
+    async query(sql) {
+      if (sql.includes('SELECT question, parent_title, answer AS ans')) {
+        return {
+          rows: [
+            { question: 'statue worship idol worship', parent_title: '', ans: 'statue statues idol idols worship pratima vigraha' },
+            { question: 'idol worship statue worship', parent_title: '', ans: 'idol idols statue statues worship pratima vigraha' },
+          ],
+        };
+      }
+      if (sql.includes('search_synonyms') || sql.includes('search_concept_graph')) return { rows: [] };
+      if (sql.includes('pdb.score(r)')) {
+        return {
+          rows: [
+            { source_id: 'qa:statue', sc: 30.0 },
+            { source_id: 'qa:idol', sc: 22.0 },
+          ],
+        };
+      }
+      if (sql.includes('pdb.score(p)')) {
+        return {
+          rows: [
+            { source_id: 'qa:statue', passage_index: 0, sc: 28.0 },
+            { source_id: 'qa:idol', passage_index: 0, sc: 20.0 },
+          ],
+        };
+      }
+      if (sql.includes('FROM semantic_qa.records r')) return { rows: records };
+      if (sql.includes('FROM semantic_qa.passages')) {
+        return {
+          rows: records.map((r) => ({
+            source_id: r.source_id,
+            passage_index: 0,
+            answer_unit_id: `${r.source_id}:u1`,
+            passage_text: r.answer,
+            start_offset: 0,
+            end_offset: r.answer.length,
+            citation_start_offset: 0,
+            citation_end_offset: r.answer.length,
+            citation_text: r.answer,
+            author: 'Swami',
+            unit_kind: 'swami_reply',
+            associated_question: r.question,
+            context_complete: true,
+            story_complete: true,
+          })),
+        };
+      }
+      return { rows: [] };
+    },
+  };
+
+  const support = await loadSupportData(mockPool);
+  assert.ok(lookupSynonyms(support.synonyms, 'statues', 3).includes('idol'));
+  assert.ok(lookupSynonyms(support.synonyms, 'idols', 3).includes('statue'));
+
+  const res = await searchParadeHybrid(mockPool, {
+    question: 'statue worship',
+    mode: 'semantic',
+    vector: [0.1, 0.2, 0.3],
+    limit: 5,
+  });
+  assert.equal(res.matches.length, 2);
+  const idolHit = res.matches.find((m) => m.sourceId === 'qa:idol');
+  const statueHit = res.matches.find((m) => m.sourceId === 'qa:statue');
+  assert.ok(idolHit && statueHit);
+  // Without synonym-bridged max-pooling, MiniLM gives "idol worship" a negative logit (~ -1.96) for "statue worship".
+  // With max-pooling, both statue and idol hits achieve strong positive cross-encoder logits!
+  if (res.crossEncoderApplied) {
+    assert.ok(idolHit.ceLogit > 4.0, `expected strong synonym-bridged CE logit for idol hit, got ${idolHit.ceLogit}`);
+    assert.ok(statueHit.ceLogit > 4.0, `expected exact statue hit CE logit preserved, got ${statueHit.ceLogit}`);
+  }
 });

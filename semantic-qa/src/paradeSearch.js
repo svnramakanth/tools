@@ -766,6 +766,12 @@ async function loadSupportData(pool) {
   }
 
   const synonyms = new Map();
+  const addSynEntry = (key, target) => {
+    if (!key) return;
+    if (!synonyms.has(key)) synonyms.set(key, []);
+    const arr = synonyms.get(key);
+    if (!arr.includes(target)) arr.push(target);
+  };
   const addSyn = (a, b) => {
     const ka = foldText(a).trim();
     const kb = foldText(b).trim();
@@ -774,9 +780,9 @@ async function loadSupportData(pool) {
     const skA = indicSkeleton(ka);
     const skB = indicSkeleton(kb);
     if (skA && skA.length >= 4 && skA === skB) return;
-    if (!synonyms.has(ka)) synonyms.set(ka, []);
-    const arr = synonyms.get(ka);
-    if (!arr.includes(kb)) arr.push(kb);
+    addSynEntry(ka, kb);
+    const stA = lightStem(ka);
+    if (stA && stA.length >= 3) addSynEntry(`~${stA}`, kb);
   };
 
   try {
@@ -814,6 +820,33 @@ async function loadSupportData(pool) {
   const data = { knownVocab, exactDfMap, stemDfMap, skelToWords, totalDocs, getIdf, synonyms };
   supportCache.set(pool, { data, expiresAt: Date.now() + 600000 });
   return data;
+}
+
+/**
+ * Stem-aware domain synonym lookup that resolves inflected/plural query words
+ * (e.g. "statues" -> "idol", "idols" -> "statue") and deduplicates candidates by stem
+ * so plural variants never crowd out distinct semantic roots.
+ */
+function lookupSynonyms(synonyms, token, max = 3) {
+  if (!synonyms || typeof synonyms.get !== 'function') return [];
+  const clean = foldText(token).trim();
+  if (!clean) return [];
+  const stem = lightStem(clean);
+  const raw = [
+    ...(synonyms.get(clean) || []),
+    ...(stem ? (synonyms.get(`~${stem}`) || []) : []),
+  ];
+  if (!raw.length) return [];
+  const seenStems = new Set([stem || clean]);
+  const out = [];
+  for (const cand of raw) {
+    const cs = lightStem(cand) || cand;
+    if (seenStems.has(cs)) continue;
+    seenStems.add(cs);
+    out.push(cand);
+    if (out.length >= max) break;
+  }
+  return out;
 }
 
 function allowedTypesForScope(sourceType) {
@@ -1380,7 +1413,7 @@ async function searchParadeDistanceV2(pool, support, {
       }
     }
     const syns = new Set();
-    for (const s of (synonyms.get(t) || []).slice(0, 2)) {
+    for (const s of lookupSynonyms(synonyms, t, 2)) {
       syns.add(s);
       syns.add(lightStem(s));
       if (!qToks.includes(s)) synExp.push(s);
@@ -1913,7 +1946,7 @@ async function searchParadeHybrid(pool, {
         }
       }
     }
-    for (const s of (synonyms.get(t) || []).slice(0, 2)) {
+    for (const s of lookupSynonyms(synonyms, t, 3)) {
       if (!qToks.includes(s)) synToks.push(s);
     }
   }
@@ -2042,7 +2075,7 @@ async function searchParadeHybrid(pool, {
     fuzzy: [["r.question::pdb.alias('question_exact')", 1.5], ["r.parent_title::pdb.alias('parent_title_exact')", 1.1]],
     phonetic: [['r.question', 1.3], ['r.parent_title', 1.0]],
     compound: [["r.question::pdb.alias('question_exact')", 2.2], ['r.question', 1.8]],
-    syn: [['r.question', 0.55]],
+    syn: [['r.question', 1.4], ['r.parent_title', 0.9]],
     exactQuestion: [["r.question::pdb.alias('question_exact')", 2.6], ["r.parent_title::pdb.alias('parent_title_exact')", 1.8]],
   }, Math.max(100, limit * 2), false);
 
@@ -2057,7 +2090,7 @@ async function searchParadeHybrid(pool, {
     fuzzy: [["r.answer::pdb.alias('answer_exact')", 1.2]],
     phonetic: [['r.answer', 1.25]],
     compound: [["r.answer::pdb.alias('answer_exact')", 2.2], ['r.answer', 1.8]],
-    syn: [['r.answer', 0.4]],
+    syn: [['r.answer', 0.95]],
   }, Math.max(100, limit * 2), false);
 
   const passQ = buildChannelSql({
@@ -2072,7 +2105,7 @@ async function searchParadeHybrid(pool, {
     fuzzy: [["p.passage_text::pdb.alias('passage_exact')", 1.2]],
     phonetic: [['p.passage_text', 1.35]],
     compound: [["p.passage_text::pdb.alias('passage_exact')", 2.2], ['p.passage_text', 1.8]],
-    syn: [['p.passage_text', 0.4]],
+    syn: [['p.passage_text', 0.95]],
   }, Math.max(180, limit * 3), !needsMinoritySqlFilter);
 
   // Fire vector embedding + HNSW search IN PARALLEL with the 4 ParadeDB BM25 SQL queries!
@@ -2538,7 +2571,12 @@ async function searchParadeHybrid(pool, {
     if (sk && sk.length >= 4) {
       for (const c of (skelToWords.get(sk) || []).slice(0, 3)) variants.add(c.w);
     }
-    return { tok: t, stem: lightStem(t), skel: sk, idf: getIdf(t), isOov, variants, syns: new Set() };
+    const syns = new Set();
+    for (const s of lookupSynonyms(synonyms, t, 4)) {
+      syns.add(s);
+      syns.add(lightStem(s));
+    }
+    return { tok: t, stem: lightStem(t), skel: sk, idf: getIdf(t), isOov, variants, syns };
   });
   const semTotalIdf = semTermInfos.reduce((acc, x) => acc + x.idf, 0) || 1;
   const semMatcher = buildQueryMatcher(semTermInfos);
@@ -2552,6 +2590,20 @@ async function searchParadeHybrid(pool, {
     if (reranker) {
       const rerankCount = Math.min(20, matches.length);
       const topSlice = matches.slice(0, rerankCount);
+      const topSliceIds = new Set(topSlice.map((m) => m.sourceId));
+      // Promote up to 4 strong pure-vector semantic hits from ranks 21-60 into the Cross-Encoder pool
+      // so high-similarity synonym/paraphrase matches aren't starved when exact-word docs fill top 20.
+      if (matches.length > rerankCount) {
+        const extraSemantic = matches
+          .slice(rerankCount, Math.min(60, matches.length))
+          .filter((m) => Math.max(m.passageSimilarity || 0, m.discoverySimilarity || 0) >= 0.62)
+          .sort((a, b) => Math.max(b.passageSimilarity || 0, b.discoverySimilarity || 0) - Math.max(a.passageSimilarity || 0, a.discoverySimilarity || 0))
+          .slice(0, 4);
+        for (const extra of extraSemantic) {
+          topSlice.push(extra);
+          topSliceIds.add(extra.sourceId);
+        }
+      }
       const lexSignals = topSlice.map((m) => {
         const rec = recordMap.get(m.sourceId);
         // Full-document scan with ZERO truncation so deep passages in long compositions get full coverage credit.
@@ -2575,6 +2627,44 @@ async function searchParadeHybrid(pool, {
       });
       const logits = await reranker.scorePairs(question, passagesForCe, { maxLength: 224, batchSize: 6 });
       if (logits.length === topSlice.length) {
+        // Synonym-Bridged Cross-Encoder Max-Pooling:
+        // Web-trained MiniLM treats domain equivalents like "statue" vs "idol" as different web concepts.
+        // For candidates whose evidence contains an explicit domain synonym (without the literal query word),
+        // also score the synonym-substituted query and take max(origLogit, synLogit). Zero change to exact-match docs.
+        const synBatches = new Map();
+        for (const info of semTermInfos) {
+          const synList = lookupSynonyms(synonyms, info.tok, 3);
+          if (!synList.length) continue;
+          const escapedTok = info.tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const replaceRe = new RegExp(`\\b${escapedTok}\\b`, 'iu');
+          if (!replaceRe.test(question)) continue;
+          for (let i = 0; i < passagesForCe.length; i += 1) {
+            const pToks = tokenizeAll(passagesForCe[i]);
+            const pStems = new Set(pToks.map((w) => lightStem(w)));
+            if (pStems.has(info.stem)) continue;
+            const matchedSyn = synList.find((s) => pStems.has(lightStem(s)));
+            if (!matchedSyn) continue;
+            const synQuery = question.replace(replaceRe, matchedSyn);
+            if (synQuery === question) continue;
+            if (!synBatches.has(synQuery)) {
+              if (synBatches.size >= 2) continue;
+              synBatches.set(synQuery, []);
+            }
+            synBatches.get(synQuery).push(i);
+          }
+        }
+        for (const [synQuery, indices] of synBatches.entries()) {
+          const uniqueIdx = [...new Set(indices)];
+          const synPassages = uniqueIdx.map((idx) => passagesForCe[idx]);
+          const synLogits = await reranker.scorePairs(synQuery, synPassages, { maxLength: 224, batchSize: 6 });
+          if (synLogits.length === uniqueIdx.length) {
+            for (let j = 0; j < uniqueIdx.length; j += 1) {
+              const targetIdx = uniqueIdx[j];
+              logits[targetIdx] = Math.max(Number(logits[targetIdx] ?? -99), Number(synLogits[j] ?? -99));
+            }
+          }
+        }
+
         crossEncoderApplied = true;
         const maxStage1Score = Math.max(1e-6, ...topSlice.map((m) => Number(m.score || 0)));
         const maxCeLogit = Math.max(...logits.map((v) => Number(v ?? -99)));
@@ -2609,11 +2699,13 @@ async function searchParadeHybrid(pool, {
           score: Number(Math.max(0.01, Math.min(0.99, (m.ceCombined / maxComb) * 0.92 + (m.passageSimilarity || 0) * 0.08)).toFixed(4)),
         }));
         const tailCeiling = Math.max(0.01, (normalizedTop.at(-1)?.score || 0.5) - 0.01);
-        const tail = matches.slice(rerankCount).map((m, ti) => ({
-          ...m,
-          score: Number(Math.max(0.01, Math.min(tailCeiling, (m.score || 0) * tailCeiling)).toFixed(4)),
-          relevanceScore: Number(Math.max(0.01, Math.min(tailCeiling, tailCeiling / (1 + ti * 0.04))).toFixed(4)),
-        }));
+        const tail = matches
+          .filter((m) => !topSliceIds.has(m.sourceId))
+          .map((m, ti) => ({
+            ...m,
+            score: Number(Math.max(0.01, Math.min(tailCeiling, (m.score || 0) * tailCeiling)).toFixed(4)),
+            relevanceScore: Number(Math.max(0.01, Math.min(tailCeiling, tailCeiling / (1 + ti * 0.04))).toFixed(4)),
+          }));
         finalMatches = [...normalizedTop, ...tail];
       }
     }
@@ -2690,6 +2782,7 @@ module.exports = {
   invalidateParadeCache,
   ensureParadeSearchIndexes,
   loadSupportData,
+  lookupSynonyms,
   computeBestTitleMetrics,
   buildCrossFieldQuery,
   fuseParadeChannels,

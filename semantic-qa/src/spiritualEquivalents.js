@@ -85,6 +85,11 @@ const CORE_CANONICAL_CLUSTERS = [
   { canonical: 'advaita', variants: ['advaita', 'adwaita', 'advaitam'] },
   { canonical: 'vishishtadvaita', variants: ['vishishtadvaita', 'visistadvaita', 'vishistadvaita', 'viśiṣṭādvaita'] },
   { canonical: 'dvaita', variants: ['dvaita', 'dwaita', 'dvaitam'] },
+  { canonical: 'idol', variants: ['idol', 'statue', 'pratima', 'vigraha', 'murti', 'idols', 'statues', 'murthi', 'murtis', 'vigraham', 'prathima', 'prathimaa', 'pratimā'] },
+  { canonical: 'ego', variants: ['ego', 'arrogance', 'ahankara', 'ahamkara', 'ahaṅkāra'] },
+  { canonical: 'jealousy', variants: ['jealousy', 'envy', 'jealous', 'envious', 'asuya', 'asūyā'] },
+  { canonical: 'sannyasa', variants: ['sannyasa', 'samnyasa', 'sanyasa', 'sannyasi', 'samnyasi', 'sanyasi', 'monk', 'renunciate'] },
+  { canonical: 'formless', variants: ['formless', 'nirakara', 'nirākāra', 'nirguna', 'nirguṇa'] },
 ];
 
 function cleanToken(token) {
