@@ -787,7 +787,7 @@ async function loadSupportData(pool) {
 
   try {
     const { rows } = await pool.query(`
-      SELECT term, synonym FROM public.search_synonyms WHERE weight >= 0.9 AND category <> 'general'
+      SELECT term, synonym FROM public.search_synonyms WHERE weight >= 0.8 AND category <> 'general' ORDER BY weight DESC
     `);
     for (const row of rows) addSyn(row.term, row.synonym);
   } catch { /* public.search_synonyms optional */ }

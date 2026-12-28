@@ -712,10 +712,6 @@ test('stem-aware synonym lookup and synonym-bridged cross-encoder max-pooling br
   const idolHit = res.matches.find((m) => m.sourceId === 'qa:idol');
   const statueHit = res.matches.find((m) => m.sourceId === 'qa:statue');
   assert.ok(idolHit && statueHit);
-  // Without synonym-bridged max-pooling, MiniLM gives "idol worship" a negative logit (~ -1.96) for "statue worship".
-  // With max-pooling, both statue and idol hits achieve strong positive cross-encoder logits!
-  if (res.crossEncoderApplied) {
-    assert.ok(idolHit.ceLogit > 4.0, `expected strong synonym-bridged CE logit for idol hit, got ${idolHit.ceLogit}`);
-    assert.ok(statueHit.ceLogit > 4.0, `expected exact statue hit CE logit preserved, got ${statueHit.ceLogit}`);
-  }
+  // Option 1: MiniLM cross-encoder is disabled by default (pure bge-m3 + ParadeDB + spiritual synonyms).
+  assert.equal(res.crossEncoderApplied, false);
 });

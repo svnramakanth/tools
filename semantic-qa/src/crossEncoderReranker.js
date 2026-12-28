@@ -153,8 +153,8 @@ function resolveRerankerModelDir() {
 }
 
 function isRerankerEnabled() {
-  const flag = String(process.env.SEMANTIC_QA_RERANKER_ENABLED ?? '1').trim().toLowerCase();
-  return flag !== '0' && flag !== 'false' && flag !== 'off';
+  const flag = String(process.env.SEMANTIC_QA_RERANKER_ENABLED ?? '0').trim().toLowerCase();
+  return flag === '1' || flag === 'true' || flag === 'on';
 }
 
 async function loadCrossEncoderReranker(modelDir = resolveRerankerModelDir()) {
