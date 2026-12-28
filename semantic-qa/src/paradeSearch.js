@@ -1973,6 +1973,27 @@ async function searchParadeHybrid(pool, {
     }
   }
   const semPhoneticBigrams = buildPhoneticBigrams(rawToks, exactDfMap, skelToWords, SEM_COMPOUND_MAX_DF, SEM_RARE_MAX_DF);
+  const synBigrams = [];
+  const seenSynBg = new Set();
+  for (let i = 0; i < qToks.length - 1; i += 1) {
+    const a = qToks[i];
+    const b = qToks[i + 1];
+    const aSyns = lookupSynonyms(synonyms, a, 1);
+    const bSyns = lookupSynonyms(synonyms, b, 1);
+    for (const sa of aSyns) {
+      const fwd = `${sa} ${b}`;
+      const rev = `${b} ${sa}`;
+      if (!seenSynBg.has(fwd)) { seenSynBg.add(fwd); synBigrams.push(fwd); }
+      if (!seenSynBg.has(rev)) { seenSynBg.add(rev); synBigrams.push(rev); }
+    }
+    for (const sb of bSyns) {
+      const fwd = `${a} ${sb}`;
+      const rev = `${sb} ${a}`;
+      if (!seenSynBg.has(fwd)) { seenSynBg.add(fwd); synBigrams.push(fwd); }
+      if (!seenSynBg.has(rev)) { seenSynBg.add(rev); synBigrams.push(rev); }
+    }
+    if (synBigrams.length >= 4) break;
+  }
   const phoneticText = [...new Set(phoneticToks)].slice(0, 6).join(' ');
   const compoundText = [...new Set(compoundToks)].slice(0, 6).join(' ');
   const synText = [...new Set(synToks)].slice(0, 6).join(' ');
@@ -2016,6 +2037,16 @@ async function searchParadeHybrid(pool, {
         params.push(pbg);
         const p = `$${params.length}`;
         for (const [col, w] of fields.phrase) clauses.push(`${col} ### ${p}::pdb.slop(1)::pdb.boost(${Number((w * 1.35).toFixed(2))})`);
+      }
+      for (const sbg of synBigrams.slice(0, 4)) {
+        params.push(sbg);
+        const p = `$${params.length}`;
+        for (const [col, w] of (fields.synPhrase || [])) {
+          clauses.push(`${col} ### ${p}::pdb.slop(1)::pdb.boost(${w})`);
+        }
+        for (const [col, w] of (fields.synConjunction || [])) {
+          clauses.push(`${col} &&& ${p}::pdb.boost(${w})`);
+        }
       }
       for (const tok of oovToks) {
         const dist = tok.length >= 7 ? 2 : 1;
@@ -2075,7 +2106,9 @@ async function searchParadeHybrid(pool, {
     fuzzy: [["r.question::pdb.alias('question_exact')", 1.5], ["r.parent_title::pdb.alias('parent_title_exact')", 1.1]],
     phonetic: [['r.question', 1.3], ['r.parent_title', 1.0]],
     compound: [["r.question::pdb.alias('question_exact')", 2.2], ['r.question', 1.8]],
-    syn: [['r.question', 1.4], ['r.parent_title', 0.9]],
+    syn: [['r.question', 0.85], ['r.parent_title', 0.55]],
+    synPhrase: [['r.question', 2.4], ['r.parent_title', 1.5]],
+    synConjunction: [['r.question', 1.8], ['r.parent_title', 1.2]],
     exactQuestion: [["r.question::pdb.alias('question_exact')", 2.6], ["r.parent_title::pdb.alias('parent_title_exact')", 1.8]],
   }, Math.max(100, limit * 2), false);
 
@@ -2090,7 +2123,9 @@ async function searchParadeHybrid(pool, {
     fuzzy: [["r.answer::pdb.alias('answer_exact')", 1.2]],
     phonetic: [['r.answer', 1.25]],
     compound: [["r.answer::pdb.alias('answer_exact')", 2.2], ['r.answer', 1.8]],
-    syn: [['r.answer', 0.95]],
+    syn: [['r.answer', 0.55]],
+    synPhrase: [['r.answer', 1.2]],
+    synConjunction: [['r.answer', 1.0]],
   }, Math.max(100, limit * 2), false);
 
   const passQ = buildChannelSql({
@@ -2105,7 +2140,9 @@ async function searchParadeHybrid(pool, {
     fuzzy: [["p.passage_text::pdb.alias('passage_exact')", 1.2]],
     phonetic: [['p.passage_text', 1.35]],
     compound: [["p.passage_text::pdb.alias('passage_exact')", 2.2], ['p.passage_text', 1.8]],
-    syn: [['p.passage_text', 0.95]],
+    syn: [['p.passage_text', 0.55]],
+    synPhrase: [['p.passage_text', 1.2]],
+    synConjunction: [['p.passage_text', 1.1]],
   }, Math.max(180, limit * 3), !needsMinoritySqlFilter);
 
   // Fire vector embedding + HNSW search IN PARALLEL with the 4 ParadeDB BM25 SQL queries!
@@ -2641,7 +2678,6 @@ async function searchParadeHybrid(pool, {
           for (let i = 0; i < passagesForCe.length; i += 1) {
             const pToks = tokenizeAll(passagesForCe[i]);
             const pStems = new Set(pToks.map((w) => lightStem(w)));
-            if (pStems.has(info.stem)) continue;
             const matchedSyn = synList.find((s) => pStems.has(lightStem(s)));
             if (!matchedSyn) continue;
             const synQuery = question.replace(replaceRe, matchedSyn);
