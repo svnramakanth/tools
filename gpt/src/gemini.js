@@ -3,19 +3,23 @@ const { extractJson, modelIdentity: ollamaModelIdentity, runtimeHealth: ollamaRu
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
 const CLOUD_MODEL_PRICING = {
-  'gemini-flash-lite-latest': { inputPer1M: 0.30, outputPer1M: 2.50, freeTierEligible: true },
-  'gemini-3.1-flash-lite': { inputPer1M: 0.30, outputPer1M: 2.50, freeTierEligible: true },
-  'gemini-3.1-flash-lite-preview': { inputPer1M: 0.30, outputPer1M: 2.50, freeTierEligible: true },
+  'gemini-flash-lite-latest': { inputPer1M: 0.25, outputPer1M: 1.50, freeTierEligible: true },
+  'gemini-3.1-flash-lite': { inputPer1M: 0.25, outputPer1M: 1.50, freeTierEligible: true },
+  'gemini-3.1-flash-lite-preview': { inputPer1M: 0.25, outputPer1M: 1.50, freeTierEligible: true },
   'gemini-3.5-flash-lite': { inputPer1M: 0.30, outputPer1M: 2.50, freeTierEligible: true },
   'gemini-3-flash-preview': { inputPer1M: 0.50, outputPer1M: 3.00, freeTierEligible: true },
   'gemini-flash-latest': { inputPer1M: 0.50, outputPer1M: 3.00, freeTierEligible: true },
   'gemini-3.5-flash': { inputPer1M: 0.75, outputPer1M: 3.75, freeTierEligible: true },
-  'gemini-3.6-flash': { inputPer1M: 0.75, outputPer1M: 3.75, freeTierEligible: true },
-  'gemini-3.7-flash': { inputPer1M: 0.75, outputPer1M: 3.75, freeTierEligible: true },
-  'gemini-3.8-flash': { inputPer1M: 0.75, outputPer1M: 3.75, freeTierEligible: true },
+  'gemini-3.6-flash': { inputPer1M: 1.50, outputPer1M: 7.50, freeTierEligible: true },
+  'gemini-3.7-flash': { inputPer1M: 1.50, outputPer1M: 7.50, freeTierEligible: true },
+  'gemini-3.8-flash': { inputPer1M: 1.50, outputPer1M: 7.50, freeTierEligible: true },
+  'gemini-4-helium': { inputPer1M: 1.50, outputPer1M: 7.50, freeTierEligible: true },
+  'gemini-helium': { inputPer1M: 1.50, outputPer1M: 7.50, freeTierEligible: true },
+  'gemini-4-hydrogen': { inputPer1M: 1.50, outputPer1M: 7.50, freeTierEligible: true },
+  'gemma-4-31b-it': { inputPer1M: 0.00, outputPer1M: 0.00, freeTierEligible: true },
+  'gemma-4-26b-a4b-it': { inputPer1M: 0.00, outputPer1M: 0.00, freeTierEligible: true },
   'gemini-pro-latest': { inputPer1M: 2.00, outputPer1M: 12.00, freeTierEligible: false },
   'gemini-3.1-pro-preview': { inputPer1M: 2.00, outputPer1M: 12.00, freeTierEligible: false },
-  'gemini-4-hydrogen': { inputPer1M: 0.75, outputPer1M: 3.75, freeTierEligible: false },
   'gemini-4-carbon': { inputPer1M: 2.00, outputPer1M: 12.00, freeTierEligible: false },
   'gemini-4-neon': { inputPer1M: 2.50, outputPer1M: 15.00, freeTierEligible: false },
   'gemini-2.5-flash-lite': { inputPer1M: 0.10, outputPer1M: 0.40, freeTierEligible: true },
@@ -190,22 +194,29 @@ function toGeminiPayload({ model, messages = [], schema = null, think = false, o
   };
 
   const cleanModel = String(model || '').replace(/^models\//u, '');
-  if (/^gemini-2\.5-flash/iu.test(cleanModel)) {
+  if (/^gemma-4-/iu.test(cleanModel)) {
+    // Live-verified: Gemma 4 rejects thinking_level LOW/MEDIUM with 400; MINIMAL works cleanly for JSON and default works for synthesis.
+    generationConfig.thinking_config = think
+      ? { include_thoughts: false }
+      : { thinking_level: 'MINIMAL', include_thoughts: false };
+  } else if (/^gemini-2\.5-flash/iu.test(cleanModel)) {
     generationConfig.thinking_config = think
       ? { include_thoughts: false }
       : { thinking_budget: 0, include_thoughts: false };
-  } else if (/^(?:gemini-3-flash-preview|gemini-3\.5-flash-lite)$/iu.test(cleanModel)) {
+  } else if (/^(?:gemini-4-helium|gemini-helium)$/iu.test(cleanModel)) {
+    // Live-verified: Gemini 4 Helium delivers top-tier reasoning at LOW (~4.5s) and fast JSON at MINIMAL.
     generationConfig.thinking_config = think
-      ? { thinking_level: 'MEDIUM', include_thoughts: false }
+      ? { thinking_level: 'LOW', include_thoughts: false }
       : { thinking_level: 'MINIMAL', include_thoughts: false };
-  } else if (/^(?:gemini-3\.[6-9]-flash|gemini-3\.5-flash)$/iu.test(cleanModel)) {
+  } else if (/^(?:gemini-4-hydrogen|gemini-3\.[789]-flash|gemini-flash-latest)$/iu.test(cleanModel)) {
+    // Live-verified: these models reject thinking_level MINIMAL with 400 and require LOW or MEDIUM.
     generationConfig.thinking_config = think
       ? { thinking_level: 'MEDIUM', include_thoughts: false }
       : { thinking_level: 'LOW', include_thoughts: false };
-  } else if (/^gemini-3\.1-flash-lite/iu.test(cleanModel)) {
+  } else if (/^(?:gemini-3-flash-preview|gemini-3\.[56]-flash|gemini-3\.5-flash-lite|gemini-3\.1-flash-lite(?:-preview)?|gemini-flash-lite-latest)$/iu.test(cleanModel)) {
     generationConfig.thinking_config = think
       ? { thinking_level: 'MEDIUM', include_thoughts: false }
-      : { include_thoughts: false };
+      : { thinking_level: 'MINIMAL', include_thoughts: false };
   } else if (/^gemini-(?:2\.5|3|4|flash-latest|flash-lite-latest|pro-latest)/iu.test(cleanModel)) {
     generationConfig.thinking_config = { include_thoughts: false };
   }
@@ -282,26 +293,51 @@ async function fetchWithRetry(url, init, { signal, timeoutMs = 120000, model = '
   }
 }
 
+// Live-audited Free-Tier Synthesis Pool (15 verified Free-Tier models, strictly ranked highest accuracy -> reserve):
+// Tier 0/1: Gemini 4 Helium + Gemini 3.x Flash + Gemini 4 Hydrogen (~7 distinct 20-RPD flagship/Flash buckets)
+// Tier 2: Gemini 3.5 / 3.1 Flash-Lite (~2 distinct 500-RPD buckets)
+// Tier 3: Gemma 4 31B Dense & 26B MoE (separate Google AI Studio Gemma Free-Tier quota)
 const FLASH_FALLBACK_ORDER = [
+  'gemini-4-helium',
   'gemini-3-flash-preview',
-  'gemini-3.5-flash',
   'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+  'gemini-4-hydrogen',
+  'gemini-helium',
   'gemini-flash-latest',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
   'gemini-3.1-flash-lite-preview',
   'gemini-flash-lite-latest',
+  'gemma-4-31b-it',
+  'gemma-4-26b-a4b-it',
 ];
+// Live-audited Free-Tier Planner & Passage-Selector Pool (2 JSON calls/turn):
+// Prioritizes fast, high-RPD Flash-Lite & Gemma 4 models first so precious 20-RPD Gemini 4 / Flash quotas
+// are preserved for final doctrinal answer synthesis, with emergency Flash/Gemini 4 fallback at the tail.
 const PLANNER_FALLBACK_ORDER = [
   'gemini-3.1-flash-lite',
-  'gemini-3.1-flash-lite-preview',
   'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite-preview',
   'gemini-flash-lite-latest',
+  'gemma-4-31b-it',
+  'gemma-4-26b-a4b-it',
   'gemini-3-flash-preview',
+  'gemini-4-helium',
+  'gemini-3.5-flash',
+  'gemini-3.6-flash',
+  'gemini-3.7-flash',
+  'gemini-3.8-flash',
+  'gemini-4-hydrogen',
+  'gemini-helium',
+  'gemini-flash-latest',
 ];
 const PLANNER_FLASH_LITE_MODEL = 'gemini-3.1-flash-lite';
 const MODEL_OVERLOAD_COOLDOWN_MS = 2 * 60 * 1000;
 const MODEL_QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
+const MODEL_BAD_REQUEST_COOLDOWN_MS = 30 * 60 * 1000;
 const MODEL_MISSING_COOLDOWN_MS = 60 * 60 * 1000;
 const modelCooldownUntil = new Map();
 
@@ -330,7 +366,8 @@ function flashCandidatesFor(model, fallbackOrder = FLASH_FALLBACK_ORDER) {
   const pool = Array.isArray(fallbackOrder) && fallbackOrder.length ? fallbackOrder : FLASH_FALLBACK_ORDER;
   const isFlashFamily = pool.includes(clean)
     || FLASH_FALLBACK_ORDER.includes(clean)
-    || /^gemini-(?:(?:2\.5|3(?:\.\d+)?)-)?flash(?:-lite)?(?:-latest|-preview)?$/iu.test(clean);
+    || PLANNER_FALLBACK_ORDER.includes(clean)
+    || /^(?:gemini-(?:(?:2\.5|3(?:\.\d+)?)-)?flash(?:-lite)?(?:-latest|-preview)?|gemini-(?:4-)?(?:helium|hydrogen)|gemma-4-\S+)$/iu.test(clean);
   if (!isFlashFamily) return [clean];
   const ordered = [clean, ...pool.filter((item) => item !== clean)];
   const healthy = ordered.filter((item) => !isModelCoolingDown(item));
@@ -365,15 +402,17 @@ async function runWithFlashFallback({ model, onFallback, maxRetries = 2, fallbac
       lastError = error;
       const isQuota = error?.statusCode === 429;
       const isMissing = error?.statusCode === 404;
+      const isUnsupportedConfig = error?.statusCode === 400 && /thinking|schema|not supported/iu.test(String(error?.message || ''));
       const isOverloadOrTimeout = error?.statusCode === 503
         || error?.statusCode === 504
         || (error?.statusCode !== 401 && error?.statusCode !== 403 && /\(503\)|high demand|overloaded|timed out/iu.test(String(error?.message || '')));
       if (candidates.length > 1) {
         if (isQuota) markModelOverloaded(candidate, MODEL_QUOTA_COOLDOWN_MS);
         else if (isMissing) markModelOverloaded(candidate, MODEL_MISSING_COOLDOWN_MS);
+        else if (isUnsupportedConfig) markModelOverloaded(candidate, MODEL_BAD_REQUEST_COOLDOWN_MS);
         else if (isOverloadOrTimeout) markModelOverloaded(candidate, MODEL_OVERLOAD_COOLDOWN_MS);
       }
-      const retryableFailover = isOverloadOrTimeout || isQuota || isMissing;
+      const retryableFailover = isOverloadOrTimeout || isQuota || isMissing || isUnsupportedConfig;
       if (retryableFailover && i < candidates.length - 1) continue;
       throw error;
     }
@@ -383,8 +422,8 @@ async function runWithFlashFallback({ model, onFallback, maxRetries = 2, fallbac
 
 function isTextChatGeminiEntry(entry) {
   const id = String(entry?.name || entry || '').replace(/^models\//u, '').trim();
-  if (!id.startsWith('gemini-')) return false;
-  if (/(?:tts|image|nano-banana|transcribe|robotics|computer-use|live|embedding|customtools)/iu.test(id)) return false;
+  if (!id.startsWith('gemini-') && !id.startsWith('gemma-4-')) return false;
+  if (/(?:tts|image|nano-banana|transcribe|robotics|computer-use|live|embedding|customtools|deep-research)/iu.test(id)) return false;
   if (/^(?:gemini-2\.5(?:-|$)|gemini-4-argon$)/iu.test(id)) return false;
   if (Array.isArray(entry?.supportedGenerationMethods) && !entry.supportedGenerationMethods.includes('generateContent')) return false;
   return true;
@@ -517,7 +556,7 @@ async function chatStream({ apiKey, model, messages, think = false, options = {}
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
           body: JSON.stringify(body),
         },
-        { signal, timeoutMs: isLastCandidate ? timeoutMs : Math.min(timeoutMs, think ? 45000 : 25000), model: activeModel, maxRetries: retries, retry503: isLastCandidate },
+        { signal, timeoutMs: isLastCandidate ? timeoutMs : Math.min(timeoutMs, think ? 24000 : 18000), model: activeModel, maxRetries: retries, retry503: isLastCandidate },
       );
     } catch (error) {
       if (error?.statusCode === 429) onUsage?.({ model: activeModel, kind: usageKind, statusCode: 429, promptTokens: 0, outputTokens: 0, estimatedCostUsd: 0 });

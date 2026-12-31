@@ -393,10 +393,15 @@ test('Straight Swami Knowledge mode, According to Shri Datta Swami opening, Prav
   assert.equal(budget.conversationalSources, 10);
   assert.equal(budget.maxExcerptChars, 2800);
 
-  assert.equal(FLASH_FALLBACK_ORDER[0], 'gemini-3-flash-preview');
+  assert.equal(FLASH_FALLBACK_ORDER[0], 'gemini-4-helium');
+  assert.equal(FLASH_FALLBACK_ORDER[1], 'gemini-3-flash-preview');
+  assert.equal(FLASH_FALLBACK_ORDER.length, 15);
   assert.ok(FLASH_FALLBACK_ORDER.indexOf('gemini-3.5-flash') < FLASH_FALLBACK_ORDER.indexOf('gemini-3.5-flash-lite'),
     'Primary Flash failover should try full Flash models before downgrading to Lite');
+  assert.ok(FLASH_FALLBACK_ORDER.indexOf('gemini-3.1-flash-lite') < FLASH_FALLBACK_ORDER.indexOf('gemma-4-31b-it'),
+    'Gemma 4 open-weights models serve as Tier-3 reserve after Gemini Flash and Flash-Lite');
   assert.equal(PLANNER_FALLBACK_ORDER[0], 'gemini-3.1-flash-lite');
+  assert.equal(PLANNER_FALLBACK_ORDER.length, 15);
   assert.equal(PLANNER_FLASH_LITE_MODEL, 'gemini-3.1-flash-lite');
 
   const { balanceCandidatesAcrossProbes } = require('../src/research');

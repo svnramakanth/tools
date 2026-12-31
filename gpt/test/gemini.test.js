@@ -175,11 +175,11 @@ test('chatStream automatically fails over cleanly on 503 high demand across acti
       onFallback: (ev) => fallbacks.push(ev),
     });
     assert.equal(out.content, 'Fallback succeeded.');
-    assert.equal(out.metrics.model, 'gemini-3-flash-preview');
+    assert.equal(out.metrics.model, 'gemini-4-helium');
     assert.equal(fallbacks.length, 1);
     assert.equal(fallbacks[0].from, 'gemini-3.5-flash-lite');
-    assert.equal(fallbacks[0].to, 'gemini-3-flash-preview');
-    assert.ok(hitUrls.some((u) => u.includes('gemini-3-flash-preview')));
+    assert.equal(fallbacks[0].to, 'gemini-4-helium');
+    assert.ok(hitUrls.some((u) => u.includes('gemini-4-helium')));
   } finally {
     global.fetch = originalFetch;
   }
@@ -207,7 +207,7 @@ test('chatStream fails over on in-stream SSE 503 error chunk before content begi
       messages: [{ role: 'user', content: 'Hi' }],
     });
     assert.equal(out.content, 'Recovered via 3 Flash.');
-    assert.equal(out.metrics.model, 'gemini-3-flash-preview');
+    assert.equal(out.metrics.model, 'gemini-4-helium');
   } finally {
     global.fetch = originalFetch;
   }
@@ -226,7 +226,28 @@ test('toGeminiPayload maps gemini-3.8-flash to LOW and verifyApiKey filters non-
     messages: [{ role: 'user', content: 'Hi' }],
     think: false,
   });
-  assert.deepEqual(f31Lite.generation_config.thinking_config, { include_thoughts: false });
+  assert.deepEqual(f31Lite.generation_config.thinking_config, { thinking_level: 'MINIMAL', include_thoughts: false });
+
+  const heliumThink = gemini.toGeminiPayload({
+    model: 'gemini-4-helium',
+    messages: [{ role: 'user', content: 'Hi' }],
+    think: true,
+  });
+  assert.deepEqual(heliumThink.generation_config.thinking_config, { thinking_level: 'LOW', include_thoughts: false });
+
+  const gemmaJson = gemini.toGeminiPayload({
+    model: 'gemma-4-26b-a4b-it',
+    messages: [{ role: 'user', content: 'Hi' }],
+    think: false,
+  });
+  assert.deepEqual(gemmaJson.generation_config.thinking_config, { thinking_level: 'MINIMAL', include_thoughts: false });
+
+  const gemmaThink = gemini.toGeminiPayload({
+    model: 'gemma-4-31b-it',
+    messages: [{ role: 'user', content: 'Hi' }],
+    think: true,
+  });
+  assert.deepEqual(gemmaThink.generation_config.thinking_config, { include_thoughts: false });
 
   const originalFetch = global.fetch;
   global.fetch = async (url) => {
@@ -316,7 +337,7 @@ test('gemini chatStream reports safety-blocked empty streams and fails over on 4
       messages: [{ role: 'user', content: 'Hi' }],
     });
     assert.equal(out.content, 'Recovered from 404.');
-    assert.ok(hits.some((u) => u.includes('gemini-3-flash-preview')));
+    assert.ok(hits.some((u) => u.includes('gemini-4-helium')));
   } finally {
     gemini.clearModelCooldowns();
     global.fetch = originalFetch;
@@ -379,8 +400,8 @@ test('chat fails over on 504 timeout and caches overload cooldown for subsequent
       timeoutMs: 30,
     });
     assert.equal(first.content, 'Fast fallback reply.');
-    assert.equal(first.metrics.model, 'gemini-3-flash-preview');
-    assert.deepEqual(hitModels, ['gemini-3.5-flash-lite', 'gemini-3-flash-preview']);
+    assert.equal(first.metrics.model, 'gemini-4-helium');
+    assert.deepEqual(hitModels, ['gemini-3.5-flash-lite', 'gemini-4-helium']);
 
     // Second call while primary is cooling down skips straight to healthy fallback
     hitModels.length = 0;
@@ -391,8 +412,50 @@ test('chat fails over on 504 timeout and caches overload cooldown for subsequent
       timeoutMs: 30,
     });
     assert.equal(second.content, 'Fast fallback reply.');
-    assert.equal(second.metrics.model, 'gemini-3-flash-preview');
-    assert.deepEqual(hitModels, ['gemini-3-flash-preview']);
+    assert.equal(second.metrics.model, 'gemini-4-helium');
+    assert.deepEqual(hitModels, ['gemini-4-helium']);
+  } finally {
+    gemini.clearModelCooldowns();
+    global.fetch = originalFetch;
+  }
+});
+
+test('15-model Free Tier fallback pipeline preserves accuracy tiers and fails over on 400 unsupported thinking config', async () => {
+  assert.equal(gemini.FLASH_FALLBACK_ORDER.length, 15);
+  assert.equal(gemini.PLANNER_FALLBACK_ORDER.length, 15);
+  assert.equal(gemini.FLASH_FALLBACK_ORDER[0], 'gemini-4-helium');
+  assert.equal(gemini.FLASH_FALLBACK_ORDER[1], 'gemini-3-flash-preview');
+  assert.ok(gemini.FLASH_FALLBACK_ORDER.indexOf('gemini-4-hydrogen') < gemini.FLASH_FALLBACK_ORDER.indexOf('gemini-3.5-flash-lite'));
+  assert.ok(gemini.FLASH_FALLBACK_ORDER.indexOf('gemini-3.1-flash-lite') < gemini.FLASH_FALLBACK_ORDER.indexOf('gemma-4-31b-it'));
+  assert.ok(gemini.PLANNER_FALLBACK_ORDER.indexOf('gemma-4-26b-a4b-it') < gemini.PLANNER_FALLBACK_ORDER.indexOf('gemini-4-helium'),
+    'Planner pool should exhaust high-RPD Flash-Lite and Gemma 4 buckets before touching precious Gemini 4 / Flash quotas');
+
+  const originalFetch = global.fetch;
+  const hitModels = [];
+  global.fetch = async (url) => {
+    const m = String(url).match(/models\/([^:]+):/)?.[1] || 'unknown';
+    hitModels.push(m);
+    if (m === 'gemma-4-31b-it') {
+      return new Response(JSON.stringify({ error: { message: 'Thinking level is not supported for this model.' } }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({
+      candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }],
+      usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 5 },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  try {
+    gemini.clearModelCooldowns();
+    const out = await gemini.chat({
+      apiKey: 'AIzaTestKey12345678901234567890',
+      model: 'gemma-4-31b-it',
+      messages: [{ role: 'user', content: 'Hi' }],
+      fallbackOrder: ['gemma-4-31b-it', 'gemma-4-26b-a4b-it'],
+    });
+    assert.equal(out.metrics.model, 'gemma-4-26b-a4b-it');
+    assert.deepEqual(hitModels, ['gemma-4-31b-it', 'gemma-4-26b-a4b-it']);
   } finally {
     gemini.clearModelCooldowns();
     global.fetch = originalFetch;
