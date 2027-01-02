@@ -5,15 +5,16 @@ const { CorpusReader } = require('../src/corpus');
 const { ResearchEngine } = require('../src/research');
 const { createHttpEmbedder } = require('../src/embedder');
 const { DEFAULT_SETTINGS } = require('../src/config');
+const { stripPii, sanitizeTurnInput } = require('../src/pii');
 
 const MAX_QUESTION_CHARS = 2000;
 
 function sanitizeError(error) {
   const raw = String(error?.message || error || 'Internal service error');
-  return raw
+  return stripPii(raw
     .replace(/AIza[0-9A-Za-z_-]{20,}/gu, '[redacted-key]')
     .replace(/postgres(?:ql)?:\/\/[^\s'"]+/giu, '[redacted-db-url]')
-    .replace(/Bearer\s+\S+/giu, 'Bearer [redacted]');
+    .replace(/Bearer\s+\S+/giu, 'Bearer [redacted]')).text;
 }
 
 function createTurnLimiter({ maxConcurrent = 4, maxQueue = 8 } = {}) {
@@ -242,15 +243,30 @@ function createAskServiceApp({
       responseTemperature: 0.1,
     };
 
+    // Strip accidental user PII before handing turn input to planning, embeddings, or external LLM APIs.
+    const sanitizedTurn = sanitizeTurnInput({
+      question,
+      context: normalizeContext(body.context),
+    });
+
     try {
       const result = await turnEngine.run({
         turnId,
-        question,
-        context: normalizeContext(body.context),
+        question: sanitizedTurn.question,
+        context: sanitizedTurn.context,
         settings: turnSettings,
         signal: controller.signal,
         emit: (type, payload) => writeEvent(type, payload),
       });
+      const resultStats = result.stats || {};
+      const mergedPiiCount = (Number(resultStats.piiRedacted) || 0) + sanitizedTurn.pii.redactedCount;
+      const mergedPiiTypes = [...new Set([
+        ...(Array.isArray(resultStats.piiTypes) ? resultStats.piiTypes : []),
+        ...sanitizedTurn.pii.types,
+      ])].sort();
+      const finalStats = mergedPiiCount > 0
+        ? { ...resultStats, piiRedacted: mergedPiiCount, piiTypes: mergedPiiTypes }
+        : resultStats;
       writeEvent('answer', {
         answer: result.answer,
         sources: result.sources || [],
@@ -261,7 +277,7 @@ function createAskServiceApp({
       });
       writeEvent('sources', { sources: result.sources || [] });
       writeEvent('done', {
-        stats: result.stats || {},
+        stats: finalStats,
         objective: result.objective || null,
         probes: result.probes || [],
       });

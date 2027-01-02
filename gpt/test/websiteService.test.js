@@ -460,3 +460,161 @@ test('usp-ask locks website turns to single Straight Swami Knowledge mode regard
     await srv.close();
   }
 });
+
+test('usp-ask strips accidental user PII before turnEngine, embeddings, and outbound Gemini API calls', async () => {
+  const token = 'c'.repeat(40);
+  const embeddedTexts = [];
+  const geminiBodies = [];
+
+  const mockGeminiServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    geminiBodies.push({ url: req.url, body: rawBody });
+
+    if (req.url.includes('streamGenerateContent')) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const payload = {
+        candidates: [{
+          content: { parts: [{ text: 'According to Shri Datta Swami, peace of mind comes from surrendering worldly anxiety to God [1].' }] },
+          finishReason: 'STOP',
+        }],
+        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 25 },
+      };
+      res.end(`data: ${JSON.stringify(payload)}\n\n`);
+      return;
+    }
+
+    // Planner JSON response
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      candidates: [{
+        content: {
+          parts: [{
+            text: JSON.stringify({
+              turn_kind: 'corpus_guidance',
+              knowledge_domain: 'pravritti',
+              needs_retrieval: true,
+              standalone_question: 'How to achieve peace of mind during work stress?',
+              chat_title: 'Peace of Mind at Work',
+              probes: ['peace of mind stress worldly problems'],
+              user_situation: 'Work stress and seeking peace of mind',
+              preferences: [],
+            }),
+          }],
+        },
+        finishReason: 'STOP',
+      }],
+      usageMetadata: { promptTokenCount: 80, candidatesTokenCount: 40 },
+    }));
+  });
+  await new Promise((r) => mockGeminiServer.listen(0, '127.0.0.1', r));
+  const geminiPort = mockGeminiServer.address().port;
+
+  const contract = {
+    retrievalSchemaVersion: 'answer-unit-v9',
+    embeddingFormatVersion: 'generic-answer-v5',
+    embeddingModel: 'bge-m3',
+    embeddingModelDigest: 'sha256:pii-test',
+    embeddingDimension: 3,
+    recordCount: 100,
+    lastSyncedAt: '2027-01-02T00:00:00.000Z',
+  };
+  const fakeCorpus = {
+    liveOnly: true,
+    async inspect() { return { contract }; },
+    async currentContract() { return contract; },
+    async configure() {},
+    async searchProbe() {
+      return [{
+        sourceId: 'qa:101',
+        passageIndex: 0,
+        answerUnitId: 'au:101',
+        title: 'How to get peace of mind?',
+        excerpt: 'Peace of mind comes when you surrender worldly anxiety to God.',
+        start: 0,
+        end: 62,
+        scores: { denseSimilarity: 0.78, lexical: 0.5 },
+        channels: ['dense', 'bm25_passage'],
+        metadata: { href: '/qa/peace-of-mind', source_type: 'qa' },
+      }];
+    },
+    fuseProbeResults(probeRows) {
+      return probeRows.flatMap((entry) => entry.rows || []);
+    },
+    async filterLiveCandidates(items) { return items; },
+    async expandDistinctSources(items) { return items; },
+    async validateEvidence() {},
+  };
+  const fakeEmbedder = {
+    name: 'mock-http',
+    verifyInline: true,
+    async embed({ texts }) {
+      embeddedTexts.push(...texts);
+      return {
+        model: 'bge-m3',
+        digest: 'sha256:pii-test',
+        embeddings: texts.map(() => [0.1, 0.2, 0.3]),
+      };
+    },
+  };
+
+  const engine = new ResearchEngine({
+    corpus: fakeCorpus,
+    embedder: fakeEmbedder,
+    profile: 'website',
+  });
+  // Point Gemini calls inside this test to the local mock Gemini server
+  const origRun = engine.run.bind(engine);
+  engine.run = (args) => origRun({
+    ...args,
+    settings: { ...args.settings, geminiBaseUrl: `http://127.0.0.1:${geminiPort}` },
+  });
+
+  const { app } = createAskServiceApp({
+    token,
+    geminiApiKey: 'AIzaSyFakeTestKeyForUnitTest123456',
+    embedder: fakeEmbedder,
+    corpus: fakeCorpus,
+    engine,
+  });
+  const srv = await startServer(app);
+  try {
+    const r = await fetch(`${srv.baseUrl}/turn`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        turnId: 'pii-e2e-1',
+        question: 'My email is secretdevotee@example.com, mobile +91 98765 43210, password is MySecret99. I have work stress and want peace of mind.',
+        context: {
+          messages: [{ role: 'user', content: 'My PAN is ABCDE1234F and Aadhaar 2345 6789 0123.' }],
+          memory: { userSituation: 'Contact secretdevotee@example.com' },
+        },
+      }),
+    });
+    assert.equal(r.status, 200);
+    const lines = (await r.text()).trim().split('\n').map((l) => JSON.parse(l));
+    const errorEv = lines.find((e) => e.type === 'error');
+    assert.equal(errorEv, undefined, `Unexpected error event: ${JSON.stringify(errorEv)}`);
+    const answerEv = lines.find((e) => e.type === 'answer');
+    const doneEv = lines.find((e) => e.type === 'done');
+
+    assert.ok(answerEv && answerEv.answer.startsWith('According to Shri Datta Swami, '));
+    assert.ok(answerEv.answer.includes('Shri Aanjaneya Shri Subrahmanya'));
+    assert.ok(doneEv?.stats?.piiRedacted >= 6, `Expected >= 6 redacted items, got ${doneEv?.stats?.piiRedacted}`);
+    assert.deepEqual(doneEv.stats.piiTypes, ['email', 'id', 'phone', 'secret']);
+
+    // Verify ZERO raw PII ever reached the embedder or outbound Gemini payloads!
+    const allOutbound = `${embeddedTexts.join('\n')}\n${geminiBodies.map((b) => b.body).join('\n')}`;
+    assert.ok(geminiBodies.length >= 2, 'Expected planner + synthesizer Gemini calls');
+    for (const leaked of ['secretdevotee@example.com', '98765', '43210', 'MySecret99', 'ABCDE1234F', '2345 6789 0123']) {
+      assert.equal(allOutbound.includes(leaked), false, `Raw PII leaked to outbound API/embedder: ${leaked}`);
+    }
+    assert.ok(allOutbound.includes('[REDACTED_EMAIL]'));
+    assert.ok(allOutbound.includes('[REDACTED_PHONE]'));
+    assert.ok(allOutbound.includes('[REDACTED_SECRET]'));
+  } finally {
+    await srv.close();
+    await new Promise((r) => mockGeminiServer.close(r));
+  }
+});

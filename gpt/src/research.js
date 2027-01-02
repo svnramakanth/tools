@@ -3,6 +3,7 @@ const ollama = require('./ollama');
 const gemini = require('./gemini');
 const { sameFingerprint, sameContractSchema, detectQueryLanguages } = require('./corpus');
 const { clusterTopics, requestedTopicCount, isFrequentTopicsRequest } = require('./topicAnalysis');
+const { sanitizeTurnInput } = require('./pii');
 const helpers = require('./researchHelpers');
 
 const {
@@ -1045,12 +1046,19 @@ class ResearchEngine {
     }
   }
 
-  async run({ turnId, question, context, settings: rawSettings, signal, emit = () => {} }) {
+  async run({ turnId, question: rawQuestion, context: rawContext, settings: rawSettings, signal, emit = () => {} }) {
+    const sanitizedInput = sanitizeTurnInput({ question: rawQuestion, context: rawContext });
+    const question = sanitizedInput.question;
+    const context = sanitizedInput.context;
+    const piiStats = sanitizedInput.pii.redactedCount > 0
+      ? { piiRedacted: sanitizedInput.pii.redactedCount, piiTypes: sanitizedInput.pii.types }
+      : {};
     const settings = this.withUsage(rawSettings, turnId);
     const started = performance.now();
     if (isCasual(question)) {
       emit('status', { stage: 'answering', message: 'Replying' });
-      return this.casual(question, context, settings, signal, emit);
+      const casualResult = await this.casual(question, context, settings, signal, emit);
+      return { ...casualResult, stats: { ...(casualResult.stats || {}), ...piiStats } };
     }
     const cleanQ = String(question || '').trim();
     const recurringTopicFollowup = context?.memory?.topic === 'corpus-wide recurring topics' && (
@@ -1119,6 +1127,7 @@ class ResearchEngine {
           answerMode: 'out_of_scope',
           abstained: true,
           planning: rewritten.metrics,
+          ...piiStats,
         };
         await this.onCheckpoint(turnId, {
           stats, objective, probes: [], modelTag: activeModel, modelDigest: chatIdentity.digest, corpusFingerprint: startContract,
@@ -1263,6 +1272,7 @@ class ResearchEngine {
             probes: objective.probes.length,
             answerMode: 'verbatim',
             abstained: true,
+            ...piiStats,
           };
           await this.onCheckpoint(turnId, { stats, objective, probes: objective.probes });
           return {
@@ -1316,6 +1326,7 @@ class ResearchEngine {
             answerMode: 'verbatim',
             abstained: true,
             ...(extractionError ? { extractionError } : {}),
+            ...piiStats,
           };
           await this.onCheckpoint(turnId, { stats, objective, probes: objective.probes });
           return {
@@ -1345,6 +1356,7 @@ class ResearchEngine {
           ...(usage.promptTokens ? { promptTokens: usage.promptTokens } : {}),
           ...(usage.outputTokens ? { outputTokens: usage.outputTokens } : {}),
           ...(settings.provider === 'gemini' && usage.estimatedCostUsd != null ? { estimatedCostUsd: usage.estimatedCostUsd } : {}),
+          ...piiStats,
         };
         await this.onCheckpoint(turnId, { stats, objective, probes: objective.probes });
         return { ...rendered, memory: objective.memory, objective, probes: objective.probes, stats, modelTag: activeModel, modelDigest: chatIdentity.digest, corpusFingerprint: startContract };
@@ -1381,6 +1393,7 @@ class ResearchEngine {
           selection: selectionMetrics,
           embedding: embeddingMetrics,
           degradedRetrievalProbes: degradedProbes,
+          ...piiStats,
         };
         const memory = updatedMemory;
         await this.onCheckpoint(turnId, { stats, objective, probes: objective.probes });
@@ -1583,6 +1596,7 @@ class ResearchEngine {
         ...(usage.promptTokens ? { promptTokens: usage.promptTokens } : {}),
         ...(usage.outputTokens ? { outputTokens: usage.outputTokens } : {}),
         ...(usage.estimatedCostUsd != null ? { estimatedCostUsd: usage.estimatedCostUsd } : {}),
+        ...piiStats,
       };
       await this.onCheckpoint(turnId, { stats, objective, probes: rewritten.needsRetrieval ? objective.probes : [] });
       return {
